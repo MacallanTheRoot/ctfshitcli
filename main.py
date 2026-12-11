@@ -503,13 +503,13 @@ def cmd_pull(ctx, challenge_id, out, overwrite, pull_all, extract, delete_archiv
                                 pass
                             except APIError as dl_err:
                                 console.print(
-                                    f"  [yellow]⚠ #{ch_id} file download: {dl_err}[/yellow]"
+                                    f"  [yellow]⚠ #{ch_id} file download: {escape(str(dl_err))}[/yellow]"
                                 )
 
                         except Exception as err:
                             failed.append((ch_id, ch_name, str(err)))
                             console.print(
-                                f"  [red]✗ #{ch_id} {ch_name!r}: {err}[/red]"
+                                f"  [red]✗ #{ch_id} {escape(repr(ch_name))}: {escape(str(err))}[/red]"
                             )
 
                         progress.advance(task)
@@ -560,7 +560,7 @@ def cmd_pull(ctx, challenge_id, out, overwrite, pull_all, extract, delete_archiv
             )
             sys.exit(1)
 
-    dest = (out or Path.cwd()).resolve()
+    dest = (out or Path.cwd())
 
     async def _run():
         from src.file_downloader import download_challenge_files
@@ -1129,7 +1129,7 @@ def cmd_script_generate(script_name, out):
     """Generate a specific CTF solution script in the current directory."""
     from src.script_manager import generate_script
     
-    dest = (out or Path.cwd()).resolve()
+    dest = (out or Path.cwd())
     dest.mkdir(parents=True, exist_ok=True)
     
     try:
