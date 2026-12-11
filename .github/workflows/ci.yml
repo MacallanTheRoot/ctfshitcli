@@ -1,0 +1,191 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install package and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e . "pytest>=7.4.0" "pytest-asyncio>=0.24.0"
+          python -m pip check
+          python --version && python -m pip list --format=columns
+
+      - name: Run pytest suite
+        run: pytest -v
+
+  quality:
+    name: Static Analysis & Baseline Gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+
+      - name: Install development dependencies and Pyright
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]" "ruff==0.17.7"
+          npm install -g pyright@1.1.414
+          python -m pip check
+          python --version && ruff --version && pyright --version && node --version
+
+      - name: Compilation and AST check
+        run: |
+          python -B -c "import ast, pathlib; files=sorted({*pathlib.Path('.').glob('*.py'), *pathlib.Path('src').rglob('*.py'), *pathlib.Path('tests').rglob('*.py'), *pathlib.Path('scripts').rglob('*.py')}); assert pathlib.Path('main.py') in files and pathlib.Path('csl_ctf_entry.py') in files; [ast.parse(f.read_text(encoding='utf-8'), filename=str(f)) for f in files]; print(f'AST OK: {len(files)} files')"
+
+      - name: Run quality-tool unit tests
+        run: pytest -v tests/unit/test_diagnostics_baseline.py
+
+      - name: Lint tests and scripts cleanly with Ruff
+        run: ruff check tests scripts
+
+      - name: Type-check tests and scripts cleanly with Pyright
+        run: pyright tests scripts
+
+      - name: Check Ruff diagnostic baseline
+        run: python scripts/check_diagnostics_baseline.py --tool ruff --baseline quality/diagnostics_baseline.json
+
+      - name: Check Pyright diagnostic baseline
+        run: python scripts/check_diagnostics_baseline.py --tool pyright --baseline quality/diagnostics_baseline.json
+
+  coverage:
+    name: Coverage Baseline Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+
+      - name: Install development dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Run pytest with branch coverage
+        run: |
+          mkdir -p /tmp/coverage
+          pytest --cov=main --cov=csl_ctf_entry --cov=src --cov-branch \
+            --cov-report=term-missing \
+            --cov-report=xml:/tmp/coverage/coverage.xml \
+            --cov-report=json:/tmp/coverage/coverage.json \
+            --cov-fail-under=54
+
+      - name: Upload coverage artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-reports
+          path: |
+            /tmp/coverage/coverage.xml
+            /tmp/coverage/coverage.json
+          retention-days: 14
+
+  distribution:
+    name: Build & Clean-Install Verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+
+      - name: Install build and metadata tools
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "build>=1.2.0" "twine>=5.0.0"
+
+      - name: Build sdist and wheel
+        run: |
+          mkdir -p /tmp/dist
+          python -m build --outdir /tmp/dist
+          twine check /tmp/dist/*
+
+      - name: Verify wheel excludes tests, scripts, quality, and .github
+        run: |
+          python - <<'PY'
+          import pathlib, zipfile
+          wheels = list(pathlib.Path("/tmp/dist").glob("*.whl"))
+          assert len(wheels) == 1, f"Expected 1 wheel, got {wheels}"
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = zf.namelist()
+          forbidden = ("tests/", "scripts/", "quality/", ".github/")
+          leaked = [n for n in names if n.startswith(forbidden)]
+          assert not leaked, f"Forbidden paths in wheel: {leaked}"
+          print(f"Wheel OK: {len(names)} entries, 0 leaked dev paths")
+          PY
+
+      - name: Clean-install wheel and sdist smoke tests
+        run: |
+          python -m venv /tmp/venv-wheel
+          /tmp/venv-wheel/bin/pip install --no-cache-dir /tmp/dist/*.whl
+          /tmp/venv-wheel/bin/pip check
+
+          python -m venv /tmp/venv-sdist
+          /tmp/venv-sdist/bin/pip install --no-cache-dir /tmp/dist/*.tar.gz
+          /tmp/venv-sdist/bin/pip check
+
+          mkdir -p /tmp/smoke
+          cd /tmp/smoke
+          /tmp/venv-wheel/bin/python -B -c "import importlib.metadata as m, inspect, csl_ctf_entry; assert m.version('csl-ctfshitcli') == '3.0.0'; assert 'site-packages' in inspect.getfile(csl_ctf_entry)"
+          /tmp/venv-wheel/bin/ctf --help > /dev/null
+          /tmp/venv-wheel/bin/ctf init https://ctf.example.invalid -t ctfd_dummy_0000 --name "CI Smoke"
+          cd ci-smoke
+          /tmp/venv-wheel/bin/ctf add web/smoke-chal --id 1 --points 100
+          /tmp/venv-wheel/bin/ctf script list > /dev/null
+          /tmp/venv-sdist/bin/ctf --help > /dev/null
