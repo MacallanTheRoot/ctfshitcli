@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import socket
 from pathlib import Path
 from typing import Any, AsyncIterator, Dict
@@ -14,6 +15,26 @@ from src.workspace_manager import init_workspace
 from tests.fixtures.mock_ctfd_server import MockCTFdServer
 
 LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
+
+_ISOLATED_ENV_VARS = (
+    "CTF_URL",
+    "CTF_TOKEN",
+    "POLL_INTERVAL",
+    "API_TIMEOUT",
+    "MAX_RETRIES",
+    "LOG_LEVEL",
+    "DISCORD_WEBHOOK_URL",
+    "LLM_API_KEY",
+    "FLAG_FORMAT",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+)
 
 _REAL_CONNECT = socket.socket.connect
 _REAL_CONNECT_EX = socket.socket.connect_ex
@@ -33,8 +54,23 @@ def _assert_loopback_host(host: str | None, target: Any) -> None:
         raise RuntimeError(f"Blocked outbound network access in tests: {target!r}")
 
 
-def _close_file_log_handlers() -> None:
-    """Close and detach any FileHandler from root and all named loggers."""
+def _collect_file_log_handlers() -> set[logging.FileHandler]:
+    """Return all FileHandler instances currently attached to root and named loggers."""
+    handlers: set[logging.FileHandler] = set()
+    loggers: list[logging.Logger] = [logging.getLogger()]
+    for entry in logging.Logger.manager.loggerDict.values():
+        if isinstance(entry, logging.Logger):
+            loggers.append(entry)
+
+    for log in loggers:
+        for handler in log.handlers:
+            if isinstance(handler, logging.FileHandler):
+                handlers.add(handler)
+    return handlers
+
+
+def _close_new_file_log_handlers(pre_existing: set[logging.FileHandler]) -> None:
+    """Close and detach only newly added non-pytest FileHandlers from loggers."""
     loggers: list[logging.Logger] = [logging.getLogger()]
     for entry in logging.Logger.manager.loggerDict.values():
         if isinstance(entry, logging.Logger):
@@ -42,12 +78,25 @@ def _close_file_log_handlers() -> None:
 
     for log in loggers:
         for handler in list(log.handlers):
-            if isinstance(handler, logging.FileHandler):
+            if (
+                isinstance(handler, logging.FileHandler)
+                and handler not in pre_existing
+                and not type(handler).__module__.startswith("_pytest.")
+            ):
                 log.removeHandler(handler)
                 try:
                     handler.close()
                 except Exception:
                     pass
+
+
+def _restore_isolated_env(saved_env: dict[str, str | None]) -> None:
+    """Restore exact original presence and values for isolated environment variables."""
+    for env_var, original in saved_env.items():
+        if original is None:
+            os.environ.pop(env_var, None)
+        else:
+            os.environ[env_var] = original
 
 
 @pytest.fixture(autouse=True)
@@ -114,33 +163,17 @@ def isolate_test_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setenv("COLUMNS", "120")
     monkeypatch.setenv("TERM", "dumb")
 
-    for env_var in (
-        "CTF_URL",
-        "CTF_TOKEN",
-        "POLL_INTERVAL",
-        "API_TIMEOUT",
-        "MAX_RETRIES",
-        "LOG_LEVEL",
-        "DISCORD_WEBHOOK_URL",
-        "LLM_API_KEY",
-        "FLAG_FORMAT",
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "NO_PROXY",
-        "http_proxy",
-        "https_proxy",
-        "all_proxy",
-        "no_proxy",
-    ):
-        monkeypatch.delenv(env_var, raising=False)
+    saved_env: dict[str, str | None] = {var: os.environ.get(var) for var in _ISOLATED_ENV_VARS}
+    for env_var in _ISOLATED_ENV_VARS:
+        os.environ.pop(env_var, None)
 
     monkeypatch.chdir(work_dir)
-    _close_file_log_handlers()
+    pre_existing_handlers = _collect_file_log_handlers()
     try:
         yield
     finally:
-        _close_file_log_handlers()
+        _close_new_file_log_handlers(pre_existing_handlers)
+        _restore_isolated_env(saved_env)
 
 
 @pytest.fixture

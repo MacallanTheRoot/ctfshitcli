@@ -2,10 +2,18 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import socket
+from pathlib import Path
 
 import pytest
+
+from tests.conftest import (
+    _close_new_file_log_handlers,
+    _collect_file_log_handlers,
+    _restore_isolated_env,
+)
 
 
 @pytest.mark.unit
@@ -40,3 +48,40 @@ def test_loopback_socket_bind_is_allowed() -> None:
 def test_sensitive_and_proxy_env_vars_are_isolated() -> None:
     for var in ("CTF_TOKEN", "CTF_URL", "DISCORD_WEBHOOK_URL", "LLM_API_KEY", "HTTP_PROXY", "HTTPS_PROXY"):
         assert var not in os.environ
+
+
+@pytest.mark.unit
+def test_file_log_handler_cleanup_preserves_preexisting_handlers(tmp_path: Path) -> None:
+    test_logger = logging.getLogger("test.isolation.handlers")
+    pre_existing_handler = logging.FileHandler(tmp_path / "preexisting.log", encoding="utf-8")
+    new_handler = logging.FileHandler(tmp_path / "app.log", encoding="utf-8")
+    test_logger.addHandler(pre_existing_handler)
+    try:
+        pre_existing = _collect_file_log_handlers()
+        assert pre_existing_handler in pre_existing
+
+        test_logger.addHandler(new_handler)
+        _close_new_file_log_handlers(pre_existing)
+
+        assert pre_existing_handler in test_logger.handlers
+        assert pre_existing_handler.stream is not None
+        assert not pre_existing_handler.stream.closed
+        assert new_handler not in test_logger.handlers
+        assert new_handler.stream is None
+    finally:
+        test_logger.removeHandler(pre_existing_handler)
+        pre_existing_handler.close()
+        test_logger.removeHandler(new_handler)
+        new_handler.close()
+
+
+@pytest.mark.unit
+def test_restore_isolated_env_removes_originally_absent_and_restores_present() -> None:
+    saved = {"POLL_INTERVAL": None, "CTF_URL": "https://original.example.invalid"}
+    os.environ["POLL_INTERVAL"] = "45"
+    os.environ["CTF_URL"] = "https://mutated.example.invalid"
+
+    _restore_isolated_env(saved)
+
+    assert "POLL_INTERVAL" not in os.environ
+    assert os.environ["CTF_URL"] == "https://original.example.invalid"
