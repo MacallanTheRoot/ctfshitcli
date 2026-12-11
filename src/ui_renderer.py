@@ -22,6 +22,8 @@ from rich.table import Table
 from rich.text import Text
 from rich.tree import Tree
 
+from src.security import redact_value
+
 # ─── Global Console ───────────────────────────────────────────────────────────
 # force_terminal=True ensures colours render in all environments
 console = Console(highlight=False)
@@ -457,9 +459,7 @@ def render_config_panel(config) -> None:
         config: ConfigManager instance.
     """
     token = config.api_token
-    token_display = (
-        token[:12] + "..." + token[-4:] if len(token) > 16 else "***"
-    )
+    token_display = redact_value(token, empty_placeholder="—")
 
     content = (
         f"[bold]CTF Name:[/bold]      [cyan]{config.ctf_name or '—'}[/cyan]\n"
