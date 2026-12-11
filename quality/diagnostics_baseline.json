@@ -1,0 +1,234 @@
+{
+  "pyright": [
+    {
+      "count": 1,
+      "message": "Argument of type \"ModuleSpec | None\" cannot be assigned to parameter \"spec\" of type \"ModuleSpec\" in function \"module_from_spec\" Type \"ModuleSpec | None\" is not assignable to type \"ModuleSpec\" \"None\" is not assignable to \"ModuleSpec\"",
+      "path": "csl_ctf_entry.py",
+      "rule": "reportArgumentType"
+    },
+    {
+      "count": 1,
+      "message": "\"exec_module\" is not a known attribute of \"None\"",
+      "path": "csl_ctf_entry.py",
+      "rule": "reportOptionalMemberAccess"
+    },
+    {
+      "count": 1,
+      "message": "\"loader\" is not a known attribute of \"None\"",
+      "path": "csl_ctf_entry.py",
+      "rule": "reportOptionalMemberAccess"
+    },
+    {
+      "count": 1,
+      "message": "Argument of type \"Any | None\" cannot be assigned to parameter \"challenge_id\" of type \"int\" in function \"download_challenge_files\" Type \"Any | None\" is not assignable to type \"int\" \"None\" is not assignable to \"int\"",
+      "path": "main.py",
+      "rule": "reportArgumentType"
+    },
+    {
+      "count": 1,
+      "message": "Argument of type \"List[Path]\" cannot be assigned to parameter \"downloaded\" of type \"List[str]\" in function \"render_download_summary\" \"List[Path]\" is not assignable to \"List[str]\" Type parameter \"_T@list\" is invariant, but \"Path\" is not the same as \"str\" Consider switching from \"list\" to \"Sequence\" which is covariant",
+      "path": "main.py",
+      "rule": "reportArgumentType"
+    },
+    {
+      "count": 2,
+      "message": "\"__getitem__\" method not defined on type \"object\"",
+      "path": "main.py",
+      "rule": "reportIndexIssue"
+    },
+    {
+      "count": 1,
+      "message": "Argument of type \"Literal[15]\" cannot be assigned to parameter \"timeout\" of type \"ClientTimeout | _SENTINEL | None\" in function \"get\" Type \"Literal[15]\" is not assignable to type \"ClientTimeout | _SENTINEL | None\" \"Literal[15]\" is not assignable to \"ClientTimeout\" \"Literal[15]\" is not assignable to \"_SENTINEL\" \"Literal[15]\" is not assignable to \"None\"",
+      "path": "src/ai_assistant.py",
+      "rule": "reportArgumentType"
+    },
+    {
+      "count": 1,
+      "message": "Argument of type \"Literal[60]\" cannot be assigned to parameter \"timeout\" of type \"ClientTimeout | _SENTINEL | None\" in function \"post\" Type \"Literal[60]\" is not assignable to type \"ClientTimeout | _SENTINEL | None\" \"Literal[60]\" is not assignable to \"ClientTimeout\" \"Literal[60]\" is not assignable to \"_SENTINEL\" \"Literal[60]\" is not assignable to \"None\"",
+      "path": "src/ai_assistant.py",
+      "rule": "reportArgumentType"
+    },
+    {
+      "count": 1,
+      "message": "\"request\" is not a known attribute of \"None\"",
+      "path": "src/api_client.py",
+      "rule": "reportOptionalMemberAccess"
+    },
+    {
+      "count": 1,
+      "message": "Function with declared return type \"Dict[str, Any]\" must return value on all code paths \"None\" is not assignable to \"Dict[str, Any]\"",
+      "path": "src/api_client.py",
+      "rule": "reportReturnType"
+    },
+    {
+      "count": 1,
+      "message": "Type \"List[Dict[str, Any]] | None\" is not assignable to return type \"List[Dict[str, Any]]\" Type \"List[Dict[str, Any]] | None\" is not assignable to type \"List[Dict[str, Any]]\" \"None\" is not assignable to \"List[Dict[str, Any]]\"",
+      "path": "src/challenge_scraper.py",
+      "rule": "reportReturnType"
+    },
+    {
+      "count": 1,
+      "message": "Type \"float\" is not assignable to declared type \"int\" \"float\" is not assignable to \"int\"",
+      "path": "src/ui_renderer.py",
+      "rule": "reportAssignmentType"
+    },
+    {
+      "count": 1,
+      "message": "Argument of type \"bytes | str\" cannot be assigned to parameter \"args\" of type \"StrPath\" in function \"__init__\" Type \"bytes | str\" is not assignable to type \"StrPath\" Type \"bytes\" is not assignable to type \"StrPath\" \"bytes\" is not assignable to \"str\" \"bytes\" is incompatible with protocol \"PathLike[str]\" \"__fspath__\" is not present",
+      "path": "src/watch_daemon.py",
+      "rule": "reportArgumentType"
+    },
+    {
+      "count": 1,
+      "message": "Argument of type \"bytes | str\" cannot be assigned to parameter \"args\" of type \"StrPath\" in function \"__new__\" Type \"bytes | str\" is not assignable to type \"StrPath\" Type \"bytes\" is not assignable to type \"StrPath\" \"bytes\" is not assignable to \"str\" \"bytes\" is incompatible with protocol \"PathLike[str]\" \"__fspath__\" is not present",
+      "path": "src/watch_daemon.py",
+      "rule": "reportArgumentType"
+    }
+  ],
+  "ruff": [
+    {
+      "count": 16,
+      "message": "Module level import not at top of file",
+      "path": "main.py",
+      "rule": "E402"
+    },
+    {
+      "count": 1,
+      "message": "`src.ui_renderer.render_hints_table` imported but unused",
+      "path": "main.py",
+      "rule": "F401"
+    },
+    {
+      "count": 1,
+      "message": "`src.workspace_manager.WORKSPACE_CONFIG_FILENAME` imported but unused",
+      "path": "main.py",
+      "rule": "F401"
+    },
+    {
+      "count": 7,
+      "message": "Import block is un-sorted or un-formatted",
+      "path": "main.py",
+      "rule": "I001"
+    },
+    {
+      "count": 1,
+      "message": "`asyncio` imported but unused",
+      "path": "src/ai_assistant.py",
+      "rule": "F401"
+    },
+    {
+      "count": 1,
+      "message": "`json` imported but unused",
+      "path": "src/ai_assistant.py",
+      "rule": "F401"
+    },
+    {
+      "count": 1,
+      "message": "Import block is un-sorted or un-formatted",
+      "path": "src/ai_assistant.py",
+      "rule": "I001"
+    },
+    {
+      "count": 1,
+      "message": "`pathlib.Path` imported but unused",
+      "path": "src/api_client.py",
+      "rule": "F401"
+    },
+    {
+      "count": 1,
+      "message": "`typing.Callable` imported but unused",
+      "path": "src/api_client.py",
+      "rule": "F401"
+    },
+    {
+      "count": 1,
+      "message": "Import block is un-sorted or un-formatted",
+      "path": "src/challenge_scraper.py",
+      "rule": "I001"
+    },
+    {
+      "count": 1,
+      "message": "Import block is un-sorted or un-formatted",
+      "path": "src/config_manager.py",
+      "rule": "I001"
+    },
+    {
+      "count": 1,
+      "message": "`typing.Optional` imported but unused",
+      "path": "src/discord_notifier.py",
+      "rule": "F401"
+    },
+    {
+      "count": 1,
+      "message": "Import block is un-sorted or un-formatted",
+      "path": "src/file_downloader.py",
+      "rule": "I001"
+    },
+    {
+      "count": 1,
+      "message": "`typing.Any` imported but unused",
+      "path": "src/flag_submitter.py",
+      "rule": "F401"
+    },
+    {
+      "count": 1,
+      "message": "Import block is un-sorted or un-formatted",
+      "path": "src/flag_submitter.py",
+      "rule": "I001"
+    },
+    {
+      "count": 1,
+      "message": "`src.ui_renderer.render_success` imported but unused",
+      "path": "src/hint_manager.py",
+      "rule": "F401"
+    },
+    {
+      "count": 1,
+      "message": "Import block is un-sorted or un-formatted",
+      "path": "src/hint_manager.py",
+      "rule": "I001"
+    },
+    {
+      "count": 1,
+      "message": "`typing.Set` imported but unused",
+      "path": "src/scoreboard_tracker.py",
+      "rule": "F401"
+    },
+    {
+      "count": 1,
+      "message": "Import block is un-sorted or un-formatted",
+      "path": "src/scoreboard_tracker.py",
+      "rule": "I001"
+    },
+    {
+      "count": 1,
+      "message": "`rich.columns.Columns` imported but unused",
+      "path": "src/ui_renderer.py",
+      "rule": "F401"
+    },
+    {
+      "count": 1,
+      "message": "`rich.text.Text` imported but unused",
+      "path": "src/ui_renderer.py",
+      "rule": "F401"
+    },
+    {
+      "count": 1,
+      "message": "`typing.Optional` imported but unused",
+      "path": "src/watch_daemon.py",
+      "rule": "F401"
+    },
+    {
+      "count": 2,
+      "message": "f-string without any placeholders",
+      "path": "src/watch_daemon.py",
+      "rule": "F541"
+    },
+    {
+      "count": 1,
+      "message": "Local variable `var_name` is assigned to but never used",
+      "path": "src/workspace_manager.py",
+      "rule": "F841"
+    }
+  ]
+}
