@@ -15,11 +15,14 @@ import sys
 from pathlib import Path
 from typing import Optional
 
+from rich.markup import escape
+
 from src.security import (
     CredentialRedactionFilter,
     RedactingFormatter,
     is_sensitive_config_key,
     redact_value,
+    sanitize_url,
 )
 
 
@@ -868,11 +871,12 @@ def cmd_set(ctx, key, value, prompt):
         render_error("Configuration Write Failed", str(e))
         sys.exit(1)
 
-    display = (
-        redact_value(written, empty_placeholder="<empty>")
-        if is_sensitive_config_key(canonical)
-        else str(written)
-    )
+    if is_sensitive_config_key(canonical):
+        display = escape(redact_value(written, empty_placeholder="<empty>"))
+    elif canonical == "ctf_url":
+        display = escape(sanitize_url(str(written)))
+    else:
+        display = str(written)
 
     console.print(
         f"\n[bold green]✔[/bold green]  [bold]{canonical}[/bold] "

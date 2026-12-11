@@ -72,9 +72,9 @@ _AUTH_SCHEME_TOKEN_RE = re.compile(
 _CTFD_TOKEN_RE = re.compile(r"\bctfd_[^\s'\"<>()\[\]{},;]+")
 _GOOGLE_API_KEY_RE = re.compile(r"\bAIza[0-9A-Za-z_-]{10,}\b")
 _SENSITIVE_QUERY_PARAM_RE = re.compile(
-    r"(?i)([?&](?:key|api_key|apikey|token|access_token|auth|secret|password|passwd)=)([^&#\s'\"<>]+)"
+    r"(?i)([?&](?:key|api_key|apikey|token|access_token|auth|secret|password|passwd|sig|signature|webhook)=)([^&#\s'\"<>]+)"
 )
-_URL_USERINFO_RE = re.compile(r"(https?://)([^/\s@:'\"]+:[^/\s@'\"]+)@")
+_URL_USERINFO_RE = re.compile(r"(?i)(https?://)([^/\s@'\"<>]+)@")
 _STRUCTURED_KV_RE = re.compile(
     r"(?i)\b(ctf_token|llm_api_key|discord_webhook_url|api_token|api_key|webhook_url|x-goog-api-key)"
     r"(\s*[:=]\s*)(?:'[^']*'|\"[^\"]*\"|[^\s,;}\]]+)"
@@ -105,31 +105,35 @@ def sanitize_url(url: str) -> str:
         return ""
     try:
         parsed = urlsplit(raw)
+        if not parsed.netloc and "@" in raw.split("/", 1)[0]:
+            head, rest = raw.split("@", 1)
+            if ":" in head or not parsed.scheme:
+                return redact_text(f"{REDACTED_PLACEHOLDER}@{rest}")
+
+        host = (parsed.hostname or "").lower()
+        if host.endswith(("discord.com", "discordapp.com")) and _DISCORD_WEBHOOK_PATH_RE.match(parsed.path or ""):
+            return REDACTED_PLACEHOLDER
+
+        netloc = parsed.netloc
+        if parsed.username is not None or parsed.password is not None:
+            host_part = parsed.hostname or ""
+            if ":" in host_part and not host_part.startswith("["):
+                host_part = f"[{host_part}]"
+            port_part = f":{parsed.port}" if parsed.port is not None else ""
+            netloc = f"{REDACTED_PLACEHOLDER}@{host_part}{port_part}"
+
+        query = parsed.query
+        if query:
+            pairs = parse_qsl(query, keep_blank_values=True)
+            sanitized_pairs = [
+                (k, REDACTED_PLACEHOLDER if k.lower() in _SENSITIVE_QUERY_KEYS else v)
+                for k, v in pairs
+            ]
+            query = urlencode(sanitized_pairs, safe="[]")
+
+        return urlunsplit((parsed.scheme, netloc, parsed.path, query, parsed.fragment))
     except ValueError:
         return redact_text(raw)
-
-    host = (parsed.hostname or "").lower()
-    if host.endswith(("discord.com", "discordapp.com")) and _DISCORD_WEBHOOK_PATH_RE.match(parsed.path or ""):
-        return REDACTED_PLACEHOLDER
-
-    netloc = parsed.netloc
-    if parsed.username is not None or parsed.password is not None:
-        host_part = parsed.hostname or ""
-        if ":" in host_part and not host_part.startswith("["):
-            host_part = f"[{host_part}]"
-        port_part = f":{parsed.port}" if parsed.port is not None else ""
-        netloc = f"{REDACTED_PLACEHOLDER}@{host_part}{port_part}"
-
-    query = parsed.query
-    if query:
-        pairs = parse_qsl(query, keep_blank_values=True)
-        sanitized_pairs = [
-            (k, REDACTED_PLACEHOLDER if k.lower() in _SENSITIVE_QUERY_KEYS else v)
-            for k, v in pairs
-        ]
-        query = urlencode(sanitized_pairs)
-
-    return urlunsplit((parsed.scheme, netloc, parsed.path, query, parsed.fragment))
 
 
 def redact_text(text: str, *, extra_secrets: Iterable[str] = ()) -> str:
@@ -345,6 +349,9 @@ def supports_dir_fd() -> bool:
         os.name == "posix"
         and os.open in os.supports_dir_fd
         and os.mkdir in os.supports_dir_fd
+        and os.stat in os.supports_dir_fd
+        and os.unlink in os.supports_dir_fd
+        and os.rename in os.supports_dir_fd
         and hasattr(os, "O_DIRECTORY")
         and hasattr(os, "O_NOFOLLOW")
     )
@@ -384,6 +391,19 @@ def ensure_safe_workspace_subdirs(root: Path, parts: Iterable[str]) -> Tuple[Pat
         raise
 
 
+def _assert_safe_regular_at_fd(dir_fd: int, filename: str) -> None:
+    """Reject symlinks and non-regular files at `filename` inside `dir_fd` when present."""
+    try:
+        st = os.stat(filename, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"Refusing to access symlink target '{filename}'")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Refusing to access non-regular file '{filename}'")
+
+
 def write_regular_file_at_fd(
     dir_fd: int,
     filename: str,
@@ -392,42 +412,101 @@ def write_regular_file_at_fd(
     exclusive: bool = False,
 ) -> bool:
     """
-    Safely write UTF-8 text to `filename` inside `dir_fd` without following symlinks.
+    Safely write UTF-8 text to `filename` inside `dir_fd` without following symlinks
+    or modifying hardlinked external files in place.
 
     Returns True if written, False if `exclusive=True` and the file already existed.
     """
     o_nofollow = getattr(os, "O_NOFOLLOW")
     o_nonblock = getattr(os, "O_NONBLOCK", 0)
-    flags = os.O_WRONLY | os.O_CREAT | o_nofollow | o_nonblock
+
     if exclusive:
-        flags |= os.O_EXCL
-
-    try:
-        fd = os.open(filename, flags, 0o644, dir_fd=dir_fd)
-    except FileExistsError:
-        if exclusive:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow | o_nonblock
+        try:
+            fd = os.open(filename, flags, 0o644, dir_fd=dir_fd)
+        except FileExistsError:
             return False
-        raise
-    except OSError as exc:
-        if exc.errno in (errno.ELOOP, errno.EISDIR, errno.ENXIO):
-            raise ValueError(f"Refusing to write unsafe target '{filename}'") from exc
-        raise
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.EISDIR, errno.ENXIO):
+                raise ValueError(f"Refusing to write unsafe target '{filename}'") from exc
+            raise
 
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"Refusing to write non-regular file '{filename}'")
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                fd = -1
+                handle.write(content)
+                handle.flush()
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        return True
+
+    _assert_safe_regular_at_fd(dir_fd, filename)
+    tmp_name = f".{filename}.{secrets.token_hex(8)}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow | o_nonblock
+    fd = -1
+    tmp_created = False
     try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise ValueError(f"Refusing to write non-regular file '{filename}'")
-        if not exclusive:
-            os.ftruncate(fd, 0)
+        fd = os.open(tmp_name, flags, 0o644, dir_fd=dir_fd)
+        tmp_created = True
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             fd = -1
             handle.write(content)
             handle.flush()
+            os.fsync(handle.fileno())
+
+        _assert_safe_regular_at_fd(dir_fd, filename)
+        os.replace(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        tmp_created = False
     finally:
         if fd >= 0:
             try:
                 os.close(fd)
             except OSError:
                 pass
+        if tmp_created:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
 
     return True
+
+
+def write_text_file_atomic(target_path: Path, content: str, *, mode: int = 0o644) -> None:
+    """Atomically write UTF-8 text to `target_path`, breaking hardlinks and rejecting symlinks."""
+    parent = target_path.parent
+    if not parent.is_dir():
+        raise FileNotFoundError(f"Parent directory does not exist: {parent}")
+
+    _assert_safe_regular_target(target_path)
+    tmp_path = parent / f".{target_path.name}.{secrets.token_hex(8)}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd: int | None = None
+    try:
+        fd = os.open(tmp_path, flags, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd = None
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+
+        _assert_safe_regular_target(target_path)
+        os.replace(tmp_path, target_path)
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if os.path.lexists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
