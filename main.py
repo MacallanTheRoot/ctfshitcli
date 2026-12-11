@@ -377,8 +377,25 @@ def cmd_scrape(ctx, category, no_files):
               help="Sync ALL challenges: scaffold directories and download every attachment.")
 @click.option("--extract",   "-e", is_flag=True, help="Extract downloaded archives.")
 @click.option("--delete-archive", is_flag=True, help="Delete archives after extraction.")
+@click.option("--max-file-mb", type=click.IntRange(1, 4096), default=256, show_default=True,
+              help="Maximum size per downloaded file in MiB.")
+@click.option("--max-total-mb", type=click.IntRange(1, 16384), default=1024, show_default=True,
+              help="Maximum aggregate download budget in MiB.")
+@click.option("--max-extract-mb", type=click.IntRange(1, 8192), default=256, show_default=True,
+              help="Maximum total extracted archive size in MiB.")
 @click.pass_context
-def cmd_pull(ctx, challenge_id, out, overwrite, pull_all, extract, delete_archive):
+def cmd_pull(
+    ctx,
+    challenge_id,
+    out,
+    overwrite,
+    pull_all,
+    extract,
+    delete_archive,
+    max_file_mb,
+    max_total_mb,
+    max_extract_mb,
+):
     """
     Download challenge file attachments.
 
@@ -400,6 +417,33 @@ def cmd_pull(ctx, challenge_id, out, overwrite, pull_all, extract, delete_archiv
       ctf pull --all                  # Full workspace sync
       ctf pull --all --overwrite      # Force re-download of existing files
     """
+    if max_file_mb > max_total_mb:
+        raise click.UsageError("--max-file-mb cannot exceed --max-total-mb.", ctx=ctx)
+
+    from src.archive_security import ArchiveLimits
+    from src.file_downloader import DownloadBudget, DownloadLimits
+
+    download_limits = DownloadLimits(
+        max_file_bytes=max_file_mb * 1024 * 1024,
+        max_total_bytes=max_total_mb * 1024 * 1024,
+    )
+    shared_budget = DownloadBudget(download_limits)
+
+    if max_extract_mb != 256:
+        extract_total_bytes = max_extract_mb * 1024 * 1024
+        extract_file_bytes = (
+            min(extract_total_bytes, max(100 * 1024 * 1024, extract_total_bytes))
+            if max_extract_mb > 256
+            else min(100 * 1024 * 1024, extract_total_bytes)
+        )
+        archive_limits = ArchiveLimits(
+            max_archive_bytes=max(256 * 1024 * 1024, extract_total_bytes),
+            max_file_bytes=extract_file_bytes,
+            max_total_bytes=extract_total_bytes,
+        )
+    else:
+        archive_limits = ArchiveLimits()
+
     config = _load_config(ctx.obj)
 
     # ── BULK SYNC MODE ────────────────────────────────────────────────────────
@@ -488,13 +532,24 @@ def cmd_pull(ctx, challenge_id, out, overwrite, pull_all, extract, delete_archiv
                             #    The challenge LIST endpoint does NOT include the
                             #    `files` field — only the detail endpoint does.
                             #    We can't pre-check; just try and handle gracefully.
+                            if shared_budget.exhausted:
+                                console.print(
+                                    f"  [yellow]⚠ #{ch_id} download skipped: {escape(str(shared_budget.exhaustion_reason))}[/yellow]"
+                                )
+                                break
+
                             try:
                                 dl = await download_challenge_files(
                                     api_client=api,
                                     challenge_id=ch_id,
                                     dest_dir=created["root"],
                                     overwrite=overwrite,
-                                    show_progress=False, extract=extract, delete_archive=delete_archive,
+                                    show_progress=False,
+                                    extract=extract,
+                                    delete_archive=delete_archive,
+                                    limits=download_limits,
+                                    budget=shared_budget,
+                                    archive_limits=archive_limits,
                                 )
                                 if dl:
                                     files_dl += 1
@@ -518,12 +573,18 @@ def cmd_pull(ctx, challenge_id, out, overwrite, pull_all, extract, delete_archiv
 
                 # ── Summary panel ─────────────────────────────────────────────
                 console.print()
+                budget_line = ""
+                if shared_budget.exhausted:
+                    budget_line = (
+                        f"\n[yellow]⚠ Budget limit:[/yellow]   "
+                        f"{escape(str(shared_budget.exhaustion_reason))}"
+                    )
                 console.print(
                     Panel(
                         f"[bold]Challenges total:[/bold]    {total}\n"
                         f"[green]✔ Scaffolded:[/green]        {scaffolded}\n"
                         f"[cyan]📥 Files downloaded:[/cyan]  {files_dl} challenge(s) had files\n"
-                        f"[red]✗ Errors:[/red]            {len(failed)}",
+                        f"[red]✗ Errors:[/red]            {len(failed)}{budget_line}",
                         title="[bold cyan]⚡  Pull All — Complete[/bold cyan]",
                         border_style="cyan",
                         expand=False,
@@ -568,7 +629,16 @@ def cmd_pull(ctx, challenge_id, out, overwrite, pull_all, extract, delete_archiv
         async with _make_client(config) as api:
             try:
                 downloaded = await download_challenge_files(
-                    api, cid, dest, overwrite, show_progress=True, extract=extract, delete_archive=delete_archive
+                    api,
+                    cid,
+                    dest,
+                    overwrite,
+                    show_progress=True,
+                    extract=extract,
+                    delete_archive=delete_archive,
+                    limits=download_limits,
+                    budget=shared_budget,
+                    archive_limits=archive_limits,
                 )
                 render_download_summary(downloaded, [], dest)
                 return 0
@@ -1156,26 +1226,64 @@ def cmd_ai_group():
     pass
 
 @cmd_ai_group.command("analyze")
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    help="Preview files and outbound payload locally without contacting any AI provider.",
+)
+@click.option(
+    "--yes",
+    "-y",
+    is_flag=True,
+    help="Authorize external AI transmission without an interactive confirmation prompt.",
+)
 @click.pass_context
-def cmd_ai_analyze(ctx):
+def cmd_ai_analyze(ctx, dry_run, yes):
     """Analyze the current challenge directory with AI."""
-    config = _load_config(ctx.obj)
-    
-    api_key = config.llm_api_key
-    if not api_key:
+    config: Optional[ConfigManager] = None
+    if dry_run:
+        env_path = ctx.obj.get("env")
+        try:
+            config = load_from_env(env_path) if env_path else resolve_config()
+        except (FileNotFoundError, ValueError):
+            config = None
+    else:
+        config = _load_config(ctx.obj)
+
+    api_key = config.llm_api_key if config is not None else ""
+    if not dry_run and not api_key:
         render_error(
-            "API Key Missing", 
-            "LLM API Key eksik. Lütfen .env dosyanıza LLM_API_KEY ekleyin veya 'ctf set llm_api_key <key>' komutunu kullanın."
+            "API Key Missing",
+            "LLM API Key eksik. Lütfen .env dosyanıza LLM_API_KEY ekleyin veya "
+            "'ctf set llm_api_key --prompt' komutunu kullanın.",
         )
         sys.exit(1)
-        
+
+    extra_secrets = ()
+    flag_format = ""
+    if config is not None:
+        extra_secrets = tuple(
+            s
+            for s in (config.llm_api_key, config.api_token, config.discord_webhook_url)
+            if isinstance(s, str) and s.strip()
+        )
+        flag_format = config.flag_format
+
     cwd = Path.cwd()
-    
+
     async def _run():
         from src.ai_assistant import analyze_challenge_with_llm
-        success = await analyze_challenge_with_llm(cwd, api_key)
+
+        success = await analyze_challenge_with_llm(
+            cwd,
+            api_key,
+            dry_run=dry_run,
+            auto_approve=yes,
+            extra_secrets=extra_secrets,
+            flag_format=flag_format,
+        )
         return 0 if success else 1
-        
+
     sys.exit(asyncio.run(_run()))
 
 

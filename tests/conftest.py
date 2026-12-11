@@ -13,6 +13,7 @@ from click.testing import CliRunner
 
 from src.workspace_manager import init_workspace
 from tests.fixtures.mock_ctfd_server import MockCTFdServer
+from tests.fixtures.mock_gemini_server import MockGeminiServer
 
 LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
 
@@ -210,6 +211,17 @@ def cli_runner() -> CliRunner:
 async def mock_ctfd_server() -> AsyncIterator[MockCTFdServer]:
     """Start and reliably tear down a local loopback MockCTFdServer."""
     server = MockCTFdServer()
+    await server.start()
+    try:
+        yield server
+    finally:
+        await server.stop()
+
+
+@pytest.fixture
+async def mock_gemini_server() -> AsyncIterator[MockGeminiServer]:
+    """Start and reliably tear down a local loopback MockGeminiServer."""
+    server = MockGeminiServer()
     await server.start()
     try:
         yield server

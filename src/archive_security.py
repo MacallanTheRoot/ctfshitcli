@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import errno
 import logging
+import math
 import os
 import re
 import secrets
@@ -64,12 +65,38 @@ class ArchiveSecurityError(ValueError):
 class ArchiveLimits:
     """Resource boundaries enforced during archive preflight and streamed extraction."""
 
+    max_archive_bytes: int = 256 * 1024 * 1024  # 256 MiB
     max_members: int = 1000
     max_file_bytes: int = 100 * 1024 * 1024  # 100 MiB
     max_total_bytes: int = 256 * 1024 * 1024  # 256 MiB
     max_path_depth: int = 32
     max_compression_ratio: Optional[float] = 100.0
     min_ratio_check_bytes: int = 1 * 1024 * 1024  # 1 MiB
+
+    def __post_init__(self) -> None:
+        for field_name in (
+            "max_archive_bytes",
+            "max_members",
+            "max_file_bytes",
+            "max_total_bytes",
+            "max_path_depth",
+            "min_ratio_check_bytes",
+        ):
+            val = getattr(self, field_name)
+            if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+                raise ValueError(f"{field_name} must be a positive integer, got {val!r}")
+        if self.max_compression_ratio is not None:
+            if isinstance(self.max_compression_ratio, bool) or not isinstance(
+                self.max_compression_ratio, (int, float)
+            ):
+                raise ValueError(
+                    f"max_compression_ratio must be a positive number or None, got {self.max_compression_ratio!r}"
+                )
+            ratio = float(self.max_compression_ratio)
+            if not math.isfinite(ratio) or ratio <= 0.0:
+                raise ValueError(
+                    f"max_compression_ratio must be a finite positive number, got {self.max_compression_ratio!r}"
+                )
 
 
 @dataclass(frozen=True)
@@ -315,20 +342,25 @@ def _validate_zip_members(
     return validated
 
 
-def _validate_tar_members(
-    members: Sequence[tarfile.TarInfo],
+def _collect_and_validate_tar_members(
+    tf: tarfile.TarFile,
     limits: ArchiveLimits,
     archive_size: int,
-) -> List[_ValidatedMember]:
-    if len(members) > limits.max_members:
-        raise ArchiveSecurityError(
-            f"Archive exceeds maximum member count ({len(members)} > {limits.max_members})."
-        )
-
+) -> Tuple[List[_ValidatedMember], List[tarfile.TarInfo]]:
+    raw_members: List[tarfile.TarInfo] = []
     validated: List[_ValidatedMember] = []
     declared_total = 0
+    seen_count = 0
 
-    for idx, member in enumerate(members):
+    while True:
+        member = tf.next()
+        if member is None:
+            break
+        seen_count += 1
+        if seen_count > limits.max_members:
+            raise ArchiveSecurityError(
+                f"Archive exceeds maximum member count (> {limits.max_members})."
+            )
         if (
             member.issym()
             or member.islnk()
@@ -366,18 +398,20 @@ def _validate_tar_members(
                 f"Archive exceeds maximum total extracted size ({declared_total} > {limits.max_total_bytes})."
             )
 
+        source_index = len(raw_members)
+        raw_members.append(member)
         validated.append(
             _ValidatedMember(
                 parts=parts,
                 is_dir=is_dir,
                 declared_size=member.size,
                 compressed_size=0,
-                source_index=idx,
+                source_index=source_index,
             )
         )
 
     _check_compression_ratio(declared_total, archive_size, limits, "aggregate payload")
-    return validated
+    return validated, raw_members
 
 
 def _ensure_stage_subdirs(stage_root: Path, dir_parts: Tuple[str, ...]) -> Path:
@@ -585,18 +619,42 @@ def extract_archive_safely(
     if not is_supported_archive(archive_path):
         raise ValueError(f"Unsupported archive format: {archive_path.name}")
 
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    arc_fd: Optional[int] = None
     try:
-        arc_stat = os.lstat(archive_path)
+        arc_fd = os.open(archive_path, os.O_RDONLY | o_nofollow)
+        arc_stat = os.fstat(arc_fd)
     except OSError as exc:
+        if arc_fd is not None:
+            try:
+                os.close(arc_fd)
+            except OSError:
+                pass
+        if exc.errno == errno.ELOOP:
+            raise ArchiveSecurityError(
+                f"Refusing to extract non-regular or symlink archive: {archive_path.name}"
+            ) from exc
         raise ArchiveSecurityError(f"Archive is not accessible: {archive_path.name}") from exc
-    if stat.S_ISLNK(arc_stat.st_mode) or not stat.S_ISREG(arc_stat.st_mode):
+
+    if not stat.S_ISREG(arc_stat.st_mode):
+        os.close(arc_fd)
         raise ArchiveSecurityError(f"Refusing to extract non-regular or symlink archive: {archive_path.name}")
+
+    archive_size = arc_stat.st_size
+    if archive_size > active_limits.max_archive_bytes:
+        os.close(arc_fd)
+        raise ArchiveSecurityError(
+            f"Archive exceeds maximum compressed archive size "
+            f"({archive_size} > {active_limits.max_archive_bytes}): {archive_path.name}"
+        )
 
     try:
         dest_stat = os.lstat(dest_dir)
     except OSError as exc:
+        os.close(arc_fd)
         raise ArchiveSecurityError(f"Extraction destination is not accessible: {dest_dir}") from exc
     if stat.S_ISLNK(dest_stat.st_mode) or not stat.S_ISDIR(dest_stat.st_mode):
+        os.close(arc_fd)
         raise ArchiveSecurityError(f"Refusing to extract into symlink or non-directory: {dest_dir}")
 
     dest_root = dest_dir.resolve()
@@ -605,12 +663,12 @@ def extract_archive_safely(
         archive_resolved.name.lower() if archive_resolved.parent == dest_root else None
     )
     is_zip = archive_path.name.lower().endswith(".zip")
-    archive_size = arc_stat.st_size
 
     stage_root: Optional[Path] = None
+    arc_fp = os.fdopen(arc_fd, "rb")
     try:
         if is_zip:
-            with zipfile.ZipFile(archive_path, "r") as zf:
+            with zipfile.ZipFile(arc_fp, "r") as zf:
                 if password:
                     zf.setpassword(password.encode("utf-8"))
                 infos = zf.infolist()
@@ -644,9 +702,8 @@ def extract_archive_safely(
                             ) from exc
                         raise
         else:
-            with tarfile.open(archive_path, "r:*") as tf:
-                members = tf.getmembers()
-                entries = _validate_tar_members(members, active_limits, archive_size)
+            with tarfile.open(fileobj=arc_fp, mode="r:*") as tf:
+                entries, members = _collect_and_validate_tar_members(tf, active_limits, archive_size)
                 _assert_dest_tree_safe_for_new_entries(dest_root, entries, archive_name_cf)
 
                 stage_root = dest_root / f".ctf_extract_{secrets.token_hex(8)}.tmp"
@@ -674,6 +731,7 @@ def extract_archive_safely(
                             member_label=member.name,
                         )
 
+        arc_fp.close()
         if supports_dir_fd():
             committed = _commit_staged_tree_posix(dest_root, stage_root, entries)
         else:
@@ -696,5 +754,10 @@ def extract_archive_safely(
 
         return committed
     finally:
+        if not arc_fp.closed:
+            try:
+                arc_fp.close()
+            except OSError:
+                pass
         if stage_root is not None and os.path.lexists(stage_root):
             shutil.rmtree(stage_root, ignore_errors=True)
