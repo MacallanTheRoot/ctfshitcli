@@ -172,3 +172,81 @@ def test_cli_init_and_set_sanitize_credential_bearing_urls(
 
     log_text = (tmp_path / "ctf_client.log").read_text(encoding="utf-8") + (ws / "ctf_client.log").read_text(encoding="utf-8")
     _assert_no_canary(log_text, "CanaryCliInitPass", "CanaryCliInitTok", "CanaryCliSetPass", "CanaryCliSetTok")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("raw_url", "canaries", "must_contain"),
+    [
+        (
+            "https://user:p@ssCanaryMulti@ctf.example.invalid:badport/?token=CanaryMultiTok",
+            ("p@ssCanaryMulti", "ssCanaryMulti", "CanaryMultiTok"),
+            ("[REDACTED]", "ctf.example.invalid"),
+        ),
+        (
+            "https://a@b@CanaryMid@ctf.example.invalid/path",
+            ("a@b", "CanaryMid"),
+            ("[REDACTED]@ctf.example.invalid/path",),
+        ),
+        (
+            "user:p@ssCanaryNoScheme@ctf.example.invalid/path",
+            ("p@ssCanaryNoScheme", "CanaryNoScheme"),
+            ("[REDACTED]@ctf.example.invalid/path",),
+        ),
+        (
+            "//user:p@ssCanaryNetPath@ctf.example.invalid:bad/path",
+            ("p@ssCanaryNetPath", "CanaryNetPath"),
+            ("[REDACTED]@ctf.example.invalid",),
+        ),
+        (
+            "https://cdn.example.invalid/obj?X-Amz-Signature=CanaryAmzSig&X-Amz-Credential=CanaryAmzCred&X-Amz-Security-Token=CanaryAmzSec&X-Goog-Signature=CanaryGoogSig&ok=1",
+            ("CanaryAmzSig", "CanaryAmzCred", "CanaryAmzSec", "CanaryGoogSig"),
+            ("[REDACTED]", "ok=1"),
+        ),
+    ],
+)
+def test_residual_multi_at_and_signed_cdn_url_redaction(
+    raw_url: str,
+    canaries: tuple[str, ...],
+    must_contain: tuple[str, ...],
+) -> None:
+    sanitized = sanitize_url(raw_url)
+    for canary in canaries:
+        assert canary not in sanitized
+    for expected in must_contain:
+        assert expected in sanitized
+
+    if raw_url.startswith(("http://", "https://")):
+        redacted = redact_text(f"err={raw_url}")
+        for canary in canaries:
+            assert canary not in redacted
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "problematic_url",
+    [
+        "https://ctf.example.invalid/path\\",
+        "https://ctf.example.invalid/a\\b",
+        "https://ctf.example.invalid/\x1b]8;;https://evil.invalid\x07",
+        "https://ctf.example.invalid/foo\r\nbar",
+        "https://ctf.example.invalid/foo\x9cbar",
+    ],
+)
+def test_rich_hyperlink_formatter_rejects_backslashes_and_control_chars(
+    problematic_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw_console = Console(force_terminal=True, color_system="truecolor", highlight=False, width=120)
+    monkeypatch.setattr(ui_renderer, "console", raw_console)
+
+    markup = ui_renderer._format_safe_url_markup(problematic_url)
+    assert "[link=" not in markup
+
+    with raw_console.capture() as cap:
+        raw_console.print(markup)
+    raw_out = cap.get()
+    assert "\x1b]8;" not in raw_out
+    assert "\x07" not in raw_out
+    assert "\x9c" not in raw_out
+    assert "evil.invalid" not in raw_out or "https://ctf.example.invalid/" in raw_out

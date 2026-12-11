@@ -12,7 +12,8 @@ v2.0 Additions:
 """
 
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence, Union
+from urllib.parse import urlsplit
 
 from rich.columns import Columns
 from rich.console import Console
@@ -23,7 +24,7 @@ from rich.table import Table
 from rich.text import Text
 from rich.tree import Tree
 
-from src.security import REDACTED_PLACEHOLDER, redact_value, sanitize_url
+from src.security import REDACTED_PLACEHOLDER, redact_value, sanitize_url, strip_control_chars
 
 # ─── Global Console ───────────────────────────────────────────────────────────
 # force_terminal=True ensures colours render in all environments
@@ -360,16 +361,25 @@ def _format_safe_url_markup(url: str) -> str:
     """Format a URL for Rich output without exposing credentials in text or OSC 8 hyperlinks."""
     raw = str(url).strip()
     safe = sanitize_url(raw)
+    has_control = any(ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F for ch in safe)
     if (
         safe == raw
         and safe.startswith(("http://", "https://"))
         and "[" not in safe
         and "]" not in safe
+        and "\\" not in safe
         and REDACTED_PLACEHOLDER not in safe
+        and not has_control
         and not any(ch.isspace() for ch in safe)
     ):
-        return f"[link={safe}]{escape(safe)}[/link]"
-    return escape(safe)
+        try:
+            parsed = urlsplit(safe)
+            if parsed.netloc and "@" not in parsed.netloc and parsed.hostname:
+                _ = parsed.port
+                return f"[link={safe}]{escape(safe)}[/link]"
+        except ValueError:
+            pass
+    return escape(strip_control_chars(safe))
 
 
 def render_workspace_init(
@@ -501,8 +511,8 @@ def render_config_panel(config) -> None:
 # ─── Download Summary ─────────────────────────────────────────────────────────
 
 def render_download_summary(
-    downloaded: List[str],
-    failed: List[str],
+    downloaded: Sequence[Union[str, Path]],
+    failed: Sequence[Union[str, Path]],
     dest_dir: Path,
 ) -> None:
     """Render summary of downloaded files."""
@@ -510,13 +520,13 @@ def render_download_summary(
     if downloaded:
         lines.append(f"[bold green]✔ Downloaded {len(downloaded)} files[/bold green]")
         for f in downloaded:
-            lines.append(f"  [dim]↳ {f}[/dim]")
+            lines.append(f"  [dim]↳ {escape(strip_control_chars(str(f)))}[/dim]")
     if failed:
         lines.append(f"[bold red]✗ Failed to download {len(failed)} files[/bold red]")
         for f in failed:
-            lines.append(f"  [dim]↳ {f}[/dim]")
+            lines.append(f"  [dim]↳ {escape(strip_control_chars(str(f)))}[/dim]")
 
-    content = "\n".join(lines) + f"\n\n[dim]→ {dest_dir}[/dim]"
+    content = "\n".join(lines) + f"\n\n[dim]→ {escape(strip_control_chars(str(dest_dir)))}[/dim]"
     style   = "green" if not failed else "yellow"
     title   = (
         "[bold green]✔  Download Complete[/bold green]"

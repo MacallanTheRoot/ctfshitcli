@@ -8,6 +8,7 @@ Python 3.9+ standard-library only.
 from __future__ import annotations
 
 import errno
+import ipaddress
 import json
 import logging
 import os
@@ -15,9 +16,12 @@ import re
 import secrets
 import stat
 import traceback
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, List, Tuple
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+from yarl import URL
 
 REDACTED_PLACEHOLDER = "[REDACTED]"
 
@@ -54,6 +58,11 @@ _SENSITIVE_QUERY_KEYS = frozenset(
         "sig",
         "signature",
         "webhook",
+        "x-amz-signature",
+        "x-amz-credential",
+        "x-amz-security-token",
+        "x-goog-signature",
+        "x-goog-credential",
     }
 )
 
@@ -72,9 +81,9 @@ _AUTH_SCHEME_TOKEN_RE = re.compile(
 _CTFD_TOKEN_RE = re.compile(r"\bctfd_[^\s'\"<>()\[\]{},;]+")
 _GOOGLE_API_KEY_RE = re.compile(r"\bAIza[0-9A-Za-z_-]{10,}\b")
 _SENSITIVE_QUERY_PARAM_RE = re.compile(
-    r"(?i)([?&](?:key|api_key|apikey|token|access_token|auth|secret|password|passwd|sig|signature|webhook)=)([^&#\s'\"<>]+)"
+    r"(?i)([?&](?:key|api_key|apikey|token|access_token|auth|secret|password|passwd|sig|signature|webhook|x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|x-goog-credential)=)([^&#\s'\"<>]+)"
 )
-_URL_USERINFO_RE = re.compile(r"(?i)(https?://)([^/\s@'\"<>]+)@")
+_URL_USERINFO_RE = re.compile(r"(?i)((?:https?|ftp|ftps|ws|wss)://)([^/\s?#'\"<>]+)@")
 _STRUCTURED_KV_RE = re.compile(
     r"(?i)\b(ctf_token|llm_api_key|discord_webhook_url|api_token|api_key|webhook_url|x-goog-api-key)"
     r"(\s*[:=]\s*)(?:'[^']*'|\"[^\"]*\"|[^\s,;}\]]+)"
@@ -98,6 +107,39 @@ def redact_value(value: object, *, empty_placeholder: str = "<not set>") -> str:
     return REDACTED_PLACEHOLDER
 
 
+def strip_control_chars(text: str) -> str:
+    """Strip C0, DEL, and C1 terminal control characters from text."""
+    return "".join(
+        ch for ch in str(text) if not (ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F)
+    )
+
+
+def _redact_authority_userinfo(raw: str) -> str:
+    """Redact all userinfo up to the last '@' in an authority segment."""
+    if raw.startswith("//"):
+        prefix = "//"
+        body = raw[2:]
+    elif "://" in raw:
+        idx = raw.index("://") + 3
+        prefix = raw[:idx]
+        body = raw[idx:]
+    else:
+        prefix = ""
+        body = raw
+
+    cut = len(body)
+    for sep in ("/", "?", "#"):
+        pos = body.find(sep)
+        if pos != -1 and pos < cut:
+            cut = pos
+    authority = body[:cut]
+    rest = body[cut:]
+    if "@" in authority:
+        _, host_part = authority.rsplit("@", 1)
+        return f"{prefix}{REDACTED_PLACEHOLDER}@{host_part}{rest}"
+    return raw
+
+
 def sanitize_url(url: str) -> str:
     """Redact credentials, webhook secrets, and sensitive query parameters in a URL."""
     raw = str(url).strip()
@@ -106,21 +148,26 @@ def sanitize_url(url: str) -> str:
     try:
         parsed = urlsplit(raw)
         if not parsed.netloc and "@" in raw.split("/", 1)[0]:
-            head, rest = raw.split("@", 1)
+            head, rest = raw.split("/", 1)[0].rsplit("@", 1)
+            suffix = raw[len(raw.split("/", 1)[0]) :]
             if ":" in head or not parsed.scheme:
-                return redact_text(f"{REDACTED_PLACEHOLDER}@{rest}")
+                return redact_text(f"{REDACTED_PLACEHOLDER}@{rest}{suffix}")
 
         host = (parsed.hostname or "").lower()
         if host.endswith(("discord.com", "discordapp.com")) and _DISCORD_WEBHOOK_PATH_RE.match(parsed.path or ""):
             return REDACTED_PLACEHOLDER
 
         netloc = parsed.netloc
-        if parsed.username is not None or parsed.password is not None:
-            host_part = parsed.hostname or ""
-            if ":" in host_part and not host_part.startswith("["):
-                host_part = f"[{host_part}]"
-            port_part = f":{parsed.port}" if parsed.port is not None else ""
-            netloc = f"{REDACTED_PLACEHOLDER}@{host_part}{port_part}"
+        if "@" in netloc or parsed.username is not None or parsed.password is not None:
+            if parsed.hostname is not None:
+                host_part = parsed.hostname
+                if ":" in host_part and not host_part.startswith("["):
+                    host_part = f"[{host_part}]"
+                port_part = f":{parsed.port}" if parsed.port is not None else ""
+                netloc = f"{REDACTED_PLACEHOLDER}@{host_part}{port_part}"
+            else:
+                _, host_part = netloc.rsplit("@", 1)
+                netloc = f"{REDACTED_PLACEHOLDER}@{host_part}"
 
         query = parsed.query
         if query:
@@ -133,7 +180,7 @@ def sanitize_url(url: str) -> str:
 
         return urlunsplit((parsed.scheme, netloc, parsed.path, query, parsed.fragment))
     except ValueError:
-        return redact_text(raw)
+        return redact_text(_redact_authority_userinfo(raw))
 
 
 def redact_text(text: str, *, extra_secrets: Iterable[str] = ()) -> str:
@@ -510,3 +557,156 @@ def write_text_file_atomic(target_path: Path, content: str, *, mode: int = 0o644
                 os.unlink(tmp_path)
             except OSError:
                 pass
+
+
+# ─── HTTP Origin & URL Validation ────────────────────────────────────────────
+
+_DEFAULT_HTTP_PORTS = {"http": 80, "https": 443}
+_IPV4_NON_CANONICAL_RE = re.compile(r"^(?:0\d+|0x[0-9a-f]+)(?:\.|$)|^\d+$", re.IGNORECASE)
+_SENSITIVE_METADATA_HOSTS = frozenset({"metadata.google.internal", "metadata.goog"})
+_LINK_LOCAL_V4_NET = ipaddress.ip_network("169.254.0.0/16")
+_LINK_LOCAL_V6_NET = ipaddress.ip_network("fe80::/10")
+_AWS_METADATA_V6 = ipaddress.ip_address("fd00:ec2::254")
+
+
+@dataclass(frozen=True)
+class HttpOrigin:
+    """Canonical HTTP(S) origin `(scheme, host, port)`."""
+
+    scheme: str
+    host: str
+    port: int
+
+
+def _canonicalize_host(raw_host: str) -> str:
+    host = raw_host.strip().rstrip(".").lower()
+    if not host:
+        raise ValueError("URL host must not be empty.")
+    if "%" in host or "\\" in host or any(ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F for ch in host):
+        raise ValueError("URL host contains unsafe characters.")
+
+    # Reject non-canonical IPv4 aliases (e.g. 2130706433 or octal 0177.0.0.1)
+    if _IPV4_NON_CANONICAL_RE.match(host) or (
+        all(part.isdigit() for part in host.split(".")) and len(host.split(".")) != 4
+    ):
+        raise ValueError("Non-canonical numeric IPv4 host is not permitted.")
+
+    try:
+        ip = ipaddress.ip_address(host)
+        return ip.compressed
+    except ValueError:
+        pass
+
+    # If all dot-segments look numeric (like 0177.0.0.1), ip_address already rejected it
+    if all(part.isdigit() for part in host.split(".") if part):
+        raise ValueError("Malformed IPv4 host.")
+
+    try:
+        ascii_host = host.encode("idna").decode("ascii").lower()
+    except UnicodeError as exc:
+        raise ValueError("Invalid IDNA hostname.") from exc
+
+    if not ascii_host or any(ch.isspace() or ch in "/\\@?#%" for ch in ascii_host):
+        raise ValueError("URL host contains invalid characters.")
+    return ascii_host
+
+
+def parse_http_origin(url: str, *, allow_userinfo: bool = False) -> HttpOrigin:
+    """
+    Parse and validate an HTTP/HTTPS URL into a canonical `HttpOrigin`.
+
+    Uses both `urllib.parse.urlsplit` and `yarl.URL` to reject parser differentials.
+    """
+    if not isinstance(url, str):
+        raise ValueError("URL must be a string.")
+    raw = url.strip()
+    if not raw:
+        raise ValueError("URL must not be empty.")
+    if any(ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F or ch.isspace() for ch in raw):
+        raise ValueError("URL contains whitespace or control characters.")
+
+    parsed = urlsplit(raw)
+    scheme = parsed.scheme.lower()
+    if scheme not in _DEFAULT_HTTP_PORTS:
+        raise ValueError(f"Unsupported URL scheme: {parsed.scheme!r}")
+    if not parsed.netloc or not parsed.hostname:
+        raise ValueError("URL must include a valid host.")
+    if "\\" in parsed.netloc:
+        raise ValueError("URL authority must not contain backslashes.")
+
+    if not allow_userinfo and (
+        "@" in parsed.netloc or parsed.username is not None or parsed.password is not None
+    ):
+        raise ValueError("Embedded URL credentials are not permitted.")
+
+    port = parsed.port if parsed.port is not None else _DEFAULT_HTTP_PORTS[scheme]
+    if not (1 <= port <= 65535):
+        raise ValueError(f"Invalid URL port: {port}")
+
+    canon_host = _canonicalize_host(parsed.hostname)
+
+    try:
+        yarl_url = URL(raw)
+    except Exception as exc:
+        raise ValueError("Malformed URL.") from exc
+
+    if (yarl_url.scheme or "").lower() != scheme:
+        raise ValueError("URL scheme parser mismatch.")
+    if not allow_userinfo and (yarl_url.raw_user is not None or yarl_url.raw_password is not None):
+        raise ValueError("Embedded URL credentials are not permitted.")
+    yarl_host = yarl_url.host
+    if not yarl_host:
+        raise ValueError("URL host parser mismatch.")
+    if _canonicalize_host(yarl_host) != canon_host:
+        raise ValueError("URL host parser mismatch.")
+    yarl_port = yarl_url.port if yarl_url.port is not None else _DEFAULT_HTTP_PORTS[scheme]
+    if yarl_port != port:
+        raise ValueError("URL port parser mismatch.")
+
+    return HttpOrigin(scheme=scheme, host=canon_host, port=port)
+
+
+def is_loopback_host(host: str) -> bool:
+    """Return True when canonical `host` is a loopback hostname or IP literal."""
+    norm = host.strip().lower()
+    if norm == "localhost" or norm.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(norm)
+    except ValueError:
+        return False
+    if ip.is_loopback:
+        return True
+    mapped = getattr(ip, "ipv4_mapped", None)
+    return bool(mapped is not None and mapped.is_loopback)
+
+
+def is_sensitive_local_host(host: str, *, allow_loopback: bool) -> bool:
+    """Return True if `host` targets metadata, link-local, unspecified, or disallowed loopback addresses."""
+    norm = host.strip().lower()
+    if norm in _SENSITIVE_METADATA_HOSTS:
+        return True
+
+    if not allow_loopback and is_loopback_host(norm):
+        return True
+
+    try:
+        ip = ipaddress.ip_address(norm)
+    except ValueError:
+        return False
+    if ip.is_unspecified or ip.is_link_local or ip == _AWS_METADATA_V6:
+        return True
+
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:
+        if mapped.is_unspecified or mapped in _LINK_LOCAL_V4_NET:
+            return True
+        if not allow_loopback and mapped.is_loopback:
+            return True
+
+    if isinstance(ip, ipaddress.IPv4Address) and ip in _LINK_LOCAL_V4_NET:
+        return True
+    if isinstance(ip, ipaddress.IPv6Address) and ip in _LINK_LOCAL_V6_NET:
+        return True
+
+    return False

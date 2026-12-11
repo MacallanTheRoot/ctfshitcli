@@ -30,8 +30,8 @@ Run `ctf script list` to see categories, and `ctf script generate <name>` to dro
 ### 👁️ Watchdog & Auto Submitter (`ctf watch`)
 Never worry about submitting flags manually again. The daemon runs in the background and watches your workspace for any `flag.txt` creation. It dynamically uses your custom `flag_format` (set via `ctf set flag_format CTF{}`) to parse the flag using regex, submits it to the CTFd API, logs the attempt locally, and can even trigger a **Discord Webhook** notification to alert your team!
 
-### 📥 Smart Downloader & Password Cracker (`ctf pull`)
-Downloading attachments is now fully asynchronous and safe against zip-slip path traversal attacks. Even better: if a zip file is password protected and the challenge description contains the password (e.g., "Password: 1234"), `ctf pull --extract` automatically extracts the password via Regex and unlocks the archive for you.
+### 📥 Smart Downloader & Safe Archive Extraction (`ctf pull`)
+Downloading attachments is asynchronous, memory-efficient, and enforces trusted-origin authentication boundaries: CTFd `Authorization` headers and cookies are sent only to the configured CTFd origin and are stripped on external CDN URLs or cross-origin redirects (while preserving signed CDN query parameters). `ctf pull --extract` validates archive members and resource limits before committing files, supports `.zip`, `.tar.gz`, `.tgz`, `.tar.bz2`, and `.tar.xz`, and detects archive passwords in challenge descriptions without echoing raw passwords to the terminal.
 
 ### 🏗️ Deterministic Workspace Manager
 - **`ctf init`:** Initializes a local SQLite cache and `.ctf_config.json`.
@@ -85,6 +85,9 @@ pip install -e .
 - **Secure Credential Entry:** Prefer `ctf set <key> --prompt` (and `ctf init`'s hidden prompt) when entering API tokens, LLM keys, or Discord webhook URLs so secrets are not echoed or stored in shell history. Positional `ctf set <key> <value>` and `ctf init -t <token>` remain supported for backward compatibility, and arguments passed directly on the command line may be visible in shell history or process listings.
 - **Historical Log Notice:** Existing `ctf_client.log` files created with earlier versions may contain previously logged plaintext credentials. If exposure is suspected, inspect or remove old log files and rotate affected tokens or webhook URLs.
 - **Workspace Path Containment:** `ctf add` validates `<category>/<name>` paths against the trusted workspace root and rejects traversal segments (`..`, `.`), unintended absolute paths, backslashes, control characters, and unsafe symlinks.
+- **Trusted-Origin Attachment Downloads:** `ctf pull` sends CTFd authentication headers only to the configured CTFd origin (`scheme`, canonical `host`, effective `port`), strips credentials and cookies on external URLs and cross-origin redirects (up to 5 hops, rejecting HTTPS-to-HTTP downgrades and restricted local/metadata targets), and preserves signed external CDN query parameters.
+- **Attachment Integrity & Cleanup:** Attachment filenames and destinations are validated against traversal, protected workspace files, intra-batch duplicates, and symlinks/non-regular targets. Streams write to private temporary `.part` files and atomically replace targets on completion, cleaning up partial files on failure without clobbering existing files.
+- **Safe Archive Extraction & Resource Limits:** `ctf pull --extract` supports `.zip`, `.tar.gz`, `.tgz`, `.tar.bz2`, and `.tar.xz`, rejecting traversal paths, symlinks, hardlinks, devices, FIFOs, sparse entries, duplicate paths, and collisions with existing or protected workspace files. Default extraction limits cap archives at `1,000` members, `100 MiB` per file, `256 MiB` total, path depth `32`, and `100x` compression ratio above `1 MiB`. Failed or rejected extractions retain the archive and do not commit partial files; these protections do not constitute OS-level sandboxing of extracted file contents.
 
 ---
 
@@ -116,8 +119,8 @@ Kategorileri görmek için `ctf script list`, istediğiniz betiği dizine kopyal
 ### 👁️ Watchdog ve Otomatik Gönderici (`ctf watch`)
 Flag bulduğunuzda submit etmekle uğraşmayın. Arka planda çalışan bu iblis (daemon), çalışma alanınızı izler. Bir yere `flag.txt` yazıldığı an milisaniyeler içinde Regex ile flag'i yakalar. Hatta `ctf set flag_format CTF{}` komutuyla tanımladığınız özel formatlara dinamik uyum sağlar. Başarılı gönderimleri lokal diske kaydeder ve dilerseniz takımınızın **Discord kanalına anında Webhook** atar!
 
-### 📥 Akıllı İndirici ve Şifre Kırıcı (`ctf pull`)
-Dosya ekleri `aiohttp` ile asenkron ve çoklu olarak inerken, zip-slip zafiyetlerine karşı güvenle çıkarılır (`--extract`). En güzel yanı: Eğer indirilen arşiv parola korumalıysa ve soru açıklamasında (örn: "Şifre: 1234") parola verilmişse, ajanımız bu parolayı Regex ile algılar ve arşivi sizin yerinize otomatik kırarak dosyaları dizine serer!
+### 📥 Akıllı İndirici ve Güvenli Arşiv Çıkarma (`ctf pull`)
+Dosya ekleri `aiohttp` ile asenkron olarak indirilir ve güvenilen kaynak (trusted-origin) kimlik doğrulama sınırlarını uygular: CTFd `Authorization` başlıkları ve çerezleri yalnızca yapılandırılmış CTFd kaynağına gönderilir; harici CDN URL'lerinde ve kaynaklar arası yönlendirmelerde temizlenir (imzalı CDN sorgu parametreleri korunur). `ctf pull --extract`, `.zip`, `.tar.gz`, `.tgz`, `.tar.bz2` ve `.tar.xz` arşivlerini doğrulayıp kaynak sınırları içinde çıkarır ve soru açıklamasındaki arşiv parolasını terminale düz metin yazdırmadan kullanır.
 
 ### 🏗️ Deterministik Çalışma Alanı Yöneticisi
 - **`ctf init`:** Lokal bir SQLite önbelleği ve `.ctf_config.json` başlatır.
@@ -171,6 +174,9 @@ pip install -e .
 - **Güvenli Gizli Anahtar Girişi:** Token, LLM anahtarı veya Discord webhook URL'si girerken kabuk geçmişinde ve işlem listelerinde görünmemesi için `ctf set <anahtar> --prompt` (ve `ctf init` gizli istemi) tercih edilmelidir. Geriye dönük uyumluluk için konumsal argümanlar desteklenmeye devam eder.
 - **Eski Log Uyarısı:** Önceki sürümlerde oluşturulmuş `ctf_client.log` dosyaları düz metin kimlik bilgileri içerebilir; şüphe durumunda eski logları temizleyip ilgili anahtarları yenileyin.
 - **Çalışma Alanı Yol Doğrulaması:** `ctf add`, yolları güvenilen çalışma alanı kökü içinde doğrular; üst dizin geçişlerini (`..`, `.`), mutlak yolları, ters eğik çizgileri ve güvenli olmayan sembolik bağlantıları reddeder.
+- **Güvenilen Kaynaklı Ek İndirme:** `ctf pull`, CTFd kimlik doğrulama başlıklarını yalnızca yapılandırılmış CTFd kaynağına (`şema`, `sunucu`, `port`) gönderir; harici URL'lerde ve kaynaklar arası yönlendirmelerde (en fazla 5 yönlendirme, HTTPS→HTTP düşüşü ve kısıtlı yerel/metadata hedefleri reddedilir) kimlik bilgilerini ve çerezleri kaldırır, imzalı CDN sorgu parametrelerini korur.
+- **Ek Bütünlüğü ve Temizleme:** Ek dosya adları ve hedefler yol geçişi, korunan çalışma alanı dosyaları, aynı görevdeki yinelenen adlar ve sembolik bağlantılara karşı doğrulanır. İndirmeler geçici `.part` dosyalarına akıtılır ve yalnızca başarıyla tamamlandığında atomik olarak hedefe taşınır; hata durumunda mevcut dosyalar korunur ve yarım kalan dosyalar temizlenir.
+- **Güvenli Arşiv Çıkarma ve Kaynak Sınırları:** `ctf pull --extract` `.zip`, `.tar.gz`, `.tgz`, `.tar.bz2` ve `.tar.xz` biçimlerini destekler; yol geçişlerini, sembolik/sabit bağlantıları, aygıt/FIFO/seyrek (sparse) girdileri, yinelenen yolları ve mevcut ya da korunan dosyalarla çakışmaları reddeder. Varsayılan sınırlar: en fazla `1.000` öğe, dosya başına `100 MiB`, toplam `256 MiB`, derinlik `32` ve `1 MiB` üzerinde `100x` sıkıştırma oranı. Başarısız çıkarmalarda arşiv silinmez; bu kontroller çıkarılan dosya içeriğinin işletim sistemi düzeyinde yalıtıldığı (sandbox) anlamına gelmez.
 
 ---
 **Lisans:** MIT  

@@ -6,26 +6,27 @@ Design:
   - download_challenge_files() fetches challenge details, extracts file URLs,
     and downloads each to the destination directory.
   - Uses aiohttp streaming for memory-efficient large file handling.
-  - Rich progress bar per file, with overall summary on completion.
-  - Handles both relative CTFd paths (/files/...) and absolute URLs.
-  - show_progress=False path downloads silently — used by 'pull --all' to
-    avoid nested rich Live context conflicts with the outer Progress bar.
-
-v3.0 additions:
-  - extract (bool): unpack .zip / .tar.gz into dest_dir after download.
-  - delete_archive (bool): remove the archive after extraction (default: keep).
+  - Enforces trusted-origin authentication boundaries and manual redirect checks.
+  - Validates attachment filenames and destination paths, streams via private
+    temporary files, and atomically replaces targets.
+  - Delegates archive extraction to src.archive_security.extract_archive_safely().
 """
 
+from __future__ import annotations
+
+import asyncio
 import logging
+import os
 import re
-import tarfile
-import zipfile
+import secrets
+import stat
 from pathlib import Path
-from typing import Any, Dict, List, Optional
-from urllib.parse import urlparse
+from typing import Any, Dict, List, Optional, Set
+from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 
 import aiohttp
 from rich.console import Console
+from rich.markup import escape
 from rich.progress import (
     BarColumn,
     DownloadColumn,
@@ -36,112 +37,222 @@ from rich.progress import (
     TransferSpeedColumn,
 )
 
-from src.api_client import CTFdAPIClient, APIError
+from src.api_client import APIError, CTFdAPIClient
+from src.archive_security import (
+    ArchiveLimits,
+    is_supported_archive,
+    extract_archive_safely,
+)
+from src.security import (
+    HttpOrigin,
+    ensure_contained_path,
+    is_loopback_host,
+    is_sensitive_local_host,
+    parse_http_origin,
+    redact_text,
+    sanitize_url,
+    strip_control_chars,
+    supports_dir_fd,
+    write_regular_file_at_fd,
+    write_text_file_atomic,
+)
 
 logger = logging.getLogger(__name__)
 console = Console()
 
 # Default chunk size for streaming (64 KB)
 CHUNK_SIZE = 65536
+DEFAULT_MAX_REDIRECTS = 5
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+
+PROTECTED_ATTACHMENT_NAMES: frozenset[str] = frozenset(
+    {
+        ".ctf_config.json",
+        ".challenge.json",
+        "flags.csv",
+        "attempts.json",
+        "ctf_client.log",
+        "readme.md",
+        "challenge_description.md",
+    }
+)
 
 
-def _extract_archive(archive_path: Path, dest_dir: Path, delete_after: bool = False, password: Optional[str] = None) -> List[Path]:
-    """
-    Extract a .zip or .tar.gz archive into dest_dir.
+class DownloadSecurityError(APIError):
+    """Raised when an attachment URL, redirect, or destination violates security policy."""
 
-    Performs a safety check to prevent path-traversal attacks (zip-slip):
-    all extracted members must resolve inside dest_dir.
 
-    Args:
-        archive_path: Path to the downloaded archive file.
-        dest_dir:     Destination directory for extracted files.
-        delete_after: If True, delete the archive file after extraction.
+def _safe_terminal_text(value: object) -> str:
+    return escape(strip_control_chars(redact_text(str(value))))
 
-    Returns:
-        List of Paths for extracted files.
 
-    Raises:
-        ValueError: If the archive type is unsupported.
-        Exception:  If extraction fails.
-    """
-    name   = archive_path.name.lower()
-    is_zip = name.endswith(".zip")
-    is_tar = name.endswith((".tar.gz", ".tgz", ".tar.bz2", ".tar.xz"))
+def _extract_archive(
+    archive_path: Path,
+    dest_dir: Path,
+    delete_after: bool = False,
+    password: Optional[str] = None,
+    *,
+    limits: Optional[ArchiveLimits] = None,
+) -> List[Path]:
+    """Extract a supported archive safely into `dest_dir`."""
+    return extract_archive_safely(
+        archive_path,
+        dest_dir,
+        delete_after=delete_after,
+        password=password,
+        limits=limits,
+    )
 
-    if not (is_zip or is_tar):
-        raise ValueError(f"Unsupported archive format: {archive_path.name}")
 
-    extracted: List[Path] = []
-    dest_dir = dest_dir.resolve()
-
-    try:
-        if is_zip:
-            with zipfile.ZipFile(archive_path, "r") as zf:
-                if password:
-                    zf.setpassword(password.encode("utf-8"))
-                for member in zf.infolist():
-                    target = (dest_dir / member.filename).resolve()
-                    # zip-slip guard
-                    if not str(target).startswith(str(dest_dir)):
-                        logger.warning(f"Skipping unsafe zip member: {member.filename}")
-                        continue
-                    try:
-                        zf.extract(member, dest_dir)
-                    except RuntimeError as e:
-                        if 'password' in str(e).lower() or 'bad password' in str(e).lower():
-                            logger.error(f"Failed to extract {member.filename}: Incorrect or missing password.")
-                            console.print(f"  [yellow]⚠ Archive might be password protected: {archive_path.name}[/yellow]")
-                        raise e
-                    extracted.append(target)
-        else:  # tar.*
-            with tarfile.open(archive_path, "r:*") as tf:
-                for member in tf.getmembers():
-                    target = (dest_dir / member.name).resolve()
-                    # tar-slip guard
-                    if not str(target).startswith(str(dest_dir)):
-                        logger.warning(f"Skipping unsafe tar member: {member.name}")
-                        continue
-                    tf.extract(member, dest_dir)
-                    extracted.append(target)
-
-        logger.info(
-            f"Extracted {len(extracted)} item(s) from {archive_path.name} → {dest_dir}"
+def _assert_allowed_target_host(origin: HttpOrigin, trusted_origin: HttpOrigin) -> None:
+    allow_loopback = is_loopback_host(trusted_origin.host)
+    if is_sensitive_local_host(origin.host, allow_loopback=allow_loopback):
+        raise DownloadSecurityError(
+            f"Refusing attachment request to restricted host: {origin.host}"
         )
-
-        if delete_after:
-            archive_path.unlink()
-            logger.info(f"Deleted archive: {archive_path.name}")
-
-    except Exception as e:
-        logger.error(f"Extraction failed for {archive_path.name}: {e}")
-        raise
-
-    return extracted
 
 
 def _resolve_file_url(base_url: str, file_url: str) -> str:
     """
-    Resolve a CTFd file URL to an absolute URL.
+    Resolve and validate a CTFd attachment URL against `base_url`.
 
-    CTFd returns file paths like:
-        /files/<hash>/challenge.zip?token=...
-    or full URLs like:
-        https://cdn.ctf.example.com/files/...
+    Rejects unsafe schemes, control characters, backslashes, embedded userinfo,
+    and restricted local/metadata destinations.
     """
-    if file_url.startswith(("http://", "https://")):
-        return file_url
-    base = base_url.rstrip("/")
-    path = file_url if file_url.startswith("/") else f"/{file_url}"
-    return f"{base}{path}"
+    if not isinstance(file_url, str) or not file_url.strip():
+        raise DownloadSecurityError("Attachment URL must not be empty.")
+
+    raw = file_url.strip()
+    if any(ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F or ch.isspace() for ch in raw):
+        raise DownloadSecurityError("Attachment URL contains unsafe whitespace or control characters.")
+
+    try:
+        base_origin = parse_http_origin(base_url, allow_userinfo=True)
+    except ValueError as exc:
+        raise DownloadSecurityError(f"Invalid CTFd base URL: {exc}") from exc
+
+    if raw.startswith("//"):
+        if "\\" in raw.split("/", 3)[2]:
+            raise DownloadSecurityError("Network-path attachment URL contains backslashes.")
+        resolved = f"{base_origin.scheme}:{raw}"
+    elif "://" in raw or re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", raw):
+        resolved = raw
+    else:
+        if raw.startswith("/\\") or "\\" in raw.split("?", 1)[0]:
+            raise DownloadSecurityError("Relative attachment URL contains backslashes.")
+        base_parts = urlsplit(base_url.strip())
+        clean_base_netloc = (
+            f"[{base_origin.host}]" if ":" in base_origin.host else base_origin.host
+        )
+        if base_parts.port is not None:
+            clean_base_netloc = f"{clean_base_netloc}:{base_parts.port}"
+        base_prefix = base_parts.path.rstrip("/")
+        rel = raw if raw.startswith("/") else f"/{raw}"
+        rel_parts = urlsplit(rel)
+        resolved = urlunsplit(
+            (base_origin.scheme, clean_base_netloc, f"{base_prefix}{rel_parts.path}", rel_parts.query, "")
+        )
+
+    try:
+        target_origin = parse_http_origin(resolved, allow_userinfo=False)
+    except ValueError as exc:
+        raise DownloadSecurityError(
+            f"Unsafe or unsupported attachment URL ({sanitize_url(raw)}): {exc}"
+        ) from exc
+
+    _assert_allowed_target_host(target_origin, base_origin)
+    return resolved
+
+
+def _validate_filename_token(name: str) -> str:
+    if not name or name in (".", ".."):
+        raise ValueError(f"Unsafe attachment filename: {name!r}")
+    if any(ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F for ch in name):
+        raise ValueError("Attachment filename contains control characters.")
+    if "/" in name or "\\" in name or _WINDOWS_DRIVE_RE.match(name):
+        raise ValueError(f"Attachment filename contains path separators or drive prefix: {name!r}")
+    return name
 
 
 def _extract_filename(file_url: str, fallback: str = "download") -> str:
-    """Extract a safe filename from a URL, stripping query strings."""
-    parsed   = urlparse(file_url)
-    name     = Path(parsed.path).name
-    if not name or not re.search(r"\.", name):
-        return fallback
-    return name
+    """Extract and validate a safe filename from a URL, stripping query strings."""
+    parsed = urlsplit(file_url)
+    path = parsed.path or ""
+    if not path or path.endswith("/"):
+        return _validate_filename_token(fallback)
+
+    raw_segment = path.rsplit("/", 1)[-1]
+    if not raw_segment:
+        return _validate_filename_token(fallback)
+
+    decoded_segment = unquote(raw_segment)
+    _validate_filename_token(raw_segment)
+    _validate_filename_token(decoded_segment)
+
+    if "." not in decoded_segment:
+        return _validate_filename_token(fallback)
+    return decoded_segment
+
+
+def _assert_safe_regular_destination(dest_path: Path) -> None:
+    try:
+        st = os.lstat(dest_path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        raise DownloadSecurityError(f"Refusing to overwrite symlink destination: {dest_path.name}")
+    if not stat.S_ISREG(st.st_mode):
+        raise DownloadSecurityError(f"Refusing to overwrite non-regular destination: {dest_path.name}")
+
+
+def validate_attachment_destination(
+    dest_dir: Path,
+    filename: str,
+    *,
+    seen_names: Optional[Set[str]] = None,
+) -> Path:
+    """Validate attachment filename, collision policy, containment, and target filesystem object."""
+    _validate_filename_token(filename)
+    lowered = filename.lower()
+    if lowered in PROTECTED_ATTACHMENT_NAMES:
+        raise ValueError(f"Refusing protected workspace filename: {filename!r}")
+
+    if seen_names is not None:
+        if lowered in seen_names:
+            raise ValueError(f"Duplicate attachment filename in challenge: {filename!r}")
+        seen_names.add(lowered)
+
+    dest_path = dest_dir / filename
+    try:
+        st = os.lstat(dest_path)
+    except FileNotFoundError:
+        return ensure_contained_path(dest_dir, dest_path)
+
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"Refusing symlink attachment destination: {filename!r}")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Refusing non-regular attachment destination: {filename!r}")
+
+    return ensure_contained_path(dest_dir, dest_path)
+
+
+def _parse_content_length(raw_value: Optional[str]) -> Optional[int]:
+    if not raw_value:
+        return None
+    cleaned = raw_value.strip()
+    if not (cleaned.isascii() and cleaned.isdigit()):
+        return None
+    val = int(cleaned)
+    return val if val > 0 else None
+
+
+def _build_external_session(reference_session: aiohttp.ClientSession) -> aiohttp.ClientSession:
+    return aiohttp.ClientSession(
+        cookie_jar=aiohttp.DummyCookieJar(),
+        timeout=reference_session.timeout,
+        trust_env=False,
+    )
 
 
 async def download_file(
@@ -152,47 +263,249 @@ async def download_file(
     progress: Optional[Progress] = None,
     task_id: Optional[Any] = None,
     chunk_size: int = CHUNK_SIZE,
+    *,
+    trusted_origin: Optional[HttpOrigin] = None,
+    external_session: Optional[aiohttp.ClientSession] = None,
+    max_redirects: int = DEFAULT_MAX_REDIRECTS,
+    dest_root: Optional[Path] = None,
 ) -> Path:
     """
-    Stream-download a single file from `url` to `dest_path`.
-
-    Args:
-        session:    Active aiohttp session.
-        url:        File URL to download.
-        dest_path:  Local path to write to.
-        headers:    Optional additional request headers.
-        progress:   Optional rich Progress instance for live updates.
-        task_id:    Task ID in the Progress instance.
-        chunk_size: Streaming chunk size in bytes.
-
-    Returns:
-        Path to the downloaded file.
-
-    Raises:
-        APIError: If the download fails (HTTP error or network issue).
+    Stream-download a single file from `url` to `dest_path` with trusted-origin
+    authentication isolation, bounded manual redirects, and atomic file commit.
     """
-    req_headers = headers or {}
     try:
-        async with session.get(url, headers=req_headers, allow_redirects=True) as resp:
-            if resp.status >= 400:
-                raise APIError(f"Download failed for {url}: HTTP {resp.status}")
+        current_origin = parse_http_origin(url, allow_userinfo=False)
+    except ValueError as exc:
+        raise DownloadSecurityError(f"Unsafe download URL ({sanitize_url(url)}): {exc}") from exc
 
-            total = int(resp.headers.get("Content-Length", 0)) or None
-            if progress and task_id is not None and total:
-                progress.update(task_id, total=total)
+    effective_trusted = trusted_origin or current_origin
+    _assert_allowed_target_host(current_origin, effective_trusted)
 
-            dest_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(dest_path, "wb") as f:
-                async for chunk in resp.content.iter_chunked(chunk_size):
-                    f.write(chunk)
-                    if progress and task_id is not None:
-                        progress.update(task_id, advance=len(chunk))
+    if dest_root is not None:
+        ensure_contained_path(dest_root, dest_path)
 
-        logger.info(f"Downloaded: {dest_path.name} ({dest_path.stat().st_size} bytes)")
-        return dest_path
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    if os.path.islink(dest_path.parent):
+        raise DownloadSecurityError(f"Refusing symlink destination parent: {dest_path.parent}")
+    _assert_safe_regular_destination(dest_path)
 
-    except aiohttp.ClientError as e:
-        raise APIError(f"Network error downloading {url}: {e}") from e
+    safe_auth_headers = {
+        k: v for k, v in (headers or {}).items() if k.lower() not in ("referer", "content-type")
+    }
+
+    owns_external_session = False
+    ext_sess = external_session
+    current_url = url
+    visited_urls: Set[str] = {current_url}
+    left_trusted_origin = current_origin != effective_trusted
+
+    tmp_name = f".{dest_path.name}.{secrets.token_hex(8)}.part"
+    tmp_path = dest_path.parent / tmp_name
+    parent_fd: Optional[int] = None
+    file_fd: Optional[int] = None
+    tmp_created = False
+
+    try:
+        for hop in range(max_redirects + 1):
+            if left_trusted_origin:
+                if ext_sess is None:
+                    ext_sess = _build_external_session(session)
+                    owns_external_session = True
+                active_session = ext_sess
+                req_headers: Dict[str, str] = {}
+            else:
+                active_session = session
+                req_headers = safe_auth_headers
+
+            async with active_session.get(
+                current_url,
+                headers=req_headers,
+                allow_redirects=False,
+            ) as resp:
+                if resp.status in _REDIRECT_STATUSES:
+                    if hop >= max_redirects:
+                        raise DownloadSecurityError(
+                            f"Exceeded maximum redirect limit ({max_redirects}) for {sanitize_url(url)}"
+                        )
+                    location = resp.headers.get("Location")
+                    if not location or not location.strip():
+                        raise DownloadSecurityError(
+                            f"Redirect response missing Location header for {sanitize_url(current_url)}"
+                        )
+                    next_raw = urljoin(current_url, location.strip())
+                    try:
+                        next_origin = parse_http_origin(next_raw, allow_userinfo=False)
+                    except ValueError as exc:
+                        raise DownloadSecurityError(
+                            f"Unsafe redirect target ({sanitize_url(next_raw)}): {exc}"
+                        ) from exc
+
+                    if current_origin.scheme == "https" and next_origin.scheme != "https":
+                        raise DownloadSecurityError(
+                            f"Refusing HTTPS to HTTP downgrade redirect to {sanitize_url(next_raw)}"
+                        )
+
+                    _assert_allowed_target_host(next_origin, effective_trusted)
+
+                    if next_raw in visited_urls:
+                        raise DownloadSecurityError(
+                            f"Redirect loop detected while downloading {sanitize_url(url)}"
+                        )
+                    visited_urls.add(next_raw)
+
+                    if next_origin != effective_trusted:
+                        left_trusted_origin = True
+
+                    current_url = next_raw
+                    current_origin = next_origin
+                    continue
+
+                if resp.status >= 400 or resp.status < 200:
+                    raise APIError(
+                        f"Download failed for {sanitize_url(current_url)}: HTTP {resp.status}"
+                    )
+
+                total = _parse_content_length(resp.headers.get("Content-Length"))
+                if progress and task_id is not None and total:
+                    progress.update(task_id, total=total)
+
+                o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+                if supports_dir_fd():
+                    o_dir = getattr(os, "O_DIRECTORY")
+                    parent_fd = os.open(dest_path.parent, os.O_RDONLY | o_dir | o_nofollow)
+                    file_fd = os.open(
+                        tmp_name,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow,
+                        0o644,
+                        dir_fd=parent_fd,
+                    )
+                else:
+                    file_fd = os.open(
+                        tmp_path,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow,
+                        0o644,
+                    )
+                tmp_created = True
+
+                with os.fdopen(file_fd, "wb") as handle:
+                    file_fd = None
+                    async for chunk in resp.content.iter_chunked(chunk_size):
+                        handle.write(chunk)
+                        if progress and task_id is not None:
+                            progress.update(task_id, advance=len(chunk))
+                    handle.flush()
+                    os.fsync(handle.fileno())
+
+                if parent_fd is not None:
+                    try:
+                        st = os.stat(dest_path.name, dir_fd=parent_fd, follow_symlinks=False)
+                        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                            raise DownloadSecurityError(
+                                f"Refusing unsafe destination target: {dest_path.name}"
+                            )
+                    except FileNotFoundError:
+                        pass
+                    os.replace(tmp_name, dest_path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                else:
+                    _assert_safe_regular_destination(dest_path)
+                    os.replace(tmp_path, dest_path)
+
+                tmp_created = False
+                logger.info("Downloaded: %s (%d bytes)", dest_path.name, dest_path.stat().st_size)
+                return dest_path
+
+        raise DownloadSecurityError(f"Redirect resolution failed for {sanitize_url(url)}")
+
+    except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+        raise APIError(
+            redact_text(f"Network error downloading {sanitize_url(current_url)}: {exc}")
+        ) from exc
+    finally:
+        if file_fd is not None:
+            try:
+                os.close(file_fd)
+            except OSError:
+                pass
+        if tmp_created:
+            try:
+                if parent_fd is not None:
+                    os.unlink(tmp_name, dir_fd=parent_fd)
+                elif os.path.lexists(tmp_path):
+                    os.unlink(tmp_path)
+            except OSError:
+                pass
+        if parent_fd is not None:
+            try:
+                os.close(parent_fd)
+            except OSError:
+                pass
+        if owns_external_session and ext_sess is not None:
+            await ext_sess.close()
+
+
+def _safe_update_challenge_description(
+    dest_dir: Path,
+    challenge_id: int,
+    description: str,
+) -> None:
+    """Safely update README.md placeholder or exclusively create challenge_description.md."""
+    readme_path = dest_dir / "README.md"
+    placeholder = "<!-- Paste the challenge description here -->"
+
+    if supports_dir_fd():
+        o_dir = getattr(os, "O_DIRECTORY")
+        o_nofollow = getattr(os, "O_NOFOLLOW")
+        dir_fd = os.open(dest_dir, os.O_RDONLY | o_dir | o_nofollow)
+        try:
+            try:
+                st = os.stat("README.md", dir_fd=dir_fd, follow_symlinks=False)
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                    raise ValueError("Refusing symlink or non-regular README.md")
+                fd = os.open("README.md", os.O_RDONLY | o_nofollow, dir_fd=dir_fd)
+                with os.fdopen(fd, "r", encoding="utf-8") as handle:
+                    content = handle.read()
+                if placeholder in content:
+                    updated = content.replace(placeholder, description)
+                    write_regular_file_at_fd(dir_fd, "README.md", updated, exclusive=False)
+                    logger.info("Updated README.md with description for challenge #%d", challenge_id)
+                return
+            except FileNotFoundError:
+                pass
+
+            try:
+                st_desc = os.stat("challenge_description.md", dir_fd=dir_fd, follow_symlinks=False)
+                if stat.S_ISLNK(st_desc.st_mode) or not stat.S_ISREG(st_desc.st_mode):
+                    raise ValueError("Refusing symlink or non-regular challenge_description.md")
+                return
+            except FileNotFoundError:
+                pass
+
+            if write_regular_file_at_fd(dir_fd, "challenge_description.md", description, exclusive=True):
+                logger.info("Created challenge_description.md for challenge #%d", challenge_id)
+        finally:
+            os.close(dir_fd)
+        return
+
+    if os.path.lexists(readme_path):
+        st = os.lstat(readme_path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise ValueError("Refusing symlink or non-regular README.md")
+        content = readme_path.read_text(encoding="utf-8")
+        if placeholder in content:
+            write_text_file_atomic(readme_path, content.replace(placeholder, description), mode=0o644)
+            logger.info("Updated README.md with description for challenge #%d", challenge_id)
+    else:
+        desc_path = dest_dir / "challenge_description.md"
+        if os.path.lexists(desc_path):
+            st_desc = os.lstat(desc_path)
+            if stat.S_ISLNK(st_desc.st_mode) or not stat.S_ISREG(st_desc.st_mode):
+                raise ValueError("Refusing symlink or non-regular challenge_description.md")
+            return
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(desc_path, flags, 0o644)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(description)
+        logger.info("Created challenge_description.md for challenge #%d", challenge_id)
 
 
 async def download_challenge_files(
@@ -207,42 +520,33 @@ async def download_challenge_files(
     """
     Fetch challenge details from CTFd and download all attached files.
 
-    Args:
-        api_client:     Initialized CTFdAPIClient (session must be open).
-        challenge_id:   CTFd challenge ID.
-        dest_dir:       Local directory to save files into.
-        overwrite:      If False, skip files that already exist.
-        show_progress:  If True (default), display per-file progress bars and
-                        header output. Set to False when called from 'pull --all'
-                        to avoid nested rich Live context conflicts.
-        extract:        If True, unpack .zip / .tar.gz files after download.
-        delete_archive: If True (and extract=True), remove archive after extraction.
-
-    Returns:
-        List of Paths for successfully downloaded files.
-
     Raises:
-        APIError:   If challenge fetch fails or the session is not open.
+        APIError:   If challenge fetch fails, session is closed, or destination is unsafe.
         ValueError: If challenge has no attached files.
     """
-    dest_dir = Path(dest_dir).resolve()
-    dest_dir.mkdir(parents=True, exist_ok=True)
+    raw_dest = Path(dest_dir)
+    if os.path.lexists(raw_dest):
+        st = os.lstat(raw_dest)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise DownloadSecurityError(f"Refusing symlink or non-directory destination: {raw_dest}")
+    raw_dest.mkdir(parents=True, exist_ok=True)
+    dest_root = raw_dest.resolve()
 
-    logger.info(f"Fetching challenge #{challenge_id} details for file download")
+    logger.info("Fetching challenge #%d details for file download", challenge_id)
     challenge = await api_client.get_challenge(challenge_id)
 
     files: List[str] = challenge.get("files", [])
     if not files:
         raise ValueError(
             f"Challenge #{challenge_id} ({challenge.get('name', '?')}) "
-            f"has no attached files."
+            "has no attached files."
         )
 
     if show_progress:
         console.print(
             f"\n[bold cyan]📥 Downloading {len(files)} file(s) "
             f"for challenge #{challenge_id}: "
-            f"[green]{challenge.get('name')}[/green][/bold cyan]"
+            f"[green]{_safe_terminal_text(challenge.get('name'))}[/green][/bold cyan]"
         )
 
     session = api_client.session
@@ -252,110 +556,171 @@ async def download_challenge_files(
             "Call download_challenge_files within 'async with api_client'."
         )
 
-    base_url         = api_client.base_url
-    auth_headers     = api_client._get_headers()
-    download_headers = {k: v for k, v in auth_headers.items() if k != "Content-Type"}
+    base_url = api_client.base_url
+    try:
+        trusted_origin = parse_http_origin(base_url, allow_userinfo=True)
+    except ValueError as exc:
+        raise DownloadSecurityError(f"Invalid CTFd base URL: {exc}") from exc
+
+    auth_headers = api_client._get_headers()
+    download_headers = {
+        k: v for k, v in auth_headers.items() if k.lower() not in ("content-type", "referer")
+    }
 
     downloaded: List[Path] = []
-    failed:     List[str]  = []
+    failed: List[str] = []
+    seen_names: Set[str] = set()
+    external_session: Optional[aiohttp.ClientSession] = None
 
-    # ── WITH progress bars (single-challenge mode) ────────────────────────────
-    if show_progress:
-        with Progress(
-            SpinnerColumn(style="cyan"),
-            TextColumn("[bold blue]{task.fields[filename]}", justify="right"),
-            BarColumn(bar_width=30, style="cyan", complete_style="green"),
-            DownloadColumn(),
-            TransferSpeedColumn(),
-            TimeElapsedColumn(),
-            console=console,
-            transient=False,
-        ) as progress:
+    async def _get_external_session() -> aiohttp.ClientSession:
+        nonlocal external_session
+        if external_session is None:
+            external_session = _build_external_session(session)
+        return external_session
+
+    try:
+        if show_progress:
+            with Progress(
+                SpinnerColumn(style="cyan"),
+                TextColumn("[bold blue]{task.fields[filename]}", justify="right"),
+                BarColumn(bar_width=30, style="cyan", complete_style="green"),
+                DownloadColumn(),
+                TransferSpeedColumn(),
+                TimeElapsedColumn(),
+                console=console,
+                transient=False,
+            ) as progress:
+                for raw_url in files:
+                    try:
+                        abs_url = _resolve_file_url(base_url, raw_url)
+                        filename = _extract_filename(abs_url, fallback=f"challenge_{challenge_id}_file")
+                        dest_path = validate_attachment_destination(
+                            dest_root, filename, seen_names=seen_names
+                        )
+                    except (APIError, ValueError) as exc:
+                        safe_err = _safe_terminal_text(exc)
+                        logger.error("Rejected attachment for challenge #%d: %s", challenge_id, redact_text(str(exc)))
+                        failed.append(sanitize_url(str(raw_url)))
+                        console.print(f"  [red]✗ Rejected:[/red] {safe_err}")
+                        continue
+
+                    safe_name = _safe_terminal_text(filename)
+                    if dest_path.exists() and not overwrite:
+                        console.print(
+                            f"  [yellow]⊘ Skipped[/yellow] {safe_name} "
+                            "[dim](already exists)[/dim]"
+                        )
+                        downloaded.append(dest_path)
+                        continue
+
+                    task_id = progress.add_task("download", filename=safe_name, total=None)
+                    try:
+                        is_external = parse_http_origin(abs_url, allow_userinfo=False) != trusted_origin
+                        ext_sess = await _get_external_session() if is_external else external_session
+                        path = await download_file(
+                            session=session,
+                            url=abs_url,
+                            dest_path=dest_path,
+                            headers=download_headers,
+                            progress=progress,
+                            task_id=task_id,
+                            trusted_origin=trusted_origin,
+                            external_session=ext_sess,
+                            dest_root=dest_root,
+                        )
+                        downloaded.append(path)
+                        progress.update(task_id, description=f"[green]✓[/green] {safe_name}")
+                    except APIError as exc:
+                        logger.error("Failed to download %s: %s", filename, redact_text(str(exc)))
+                        failed.append(filename)
+                        progress.update(task_id, description=f"[red]✗[/red] {safe_name}")
+                        console.print(f"  [red]✗ Failed:[/red] {safe_name} — {_safe_terminal_text(exc)}")
+
+            if downloaded:
+                console.print(
+                    f"\n[green]✓ Downloaded {len(downloaded)} file(s) → {_safe_terminal_text(dest_root)}[/green]"
+                )
+            if failed:
+                console.print(
+                    f"[red]✗ {len(failed)} file(s) failed: {', '.join(_safe_terminal_text(f) for f in failed)}[/red]"
+                )
+        else:
             for raw_url in files:
-                abs_url   = _resolve_file_url(base_url, raw_url)
-                filename  = _extract_filename(abs_url, fallback=f"challenge_{challenge_id}_file")
-                dest_path = dest_dir / filename
+                try:
+                    abs_url = _resolve_file_url(base_url, raw_url)
+                    filename = _extract_filename(abs_url, fallback=f"challenge_{challenge_id}_file")
+                    dest_path = validate_attachment_destination(
+                        dest_root, filename, seen_names=seen_names
+                    )
+                except (APIError, ValueError) as exc:
+                    logger.error("[pull-all] Rejected attachment: %s", redact_text(str(exc)))
+                    failed.append(sanitize_url(str(raw_url)))
+                    continue
 
                 if dest_path.exists() and not overwrite:
-                    console.print(
-                        f"  [yellow]⊘ Skipped[/yellow] {filename} "
-                        f"[dim](already exists)[/dim]"
-                    )
                     downloaded.append(dest_path)
                     continue
 
-                task_id = progress.add_task("download", filename=filename, total=None)
                 try:
+                    is_external = parse_http_origin(abs_url, allow_userinfo=False) != trusted_origin
+                    ext_sess = await _get_external_session() if is_external else external_session
                     path = await download_file(
-                        session=session, url=abs_url, dest_path=dest_path,
-                        headers=download_headers, progress=progress, task_id=task_id,
+                        session=session,
+                        url=abs_url,
+                        dest_path=dest_path,
+                        headers=download_headers,
+                        trusted_origin=trusted_origin,
+                        external_session=ext_sess,
+                        dest_root=dest_root,
                     )
                     downloaded.append(path)
-                    progress.update(task_id, description=f"[green]✓[/green] {filename}")
-                except APIError as e:
-                    logger.error(f"Failed to download {filename}: {e}")
+                    logger.info("[pull-all] Downloaded: %s", filename)
+                except APIError as exc:
+                    logger.error("[pull-all] Failed to download %s: %s", filename, redact_text(str(exc)))
                     failed.append(filename)
-                    progress.update(task_id, description=f"[red]✗[/red] {filename}")
-                    console.print(f"  [red]✗ Failed:[/red] {filename} — {e}")
-
-        if downloaded:
-            console.print(
-                f"\n[green]✓ Downloaded {len(downloaded)} file(s) → {dest_dir}[/green]"
-            )
-        if failed:
-            console.print(
-                f"[red]✗ {len(failed)} file(s) failed: {', '.join(failed)}[/red]"
-            )
-
-    # ── WITHOUT progress bars (pull --all bulk mode) ──────────────────────────
-    else:
-        for raw_url in files:
-            abs_url   = _resolve_file_url(base_url, raw_url)
-            filename  = _extract_filename(abs_url, fallback=f"challenge_{challenge_id}_file")
-            dest_path = dest_dir / filename
-
-            if dest_path.exists() and not overwrite:
-                downloaded.append(dest_path)
-                continue
-
-            try:
-                path = await download_file(
-                    session=session, url=abs_url, dest_path=dest_path,
-                    headers=download_headers,
-                )
-                downloaded.append(path)
-                logger.info(f"[pull-all] Downloaded: {filename}")
-            except APIError as e:
-                logger.error(f"[pull-all] Failed to download {filename}: {e}")
-                failed.append(filename)
+    finally:
+        if external_session is not None:
+            await external_session.close()
 
     # ── Extraction ────────────────────────────────────────────────────────────
     if extract and downloaded:
-        # Search for password in description
-        archive_password = None
+        archive_password: Optional[str] = None
         description = challenge.get("description")
         if description:
-            pwd_match = re.search(r"(?:parola|şifre|password|zip şifresi)\s*[:=]\s*([A-Za-z0-9!@#$%^&*()_+={}\[\]|\\:;\"'<>,.?/-]+)", description, re.IGNORECASE)
+            pwd_match = re.search(
+                r"(?:parola|şifre|password|zip şifresi)\s*[:=]\s*([A-Za-z0-9!@#$%^&*()_+={}\[\]|\\:;\"'<>,.?/-]+)",
+                description,
+                re.IGNORECASE,
+            )
             if pwd_match:
                 archive_password = pwd_match.group(1).strip()
-                console.print(f"  [bold magenta]🔑 Soru açıklamasında arşiv şifresi bulundu: '{archive_password}'[/bold magenta]")
+                if show_progress:
+                    console.print(
+                        "  [bold magenta]🔑 Soru açıklamasında arşiv şifresi bulundu (değer gizlendi)[/bold magenta]"
+                    )
 
         final_downloaded: List[Path] = []
         for dl_path in downloaded:
-            name = dl_path.name.lower()
-            if name.endswith((".zip", ".tar.gz", ".tgz", ".tar.bz2", ".tar.xz")):
+            if is_supported_archive(dl_path):
                 try:
-                    extracted_files = _extract_archive(dl_path, dest_dir, delete_after=delete_archive, password=archive_password)
+                    extracted_files = _extract_archive(
+                        dl_path,
+                        dest_root,
+                        delete_after=delete_archive,
+                        password=archive_password,
+                    )
                     final_downloaded.extend(extracted_files)
                     if show_progress:
-                        console.print(f"  [green]✓ Extracted[/green] {dl_path.name}")
-                    # If not deleted, we might still want to keep the archive in the list
+                        console.print(f"  [green]✓ Extracted[/green] {_safe_terminal_text(dl_path.name)}")
                     if not delete_archive:
                         final_downloaded.append(dl_path)
-                except Exception as e:
+                except Exception as exc:
                     final_downloaded.append(dl_path)
+                    logger.error("Extraction failed for %s: %s", dl_path.name, redact_text(str(exc)))
                     if show_progress:
-                        console.print(f"  [red]✗ Extraction failed[/red] {dl_path.name} — {e}")
+                        console.print(
+                            f"  [red]✗ Extraction failed[/red] {_safe_terminal_text(dl_path.name)} — {_safe_terminal_text(exc)}"
+                        )
             else:
                 final_downloaded.append(dl_path)
         downloaded = final_downloaded
@@ -363,23 +728,9 @@ async def download_challenge_files(
     # ── Description Update ────────────────────────────────────────────────────
     description = challenge.get("description")
     if description:
-        readme_path = dest_dir / "README.md"
-        if readme_path.exists():
-            try:
-                content = readme_path.read_text(encoding="utf-8")
-                placeholder = "<!-- Paste the challenge description here -->"
-                if placeholder in content:
-                    content = content.replace(placeholder, description)
-                    readme_path.write_text(content, encoding="utf-8")
-                    logger.info(f"Updated README.md with description for challenge #{challenge_id}")
-            except Exception as e:
-                logger.error(f"Failed to update README.md description: {e}")
-        else:
-            desc_path = dest_dir / "challenge_description.md"
-            try:
-                desc_path.write_text(description, encoding="utf-8")
-                logger.info(f"Created challenge_description.md for challenge #{challenge_id}")
-            except Exception as e:
-                logger.error(f"Failed to create challenge_description.md: {e}")
+        try:
+            _safe_update_challenge_description(dest_root, challenge_id, description)
+        except Exception as exc:
+            logger.error("Failed to safely update challenge description: %s", redact_text(str(exc)))
 
     return downloaded

@@ -29,6 +29,8 @@ class RecordedRequest:
     query: Dict[str, str]
     headers: Dict[str, str]
     json_body: Any
+    raw_query: str = ""
+    cookies: Optional[Dict[str, str]] = None
 
 
 @dataclass
@@ -36,7 +38,12 @@ class QueuedResponse:
     status: int
     payload: Any = None
     body: Optional[str] = None
+    raw_body: Optional[bytes] = None
     content_type: str = "application/json"
+    headers: Optional[Dict[str, str]] = None
+    set_cookies: Optional[Dict[str, str]] = None
+    chunks: Optional[List[bytes]] = None
+    abort_after_chunks: Optional[int] = None
     delay_event: Optional[asyncio.Event] = None
 
 
@@ -55,6 +62,7 @@ class MockCTFdServer:
         self._pending_events: List[asyncio.Event] = []
         self.unlocked_hints: set[int] = set()
         self.team_mode: bool = True
+        self.challenge_overrides: Dict[int, Dict[str, Any]] = {}
 
     def queue_response(
         self,
@@ -63,7 +71,12 @@ class MockCTFdServer:
         status: int,
         payload: Any = None,
         body: Optional[str] = None,
+        raw_body: Optional[bytes] = None,
         content_type: str = "application/json",
+        headers: Optional[Dict[str, str]] = None,
+        set_cookies: Optional[Dict[str, str]] = None,
+        chunks: Optional[List[bytes]] = None,
+        abort_after_chunks: Optional[int] = None,
         delay_event: Optional[asyncio.Event] = None,
     ) -> None:
         """Queue a one-shot response for (METHOD, path)."""
@@ -74,7 +87,12 @@ class MockCTFdServer:
                 status=status,
                 payload=payload,
                 body=body,
+                raw_body=raw_body,
                 content_type=content_type,
+                headers=headers,
+                set_cookies=set_cookies,
+                chunks=chunks,
+                abort_after_chunks=abort_after_chunks,
                 delay_event=delay_event,
             )
         )
@@ -98,7 +116,7 @@ class MockCTFdServer:
             self._runner = None
             self._site = None
 
-    async def _handle(self, request: web.Request) -> web.Response:
+    async def _handle(self, request: web.Request) -> web.StreamResponse:
         raw_body = await request.read()
         json_body: Any = None
         if raw_body:
@@ -114,6 +132,8 @@ class MockCTFdServer:
                 query=dict(request.query),
                 headers=dict(request.headers),
                 json_body=json_body,
+                raw_query=request.query_string,
+                cookies=dict(request.cookies),
             )
         )
 
@@ -122,9 +142,48 @@ class MockCTFdServer:
             q = self._queued[key].popleft()
             if q.delay_event is not None:
                 await q.delay_event.wait()
-            if q.body is not None:
-                return web.Response(status=q.status, text=q.body, content_type=q.content_type)
-            return web.json_response(q.payload if q.payload is not None else {}, status=q.status)
+            if q.chunks is not None:
+                resp = web.StreamResponse(
+                    status=q.status,
+                    headers=q.headers,
+                )
+                if q.set_cookies:
+                    for ck, cv in q.set_cookies.items():
+                        resp.set_cookie(ck, cv)
+                await resp.prepare(request)
+                for idx, chunk in enumerate(q.chunks):
+                    if q.abort_after_chunks is not None and idx >= q.abort_after_chunks:
+                        if request.transport is not None:
+                            request.transport.abort()
+                        return resp
+                    await resp.write(chunk)
+                await resp.write_eof()
+                return resp
+
+            if q.raw_body is not None:
+                resp = web.Response(
+                    status=q.status,
+                    body=q.raw_body,
+                    content_type=q.content_type,
+                    headers=q.headers,
+                )
+            elif q.body is not None:
+                resp = web.Response(
+                    status=q.status,
+                    text=q.body,
+                    content_type=q.content_type,
+                    headers=q.headers,
+                )
+            else:
+                resp = web.json_response(
+                    q.payload if q.payload is not None else {},
+                    status=q.status,
+                    headers=q.headers,
+                )
+            if q.set_cookies:
+                for ck, cv in q.set_cookies.items():
+                    resp.set_cookie(ck, cv)
+            return resp
 
         return self._default_dispatch(request.method.upper(), request.path, dict(request.query), json_body)
 
@@ -143,6 +202,8 @@ class MockCTFdServer:
                 cid = int(path.rsplit("/", 1)[-1])
             except ValueError:
                 return web.json_response({"success": False, "message": "Invalid ID"}, status=404)
+            if cid in self.challenge_overrides:
+                return web.json_response({"success": True, "data": self.challenge_overrides[cid]})
             if cid not in CHALLENGE_DETAILS:
                 return web.json_response({"success": False, "message": "Not found"}, status=404)
             return web.json_response({"success": True, "data": CHALLENGE_DETAILS[cid]})
