@@ -16,13 +16,14 @@ from typing import Any, Dict, List, Optional
 
 from rich.columns import Columns
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.rule import Rule
 from rich.table import Table
 from rich.text import Text
 from rich.tree import Tree
 
-from src.security import redact_value
+from src.security import REDACTED_PLACEHOLDER, redact_value, sanitize_url
 
 # ─── Global Console ───────────────────────────────────────────────────────────
 # force_terminal=True ensures colours render in all environments
@@ -355,6 +356,22 @@ def render_bulk_submission_summary(
 
 # ─── Workspace ────────────────────────────────────────────────────────────────
 
+def _format_safe_url_markup(url: str) -> str:
+    """Format a URL for Rich output without exposing credentials in text or OSC 8 hyperlinks."""
+    raw = str(url).strip()
+    safe = sanitize_url(raw)
+    if (
+        safe == raw
+        and safe.startswith(("http://", "https://"))
+        and "[" not in safe
+        and "]" not in safe
+        and REDACTED_PLACEHOLDER not in safe
+        and not any(ch.isspace() for ch in safe)
+    ):
+        return f"[link={safe}]{escape(safe)}[/link]"
+    return escape(safe)
+
+
 def render_workspace_init(
     workspace_path: Path,
     ctf_name: str,
@@ -386,7 +403,7 @@ def render_workspace_init(
 
     content = (
         f"[bold]CTF:[/bold]      [cyan]{ctf_name}[/cyan]\n"
-        f"[bold]Platform:[/bold] [link={ctf_url}]{ctf_url}[/link]\n"
+        f"[bold]Platform:[/bold] {_format_safe_url_markup(ctf_url)}\n"
         f"[bold]Path:[/bold]     {workspace_path}\n\n"
         f"{tree_str}"
     )
@@ -463,7 +480,7 @@ def render_config_panel(config) -> None:
 
     content = (
         f"[bold]CTF Name:[/bold]      [cyan]{config.ctf_name or '—'}[/cyan]\n"
-        f"[bold]Platform URL:[/bold]  [link={config.ctf_url}]{config.ctf_url}[/link]\n"
+        f"[bold]Platform URL:[/bold]  {_format_safe_url_markup(config.ctf_url)}\n"
         f"[bold]API Token:[/bold]     [dim]{token_display}[/dim]\n"
         f"[bold]Poll Interval:[/bold] {config.poll_interval}s\n"
         f"[bold]API Timeout:[/bold]   {config.api_timeout}s\n"

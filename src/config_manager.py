@@ -151,6 +151,13 @@ class CTFdConfig(BaseModel):
 
     model_config = {"arbitrary_types_allowed": True, "hide_input_in_errors": True}
 
+    def __repr_args__(self):
+        for name, value in super().__repr_args__():
+            if name == "ctf_url" and isinstance(value, str):
+                yield name, sanitize_url(value)
+            else:
+                yield name, value
+
 
 # ─── Config Manager ───────────────────────────────────────────────────────────
 

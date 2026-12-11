@@ -24,10 +24,12 @@ from src.security import (
     is_sensitive_config_key,
     read_safe_json_file,
     redact_value,
+    sanitize_url,
     supports_dir_fd,
     validate_challenge_path_parts,
     write_regular_file_at_fd,
     write_secure_json_file,
+    write_text_file_atomic,
 )
 
 logger = logging.getLogger(__name__)
@@ -398,10 +400,18 @@ def init_workspace(
         ValueError:       If URL is missing.
     """
     path = Path(path).resolve()
-    config_file = path / WORKSPACE_CONFIG_FILENAME
+    if not path.is_dir():
+        raise ValueError(f"Workspace path must be an existing directory: {path}")
 
+    config_file = path / WORKSPACE_CONFIG_FILENAME
+    flags_csv = path / DEFAULT_FLAGS_CSV
+    notes_dir = path / DEFAULT_NOTES_DIR
+    gitkeep = notes_dir / ".gitkeep"
+
+    # ── Preflight validation (before any filesystem mutation) ─────────────────
     if os.path.lexists(config_file):
-        if os.path.islink(config_file) or not config_file.is_file():
+        st_cfg = os.lstat(config_file)
+        if stat.S_ISLNK(st_cfg.st_mode) or not stat.S_ISREG(st_cfg.st_mode):
             raise ValueError(f"Refusing to overwrite symlink or non-regular config target: {config_file}")
         if not force:
             raise FileExistsError(
@@ -412,10 +422,24 @@ def init_workspace(
     if not ctf_url:
         raise ValueError("CTF URL must not be empty.")
 
+    if os.path.lexists(flags_csv):
+        st_flags = os.lstat(flags_csv)
+        if stat.S_ISLNK(st_flags.st_mode) or not stat.S_ISREG(st_flags.st_mode):
+            raise ValueError(f"Refusing to use unsafe flags.csv target: {flags_csv}")
+
+    if os.path.lexists(notes_dir):
+        st_notes = os.lstat(notes_dir)
+        if stat.S_ISLNK(st_notes.st_mode) or not stat.S_ISDIR(st_notes.st_mode):
+            raise ValueError(f"Refusing to use unsafe notes directory: {notes_dir}")
+        if os.path.lexists(gitkeep):
+            st_keep = os.lstat(gitkeep)
+            if stat.S_ISLNK(st_keep.st_mode) or not stat.S_ISREG(st_keep.st_mode):
+                raise ValueError(f"Refusing to use unsafe .gitkeep target: {gitkeep}")
+
     # Normalize URL
     ctf_url = ctf_url.rstrip("/")
 
-    # Write config
+    # Prepare config payload
     config_data = {
         "ctf_name": ctf_name or "My CTF",
         "ctf_url": ctf_url,
@@ -427,36 +451,67 @@ def init_workspace(
         "created_at": datetime.now().isoformat(),
         "version": "2.0",
     }
-    write_secure_json_file(config_file, config_data, mode=0o600)
-    logger.info(f"Created workspace config: {config_file}")
 
-    # Create flags CSV (reject symlinks / non-regular targets)
-    flags_csv = path / DEFAULT_FLAGS_CSV
-    if os.path.lexists(flags_csv):
-        st_flags = os.lstat(flags_csv)
-        if stat.S_ISLNK(st_flags.st_mode) or not stat.S_ISREG(st_flags.st_mode):
-            raise ValueError(f"Refusing to use unsafe flags.csv target: {flags_csv}")
-    else:
-        with open(flags_csv, "w", encoding="utf-8") as f:
-            f.write(FLAGS_CSV_HEADER)
-        logger.info(f"Created flags.csv: {flags_csv}")
+    # ── Create auxiliary targets first, then commit .ctf_config.json last ──────
+    created_flags = False
+    created_notes_dir = False
+    created_gitkeep = False
+    try:
+        if supports_dir_fd():
+            o_dir = getattr(os, "O_DIRECTORY")
+            o_nofollow = getattr(os, "O_NOFOLLOW")
+            root_fd = os.open(path, os.O_RDONLY | o_dir | o_nofollow)
+            try:
+                if write_regular_file_at_fd(root_fd, DEFAULT_FLAGS_CSV, FLAGS_CSV_HEADER, exclusive=True):
+                    created_flags = True
+                    logger.info(f"Created flags.csv: {flags_csv}")
+            finally:
+                os.close(root_fd)
 
-    # Create notes directory (reject symlinks / non-directory targets)
-    notes_dir = path / DEFAULT_NOTES_DIR
-    if os.path.lexists(notes_dir):
-        st_notes = os.lstat(notes_dir)
-        if stat.S_ISLNK(st_notes.st_mode) or not stat.S_ISDIR(st_notes.st_mode):
-            raise ValueError(f"Refusing to use unsafe notes directory: {notes_dir}")
-    else:
-        notes_dir.mkdir()
-    gitkeep = notes_dir / ".gitkeep"
-    if os.path.lexists(gitkeep):
-        st_keep = os.lstat(gitkeep)
-        if stat.S_ISLNK(st_keep.st_mode) or not stat.S_ISREG(st_keep.st_mode):
-            raise ValueError(f"Refusing to use unsafe .gitkeep target: {gitkeep}")
-    else:
-        gitkeep.touch()
-    logger.info(f"Created notes directory: {notes_dir}")
+            notes_existed = os.path.lexists(notes_dir)
+            _, notes_fd = ensure_safe_workspace_subdirs(path, [DEFAULT_NOTES_DIR])
+            try:
+                if not notes_existed:
+                    created_notes_dir = True
+                if write_regular_file_at_fd(notes_fd, ".gitkeep", "", exclusive=True):
+                    created_gitkeep = True
+                logger.info(f"Created notes directory: {notes_dir}")
+            finally:
+                os.close(notes_fd)
+        else:
+            if not os.path.lexists(flags_csv):
+                with open(flags_csv, "w", encoding="utf-8") as f:
+                    f.write(FLAGS_CSV_HEADER)
+                created_flags = True
+                logger.info(f"Created flags.csv: {flags_csv}")
+
+            if not os.path.lexists(notes_dir):
+                notes_dir.mkdir()
+                created_notes_dir = True
+            if not os.path.lexists(gitkeep):
+                gitkeep.touch()
+                created_gitkeep = True
+            logger.info(f"Created notes directory: {notes_dir}")
+
+        write_secure_json_file(config_file, config_data, mode=0o600)
+        logger.info(f"Created workspace config: {config_file}")
+    except Exception:
+        if created_gitkeep:
+            try:
+                gitkeep.unlink()
+            except OSError:
+                pass
+        if created_notes_dir:
+            try:
+                notes_dir.rmdir()
+            except OSError:
+                pass
+        if created_flags:
+            try:
+                flags_csv.unlink()
+            except OSError:
+                pass
+        raise
 
     return config_file
 
@@ -563,8 +618,7 @@ def add_challenge(
             logger.info(f"Created challenge.txt: {challenge_txt_path}")
 
         meta_path = challenge_dir / CHALLENGE_META_FILENAME
-        with open(meta_path, "w", encoding="utf-8") as f:
-            f.write(meta_payload)
+        write_text_file_atomic(meta_path, meta_payload, mode=0o644)
         created["meta"] = meta_path
         logger.info(f"Created .challenge.json: {meta_path}")
 
@@ -600,8 +654,7 @@ def update_challenge_meta(
         finally:
             os.close(dir_fd)
     else:
-        with open(meta_path, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
+        write_text_file_atomic(meta_path, json.dumps(data, indent=2), mode=0o644)
     logger.debug(f"Updated .challenge.json: {kwargs}")
 
 
@@ -699,6 +752,10 @@ def update_workspace_config(
         logged_new = redact_value(coerced, empty_placeholder="<empty>")
         logged_old = redact_value(old_value, empty_placeholder="<not set>")
         logger.info("Config updated: %s = %s (was %s)", canonical, logged_new, logged_old)
+    elif canonical == "ctf_url":
+        logged_new = sanitize_url(str(coerced))
+        logged_old = "<not set>" if old_value == "<not set>" else sanitize_url(str(old_value))
+        logger.info("Config updated: %s = %r (was %r)", canonical, logged_new, logged_old)
     else:
         logger.info(f"Config updated: {canonical} = {coerced!r} (was {old_value!r})")
     return canonical, coerced
