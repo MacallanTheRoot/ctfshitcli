@@ -354,23 +354,41 @@ def resolve_analysis_root(challenge_dir: Path) -> Path:
             "Refusing to analyze an unrelated git repository root without .challenge.json."
         )
 
-    try:
-        with os.scandir(resolved) as it:
-            scanned = 0
-            for entry in it:
-                scanned += 1
-                if scanned > 200:
-                    break
-                if entry.name.startswith("."):
-                    continue
-                if entry.is_dir(follow_symlinks=False):
-                    if os.path.lexists(Path(entry.path) / ".challenge.json"):
-                        raise AIAnalysisError(
-                            "Refusing to analyze a container directory with child challenges; "
-                            "run inside a single challenge directory."
-                        )
-    except OSError as exc:
-        raise AIAnalysisError(f"Failed to inspect analysis directory: {exc}") from exc
+    # Bounded BFS container check up to depth 4, max 500 entries
+    queue: List[Tuple[Path, int]] = [(resolved, 0)]
+    scanned = 0
+    budget_exhausted = False
+    while queue:
+        cur_dir, depth = queue.pop(0)
+        try:
+            with os.scandir(cur_dir) as it:
+                for entry in it:
+                    scanned += 1
+                    if scanned > 500:
+                        budget_exhausted = True
+                        break
+                    if entry.name.startswith(".") or _classify_excluded_dir(entry.name) is not None:
+                        continue
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            child_path = Path(entry.path)
+                            if os.path.lexists(child_path / ".challenge.json"):
+                                raise AIAnalysisError(
+                                    "Refusing to analyze a container directory with child challenges; "
+                                    "run inside a single challenge directory."
+                                )
+                            if depth + 1 < 4:
+                                queue.append((child_path, depth + 1))
+                    except OSError:
+                        continue
+        except OSError as exc:
+            if cur_dir == resolved:
+                raise AIAnalysisError(f"Failed to inspect analysis directory: {exc}") from exc
+        if budget_exhausted:
+            raise AIAnalysisError(
+                "Analysis directory is too large to classify safely; "
+                "run inside a specific challenge directory."
+            )
 
     return resolved
 
@@ -432,7 +450,7 @@ def _build_flag_regex(flag_format: str) -> Optional[re.Pattern[str]]:
     prefix = fmt.split("{", 1)[0].strip()
     if not prefix:
         return None
-    return re.compile(rf"\b{re.escape(prefix)}\{{[^}}\s]{{1,128}}\}}")
+    return re.compile(rf"(?<![A-Za-z0-9_]){re.escape(prefix)}\{{[^}}\s]{{1,128}}\}}")
 
 
 def _detect_sensitive_content(
@@ -515,6 +533,15 @@ def _build_gemini_payload(context_sections: Sequence[str]) -> bytes:
     return json.dumps(payload_obj, ensure_ascii=False).encode("utf-8")
 
 
+def _safe_utf8_display_path(rel_path: str) -> Optional[str]:
+    """Return None if `rel_path` encodes cleanly to UTF-8, else a replacement-decoded display string."""
+    try:
+        rel_path.encode("utf-8")
+        return None
+    except UnicodeEncodeError:
+        return rel_path.encode("utf-8", errors="surrogateescape").decode("utf-8", errors="replace")
+
+
 def prepare_analysis_manifest(
     challenge_dir: Path,
     *,
@@ -543,11 +570,13 @@ def prepare_analysis_manifest(
     limit_stop_reason: Optional[str] = None
 
     def _record_exclusion(rel_path: str, category: str, reason: str) -> None:
+        safe_rel = _safe_utf8_display_path(rel_path) or rel_path
+        safe_rel = redact_text(safe_rel, extra_secrets=secrets_list)
         excluded_counts[category] = excluded_counts.get(category, 0) + 1
         if len(excluded_records) < active_limits.max_manifest_excluded_records:
             excluded_records.append(
                 ExcludedAnalysisEntry(
-                    relative_path=rel_path,
+                    relative_path=safe_rel,
                     category=category,
                     reason=reason,
                 )
@@ -562,7 +591,11 @@ def prepare_analysis_manifest(
     ) -> None:
         nonlocal context_bytes_used, limit_stop_reason
         try:
-            fst = os.fstat(fd)
+            try:
+                fst = os.fstat(fd)
+            except OSError:
+                _record_exclusion(rel_path, "unsupported_or_ambiguous", "file stat error")
+                return
             if not stat.S_ISREG(fst.st_mode) or fst.st_nlink > 1:
                 _record_exclusion(rel_path, "unsupported_or_ambiguous", "non-regular or hardlinked file")
                 return
@@ -577,12 +610,25 @@ def prepare_analysis_manifest(
                 return
 
             read_cap = min(active_limits.max_file_bytes, remaining_ctx)
-            raw_bytes, was_truncated = _read_bounded_fd(fd, read_cap)
+            try:
+                raw_bytes, was_truncated = _read_bounded_fd(fd, read_cap)
+            except OSError:
+                _record_exclusion(rel_path, "unsupported_or_ambiguous", "file read error")
+                return
         finally:
             try:
                 os.close(fd)
             except OSError:
                 pass
+
+        path_secret_reason = _detect_sensitive_content(
+            rel_path,
+            extra_secrets=secrets_list,
+            flag_regex=flag_regex,
+        )
+        if path_secret_reason is not None:
+            _record_exclusion(rel_path, "sensitive_credential", path_secret_reason)
+            return
 
         if _is_likely_binary(raw_bytes):
             _record_exclusion(rel_path, "unsupported_or_ambiguous", "binary content")
@@ -654,6 +700,9 @@ def prepare_analysis_manifest(
                 return
 
             rel_path = f"{rel_prefix}/{name}" if rel_prefix else name
+            if _safe_utf8_display_path(rel_path) is not None:
+                _record_exclusion(rel_path, "unsupported_or_ambiguous", "non-UTF-8 filename")
+                continue
             try:
                 st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
             except OSError:
@@ -735,6 +784,9 @@ def prepare_analysis_manifest(
                 return
 
             rel_path = f"{rel_prefix}/{name}" if rel_prefix else name
+            if _safe_utf8_display_path(rel_path) is not None:
+                _record_exclusion(rel_path, "unsupported_or_ambiguous", "non-UTF-8 filename")
+                continue
             entry_path = cur_dir / name
             try:
                 st = os.lstat(entry_path)
@@ -909,10 +961,15 @@ def _validate_endpoint_url(url: str, expected_origin: HttpOrigin) -> str:
     return url
 
 
-def _remaining_timeout(deadline: float, cap_seconds: float) -> aiohttp.ClientTimeout:
+def _remaining_seconds(deadline: float) -> float:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise asyncio.TimeoutError("AI analysis operation deadline exceeded.")
+    return remaining
+
+
+def _remaining_timeout(deadline: float, cap_seconds: float) -> aiohttp.ClientTimeout:
+    remaining = _remaining_seconds(deadline)
     effective = min(remaining, cap_seconds)
     return aiohttp.ClientTimeout(total=effective, connect=min(10.0, effective))
 
@@ -1079,100 +1136,109 @@ async def analyze_challenge_with_llm(
         "x-goog-api-key": api_key,
     }
 
-    with Status("[cyan]Connecting to Google Gemini API...[/cyan]", console=console):
-        try:
-            async with aiohttp.ClientSession(
-                cookie_jar=aiohttp.DummyCookieJar(),
-                trust_env=False,
-            ) as session:
-                async with session.get(
-                    models_url,
-                    headers=discovery_headers,
-                    allow_redirects=False,
-                    timeout=_remaining_timeout(deadline, active_limits.discovery_timeout_seconds),
-                ) as models_response:
-                    if 300 <= models_response.status < 400:
-                        logger.error("Gemini models endpoint returned unexpected redirect HTTP %d", models_response.status)
-                        console.print("[red][-] AI provider returned an unexpected redirect; aborting.[/red]")
-                        return False
-                    if models_response.status != 200:
-                        await _read_bounded_bytes(models_response, active_limits.max_error_response_bytes)
-                        logger.error("Models API Error HTTP %d", models_response.status)
-                        console.print(f"[red][-] API key or model discovery failed: HTTP {models_response.status}[/red]")
-                        return False
-
-                    raw_models_bytes = await _read_bounded_bytes(
-                        models_response, active_limits.max_discovery_response_bytes
-                    )
-                    try:
-                        models_data = json.loads(raw_models_bytes.decode("utf-8"))
-                    except (UnicodeDecodeError, json.JSONDecodeError):
-                        logger.error("Malformed JSON from Gemini models endpoint.")
-                        console.print("[red][-] Invalid JSON received from AI provider model discovery.[/red]")
-                        return False
-
-                ordered_models = _select_ordered_models(models_data, active_limits)
-                if not ordered_models:
-                    console.print("[red][-] No valid 'generateContent' models found for this API key.[/red]")
+    async def _run_provider_requests() -> bool:
+        async with aiohttp.ClientSession(
+            cookie_jar=aiohttp.DummyCookieJar(),
+            trust_env=False,
+        ) as session:
+            async with session.get(
+                models_url,
+                headers=discovery_headers,
+                allow_redirects=False,
+                timeout=_remaining_timeout(deadline, active_limits.discovery_timeout_seconds),
+            ) as models_response:
+                if 300 <= models_response.status < 400:
+                    logger.error("Gemini models endpoint returned unexpected redirect HTTP %d", models_response.status)
+                    console.print("[red][-] AI provider returned an unexpected redirect; aborting.[/red]")
+                    return False
+                if models_response.status != 200:
+                    await _read_bounded_bytes(models_response, active_limits.max_error_response_bytes)
+                    logger.error("Models API Error HTTP %d", models_response.status)
+                    console.print(f"[red][-] API key or model discovery failed: HTTP {models_response.status}[/red]")
                     return False
 
-                for best_model in ordered_models:
-                    console.print(f"[*] Selected model: [bold green]{_safe_terminal_text(best_model)}[/bold green]")
-                    generate_url = _validate_endpoint_url(
-                        f"{endpoint.base_url}/v1beta/{best_model}:generateContent",
-                        endpoint.origin,
-                    )
-                    async with session.post(
-                        generate_url,
-                        headers=auth_headers,
-                        data=manifest.prepared_payload_bytes,
-                        allow_redirects=False,
-                        timeout=_remaining_timeout(deadline, active_limits.generation_timeout_seconds),
-                    ) as response:
-                        if 300 <= response.status < 400:
-                            logger.error("Gemini generateContent returned unexpected redirect HTTP %d", response.status)
-                            console.print("[red][-] AI provider returned an unexpected redirect; aborting.[/red]")
-                            return False
-                        if response.status == 200:
-                            raw_gen_bytes = await _read_bounded_bytes(
-                                response, active_limits.max_generation_response_bytes
-                            )
-                            try:
-                                gen_data = json.loads(raw_gen_bytes.decode("utf-8"))
-                            except (UnicodeDecodeError, json.JSONDecodeError):
-                                logger.error("Malformed JSON from Gemini generateContent.")
-                                console.print("[red][-] Invalid JSON received from AI provider.[/red]")
-                                return False
-
-                            reply_text, err_reason = _extract_reply_text(gen_data)
-                            if reply_text is None:
-                                logger.error("AI response rejected: %s", err_reason)
-                                console.print(f"[red][-] AI analysis failed: {_safe_terminal_text(err_reason)}[/red]")
-                                return False
-
-                            safe_reply = _sanitize_model_output(
-                                reply_text, active_limits.max_rendered_output_chars
-                            )
-                            console.print("\n[bold cyan]=== OTONOM SİBER SİSTEM ANALİZ RAPORU ===[/bold cyan]\n")
-                            console.print(Markdown(safe_reply, hyperlinks=False))
-                            console.print("\n[bold cyan]==============================================[/bold cyan]\n")
-                            return True
-
-                        if response.status in (429, 503):
-                            console.print(
-                                f"[yellow][!] {_safe_terminal_text(best_model)} unavailable (HTTP {response.status}). Trying fallback...[/yellow]"
-                            )
-                            continue
-
-                        await _read_bounded_bytes(response, active_limits.max_error_response_bytes)
-                        logger.error("LLM API Error HTTP %d", response.status)
-                        console.print(f"[red][-] AI provider error: HTTP {response.status}[/red]")
-                        return False
-
-                console.print(
-                    "[red][-] Exhausted allowed model fallback attempts; provider unavailable.[/red]"
+                raw_models_bytes = await _read_bounded_bytes(
+                    models_response, active_limits.max_discovery_response_bytes
                 )
+                try:
+                    models_data = json.loads(raw_models_bytes.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    logger.error("Malformed JSON from Gemini models endpoint.")
+                    console.print("[red][-] Invalid JSON received from AI provider model discovery.[/red]")
+                    return False
+
+            ordered_models = _select_ordered_models(models_data, active_limits)
+            if not ordered_models:
+                console.print("[red][-] No valid 'generateContent' models found for this API key.[/red]")
                 return False
+
+            for best_model in ordered_models:
+                console.print(f"[*] Selected model: [bold green]{_safe_terminal_text(best_model)}[/bold green]")
+                generate_url = _validate_endpoint_url(
+                    f"{endpoint.base_url}/v1beta/{best_model}:generateContent",
+                    endpoint.origin,
+                )
+                async with session.post(
+                    generate_url,
+                    headers=auth_headers,
+                    data=manifest.prepared_payload_bytes,
+                    allow_redirects=False,
+                    timeout=_remaining_timeout(deadline, active_limits.generation_timeout_seconds),
+                ) as response:
+                    if 300 <= response.status < 400:
+                        logger.error("Gemini generateContent returned unexpected redirect HTTP %d", response.status)
+                        console.print("[red][-] AI provider returned an unexpected redirect; aborting.[/red]")
+                        return False
+                    if response.status == 200:
+                        raw_gen_bytes = await _read_bounded_bytes(
+                            response, active_limits.max_generation_response_bytes
+                        )
+                        try:
+                            gen_data = json.loads(raw_gen_bytes.decode("utf-8"))
+                        except (UnicodeDecodeError, json.JSONDecodeError):
+                            logger.error("Malformed JSON from Gemini generateContent.")
+                            console.print("[red][-] Invalid JSON received from AI provider.[/red]")
+                            return False
+
+                        reply_text, err_reason = _extract_reply_text(gen_data)
+                        if reply_text is None:
+                            logger.error("AI response rejected: %s", err_reason)
+                            console.print(f"[red][-] AI analysis failed: {_safe_terminal_text(err_reason)}[/red]")
+                            return False
+
+                        if time.monotonic() > deadline:
+                            raise asyncio.TimeoutError("AI analysis operation deadline exceeded.")
+
+                        safe_reply = _sanitize_model_output(
+                            reply_text, active_limits.max_rendered_output_chars
+                        )
+                        console.print("\n[bold cyan]=== OTONOM SİBER SİSTEM ANALİZ RAPORU ===[/bold cyan]\n")
+                        console.print(Markdown(safe_reply, hyperlinks=False))
+                        console.print("\n[bold cyan]==============================================[/bold cyan]\n")
+                        return True
+
+                    if response.status in (429, 503):
+                        console.print(
+                            f"[yellow][!] {_safe_terminal_text(best_model)} unavailable (HTTP {response.status}). Trying fallback...[/yellow]"
+                        )
+                        continue
+
+                    await _read_bounded_bytes(response, active_limits.max_error_response_bytes)
+                    logger.error("LLM API Error HTTP %d", response.status)
+                    console.print(f"[red][-] AI provider error: HTTP {response.status}[/red]")
+                    return False
+
+            console.print(
+                "[red][-] Exhausted allowed model fallback attempts; provider unavailable.[/red]"
+            )
+            return False
+
+    with Status("[cyan]Connecting to Google Gemini API...[/cyan]", console=console):
+        try:
+            return await asyncio.wait_for(
+                _run_provider_requests(),
+                timeout=_remaining_seconds(deadline),
+            )
 
         except asyncio.CancelledError:
             raise

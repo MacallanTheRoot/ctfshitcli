@@ -99,3 +99,37 @@ def test_tar_incremental_metadata_stops_early_at_max_members(
     assert next_calls <= 7
     assert tpath.exists()
     assert list(dest.iterdir()) == []
+
+
+@pytest.mark.unit
+def test_archive_rejects_fifo_nonblocking_and_symlink_when_o_nofollow_unavailable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    dest = tmp_path / "dest"
+    dest.mkdir()
+
+    if hasattr(os, "mkfifo"):
+        fifo_path = tmp_path / "pipe.zip"
+        os.mkfifo(fifo_path)
+        with pytest.raises(ArchiveSecurityError, match="non-regular"):
+            extract_archive_safely(fifo_path, dest)
+
+    real_zip = tmp_path / "real.zip"
+    with zipfile.ZipFile(real_zip, "w") as zf:
+        zf.writestr("a.txt", b"ok")
+    sym_zip = tmp_path / "sym.zip"
+    sym_zip.symlink_to(real_zip)
+
+    real_getattr = getattr
+
+    def _no_o_nofollow(obj: object, name: str, *default: object) -> object:
+        if obj is os and name == "O_NOFOLLOW":
+            return 0
+        return real_getattr(obj, name, *default)
+
+    monkeypatch.setattr("src.archive_security.getattr", _no_o_nofollow, raising=False)
+    with pytest.raises(ArchiveSecurityError, match="symlink"):
+        extract_archive_safely(sym_zip, dest)

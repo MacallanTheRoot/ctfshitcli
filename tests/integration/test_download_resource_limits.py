@@ -217,6 +217,16 @@ async def test_redirect_chain_total_deadline_and_part_file_permissions(
                 p1,
             )
             assert stat.S_IMODE(p1.stat().st_mode) == 0o600
+
+            # Restrictive umask 0o077 must produce 0o600 for new attachments
+            os.umask(0o077)
+            mock_ctfd_server.queue_response("GET", "/files/perm_umask.bin", 200, raw_body=b"private")
+            p2 = await download_file(
+                api.session,
+                f"{mock_ctfd_server.base_url}/files/perm_umask.bin",
+                tmp_path / "perm_umask.bin",
+            )
+            assert stat.S_IMODE(p2.stat().st_mode) == 0o600
     finally:
         os.umask(old_umask)
 
@@ -296,3 +306,31 @@ async def test_cli_pull_all_shares_single_budget_across_challenges(
     assert seen_budgets[0].exhausted is True
     assert (ws / "web" / "easy-sqli" / "one.bin").exists()
     assert not (ws / "crypto" / "baby-rsa" / "two.bin").exists()
+    # Remaining challenges (including #3) must still be scaffolded even after budget exhaustion
+    assert (ws / "pwn" / "stack-overflow-101" / ".challenge.json").exists()
+
+    # Single-challenge partial failure must report failed attachment in summary
+    mock_ctfd_server.challenge_overrides[99] = {
+        "id": 99,
+        "name": "Partial",
+        "files": ["/files/ok_part.bin", "/files/too_big_part.bin"],
+        "description": "",
+    }
+    mock_ctfd_server.queue_response("GET", "/files/ok_part.bin", 200, raw_body=b"OK" * 1024)
+    mock_ctfd_server.queue_response(
+        "GET",
+        "/files/too_big_part.bin",
+        200,
+        raw_body=b"X" * (2 * 1024 * 1024),
+        headers={"Content-Length": str(2 * 1024 * 1024)},
+    )
+    single_out = tmp_path / "single_partial"
+    res_single = await asyncio.to_thread(
+        cli_runner.invoke,
+        cli,
+        ["pull", "--id", "99", "--out", str(single_out), "--max-file-mb", "1", "--max-total-mb", "1"],
+    )
+    assert res_single.exit_code == 0
+    assert (single_out / "ok_part.bin").exists()
+    assert not (single_out / "too_big_part.bin").exists()
+    assert "too_big_part.bin" in res_single.output

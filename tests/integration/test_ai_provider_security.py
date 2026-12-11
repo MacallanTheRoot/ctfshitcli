@@ -151,21 +151,27 @@ async def test_provider_rejects_redirects_and_filters_invalid_model_identifiers(
     chal = _create_sample_challenge(tmp_path)
     api_key = "AIzaSySyntheticRedirectKey0001"
 
-    # 1. Redirect on model discovery must be rejected without following
-    mock_gemini_server.queue_response(
-        "GET",
-        "/v1beta/models",
-        302,
-        headers={"Location": "http://127.0.0.1:9/steal"},
-    )
-    ok_redir = await analyze_challenge_with_llm(
-        chal,
-        api_key,
-        auto_approve=True,
-        _endpoint=_make_endpoint(mock_gemini_server),
-    )
-    assert ok_redir is False
-    assert len(mock_gemini_server.requests) == 1
+    # 1. Redirect on model discovery must be rejected without following (verify target receives 0 requests)
+    redirect_target = MockGeminiServer()
+    await redirect_target.start()
+    try:
+        mock_gemini_server.queue_response(
+            "GET",
+            "/v1beta/models",
+            302,
+            headers={"Location": f"{redirect_target.base_url}/v1beta/models"},
+        )
+        ok_redir = await analyze_challenge_with_llm(
+            chal,
+            api_key,
+            auto_approve=True,
+            _endpoint=_make_endpoint(mock_gemini_server),
+        )
+        assert ok_redir is False
+        assert len(mock_gemini_server.requests) == 1
+        assert redirect_target.requests == []
+    finally:
+        await redirect_target.stop()
 
     # 2. Malicious/invalid model IDs must be filtered; only valid ID used
     mock_gemini_server.requests.clear()
@@ -403,19 +409,25 @@ async def test_provider_post_redirect_oversized_gen_deadline_malformed_json_and_
     )
     assert mock_gemini_server.requests[-1].path == "/v1beta/models/gemini-2.5-flash:generateContent"
 
-    # 2. POST :generateContent 302 redirect is rejected
-    mock_gemini_server.queue_response(
-        "POST",
-        "/v1beta/models/gemini-2.5-pro:generateContent",
-        302,
-        headers={"Location": "http://127.0.0.1:9/steal"},
-    )
-    assert (
-        await analyze_challenge_with_llm(
-            chal, api_key, auto_approve=True, limits=limits, _endpoint=_make_endpoint(mock_gemini_server)
+    # 2. POST :generateContent 302 redirect is rejected without hitting redirect destination
+    post_redirect_target = MockGeminiServer()
+    await post_redirect_target.start()
+    try:
+        mock_gemini_server.queue_response(
+            "POST",
+            "/v1beta/models/gemini-2.5-pro:generateContent",
+            302,
+            headers={"Location": f"{post_redirect_target.base_url}/v1beta/models/gemini-2.5-pro:generateContent"},
         )
-        is False
-    )
+        assert (
+            await analyze_challenge_with_llm(
+                chal, api_key, auto_approve=True, limits=limits, _endpoint=_make_endpoint(mock_gemini_server)
+            )
+            is False
+        )
+        assert post_redirect_target.requests == []
+    finally:
+        await post_redirect_target.stop()
 
     # 3. Oversized generation response rejected
     mock_gemini_server.queue_response(

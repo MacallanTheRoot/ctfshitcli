@@ -536,7 +536,8 @@ def cmd_pull(
                                 console.print(
                                     f"  [yellow]⚠ #{ch_id} download skipped: {escape(str(shared_budget.exhaustion_reason))}[/yellow]"
                                 )
-                                break
+                                progress.advance(task)
+                                continue
 
                             try:
                                 dl = await download_challenge_files(
@@ -640,7 +641,7 @@ def cmd_pull(
                     budget=shared_budget,
                     archive_limits=archive_limits,
                 )
-                render_download_summary(downloaded, [], dest)
+                render_download_summary(downloaded, shared_budget.failed_files, dest)
                 return 0
             except ValueError as e:
                 render_info("No Files", str(e))

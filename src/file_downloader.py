@@ -15,7 +15,7 @@ Design:
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import logging
 import math
 import os
@@ -129,6 +129,7 @@ class DownloadBudget:
     files_downloaded: int = 0
     files_skipped: int = 0
     files_rejected_budget: int = 0
+    failed_files: List[str] = field(default_factory=list)
     exhausted: bool = False
     exhaustion_reason: Optional[str] = None
 
@@ -372,6 +373,21 @@ def _build_external_session(reference_session: aiohttp.ClientSession) -> aiohttp
     )
 
 
+def _get_process_umask() -> int:
+    """Return the process creation mask without mutating it on Linux."""
+    if os.name == "posix":
+        status_path = Path("/proc/self/status")
+        try:
+            for line in status_path.read_text(encoding="utf-8").splitlines():
+                if line.startswith("Umask:"):
+                    return int(line.split(":", 1)[1].strip(), 8)
+        except (OSError, ValueError):
+            pass
+    current = os.umask(0o077)
+    os.umask(current)
+    return current
+
+
 def _resolve_existing_regular_mode(dest_path: Path, parent_fd: Optional[int]) -> Optional[int]:
     try:
         if parent_fd is not None:
@@ -551,7 +567,11 @@ async def download_file(
                 tmp_created = True
 
                 existing_mode = _resolve_existing_regular_mode(dest_path, parent_fd)
-                final_mode = existing_mode if existing_mode is not None else 0o644
+                final_mode = (
+                    existing_mode
+                    if existing_mode is not None
+                    else (0o644 & ~_get_process_umask())
+                )
 
                 file_bytes_written = 0
                 with os.fdopen(file_fd, "wb") as handle:
@@ -783,7 +803,9 @@ async def download_challenge_files(
                     except (APIError, ValueError) as exc:
                         safe_err = _safe_terminal_text(exc)
                         logger.error("Rejected attachment for challenge #%d: %s", challenge_id, redact_text(str(exc)))
-                        failed.append(sanitize_url(str(raw_url)))
+                        bad_name = sanitize_url(str(raw_url))
+                        failed.append(bad_name)
+                        active_budget.failed_files.append(bad_name)
                         console.print(f"  [red]✗ Rejected:[/red] {safe_err}")
                         continue
 
@@ -799,6 +821,7 @@ async def download_challenge_files(
 
                     if active_budget.exhausted:
                         failed.append(filename)
+                        active_budget.failed_files.append(filename)
                         console.print(
                             f"  [red]✗ Stopped:[/red] {safe_name} — {_safe_terminal_text(active_budget.exhaustion_reason)}"
                         )
@@ -826,6 +849,7 @@ async def download_challenge_files(
                     except DownloadResourceLimitError as exc:
                         logger.error("Resource limit reached for %s: %s", filename, redact_text(str(exc)))
                         failed.append(filename)
+                        active_budget.failed_files.append(filename)
                         progress.update(task_id, description=f"[red]✗[/red] {safe_name}")
                         console.print(f"  [red]✗ Limit:[/red] {safe_name} — {_safe_terminal_text(exc)}")
                         if active_budget.exhausted:
@@ -833,6 +857,7 @@ async def download_challenge_files(
                     except APIError as exc:
                         logger.error("Failed to download %s: %s", filename, redact_text(str(exc)))
                         failed.append(filename)
+                        active_budget.failed_files.append(filename)
                         progress.update(task_id, description=f"[red]✗[/red] {safe_name}")
                         console.print(f"  [red]✗ Failed:[/red] {safe_name} — {_safe_terminal_text(exc)}")
 
@@ -854,7 +879,9 @@ async def download_challenge_files(
                     )
                 except (APIError, ValueError) as exc:
                     logger.error("[pull-all] Rejected attachment: %s", redact_text(str(exc)))
-                    failed.append(sanitize_url(str(raw_url)))
+                    bad_name = sanitize_url(str(raw_url))
+                    failed.append(bad_name)
+                    active_budget.failed_files.append(bad_name)
                     continue
 
                 if dest_path.exists() and not overwrite:
@@ -864,6 +891,7 @@ async def download_challenge_files(
 
                 if active_budget.exhausted:
                     failed.append(filename)
+                    active_budget.failed_files.append(filename)
                     break
 
                 try:
@@ -885,11 +913,13 @@ async def download_challenge_files(
                 except DownloadResourceLimitError as exc:
                     logger.error("[pull-all] Resource limit reached for %s: %s", filename, redact_text(str(exc)))
                     failed.append(filename)
+                    active_budget.failed_files.append(filename)
                     if active_budget.exhausted:
                         break
                 except APIError as exc:
                     logger.error("[pull-all] Failed to download %s: %s", filename, redact_text(str(exc)))
                     failed.append(filename)
+                    active_budget.failed_files.append(filename)
     finally:
         if external_session is not None:
             await external_session.close()

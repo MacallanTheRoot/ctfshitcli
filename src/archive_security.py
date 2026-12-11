@@ -620,9 +620,19 @@ def extract_archive_safely(
         raise ValueError(f"Unsupported archive format: {archive_path.name}")
 
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_nonblock = getattr(os, "O_NONBLOCK", 0)
+    if o_nofollow == 0:
+        try:
+            pre_stat = os.lstat(archive_path)
+        except OSError as exc:
+            raise ArchiveSecurityError(f"Archive is not accessible: {archive_path.name}") from exc
+        if stat.S_ISLNK(pre_stat.st_mode) or not stat.S_ISREG(pre_stat.st_mode):
+            raise ArchiveSecurityError(
+                f"Refusing to extract non-regular or symlink archive: {archive_path.name}"
+            )
     arc_fd: Optional[int] = None
     try:
-        arc_fd = os.open(archive_path, os.O_RDONLY | o_nofollow)
+        arc_fd = os.open(archive_path, os.O_RDONLY | o_nofollow | o_nonblock)
         arc_stat = os.fstat(arc_fd)
     except OSError as exc:
         if arc_fd is not None:

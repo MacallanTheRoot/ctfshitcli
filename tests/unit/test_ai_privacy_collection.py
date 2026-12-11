@@ -39,12 +39,17 @@ def test_resolve_analysis_root_rejects_unsafe_roots_and_accepts_challenge_dirs(
     with pytest.raises(AIAnalysisError, match="workspace root"):
         resolve_analysis_root(ws)
 
-    # Reject category container containing child challenge dirs
+    # Reject category container containing child challenge dirs (both depth-1 and nested)
     created = add_challenge("web/easy-sqli", challenge_id=1, points=100, workspace_root=ws)
     chal_dir = Path(created["root"])
     category_dir = ws / "web"
     with pytest.raises(AIAnalysisError, match="container"):
         resolve_analysis_root(category_dir)
+
+    nested_created = add_challenge("pwn/hard/bof", challenge_id=2, points=500, workspace_root=ws)
+    assert (Path(nested_created["root"]) / ".challenge.json").is_file()
+    with pytest.raises(AIAnalysisError, match="container"):
+        resolve_analysis_root(ws / "pwn")
 
     # Accept valid challenge directory with .challenge.json
     assert resolve_analysis_root(chal_dir) == chal_dir.resolve()
@@ -229,22 +234,28 @@ def test_filesystem_safety_symlinks_hardlinks_fifos_unreadable_and_fallback(
         os.mkfifo(chal / "pipe.py")
     unreadable = chal / "no_read.py"
     unreadable.write_text("UNREADABLE\n", encoding="utf-8")
-    unreadable.chmod(0o000)
 
-    try:
-        manifest_posix = prepare_analysis_manifest(chal)
-        assert [f.relative_path for f in manifest_posix.included_files] == ["ok.py"]
-        payload_posix = manifest_posix.prepared_payload_bytes.decode("utf-8")
-        assert "OUTSIDE_SECRET" not in payload_posix
-        assert "ESCAPE" not in payload_posix
+    # Inject PermissionError on os.open for no_read.py (independent of CAP_DAC_OVERRIDE / root)
+    real_os_open = os.open
 
-        # Non-POSIX fallback must behave equivalently
-        monkeypatch.setattr("src.ai_assistant.supports_dir_fd", lambda: False)
-        manifest_fallback = prepare_analysis_manifest(chal)
-        assert [f.relative_path for f in manifest_fallback.included_files] == ["ok.py"]
-        assert manifest_fallback.payload_sha256 == manifest_posix.payload_sha256
-    finally:
-        unreadable.chmod(0o600)
+    def _guarded_open(path_or_name: object, flags: int, *args: object, **kwargs: object) -> int:
+        if str(path_or_name).endswith("no_read.py"):
+            raise PermissionError("Injected EACCES for no_read.py")
+        return real_os_open(path_or_name, flags, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "open", _guarded_open)
+
+    manifest_posix = prepare_analysis_manifest(chal)
+    assert [f.relative_path for f in manifest_posix.included_files] == ["ok.py"]
+    payload_posix = manifest_posix.prepared_payload_bytes.decode("utf-8")
+    assert "OUTSIDE_SECRET" not in payload_posix
+    assert "ESCAPE" not in payload_posix
+
+    # Non-POSIX fallback must behave equivalently
+    monkeypatch.setattr("src.ai_assistant.supports_dir_fd", lambda: False)
+    manifest_fallback = prepare_analysis_manifest(chal)
+    assert [f.relative_path for f in manifest_fallback.included_files] == ["ok.py"]
+    assert manifest_fallback.payload_sha256 == manifest_posix.payload_sha256
 
 
 @pytest.mark.unit
@@ -352,3 +363,47 @@ def test_additional_limits_validation_preview_truncation_and_entry_cap(
     (nested / "inner.py").write_text("z = 1\n", encoding="utf-8")
     m_depth = prepare_analysis_manifest(chal, limits=AIResourceLimits(max_depth=1))
     assert any(e.relative_path == "nested_dir/sub" and e.category == "resource_limit_excluded" for e in m_depth.excluded_entries)
+
+
+@pytest.mark.unit
+def test_punctuation_flag_prefix_path_secret_screening_non_utf8_name_and_post_open_read_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    chal = tmp_path / "chal_edge"
+    chal.mkdir()
+    (chal / ".challenge.json").write_text(json.dumps({"id": 13, "name": "edge"}), encoding="utf-8")
+    (chal / "clean.py").write_text("x = 1\n", encoding="utf-8")
+    (chal / "bang_flag.txt").write_text("!CTF{punctuation_prefix_flag_canary}\n", encoding="utf-8")
+    (chal / "secret_runtime_path_canary.py").write_text("print('benign body')\n", encoding="utf-8")
+    (chal / "read_fail.py").write_text("print('will fail on read')\n", encoding="utf-8")
+
+    # Non-UTF-8 surrogateescape filename on POSIX
+    if os.name == "posix":
+        os.close(os.open(os.fsencode(chal) + b"/bad_\xff_name.py", os.O_WRONLY | os.O_CREAT, 0o600))
+
+    real_read = os.read
+    read_fail_size = len("print('will fail on read')\n")
+
+    def _guarded_read(fd: int, n: int) -> bytes:
+        try:
+            if os.fstat(fd).st_size == read_fail_size:
+                raise OSError("Injected EIO during read")
+        except OSError as exc:
+            if "Injected EIO" in str(exc):
+                raise
+        return real_read(fd, n)
+
+    monkeypatch.setattr(os, "read", _guarded_read)
+
+    manifest = prepare_analysis_manifest(
+        chal,
+        extra_secrets=("secret_runtime_path_canary",),
+        flag_format="!CTF{}",
+    )
+    assert [f.relative_path for f in manifest.included_files] == ["clean.py"]
+    payload_text = manifest.prepared_payload_bytes.decode("utf-8")
+    assert "punctuation_prefix_flag_canary" not in payload_text
+    assert "secret_runtime_path_canary" not in payload_text
+    assert all("secret_runtime_path_canary" not in e.relative_path for e in manifest.excluded_entries)
+    assert any(e.relative_path == "read_fail.py" and e.reason == "file read error" for e in manifest.excluded_entries)
