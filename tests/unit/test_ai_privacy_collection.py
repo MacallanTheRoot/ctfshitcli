@@ -407,3 +407,184 @@ def test_punctuation_flag_prefix_path_secret_screening_non_utf8_name_and_post_op
     assert "secret_runtime_path_canary" not in payload_text
     assert all("secret_runtime_path_canary" not in e.relative_path for e in manifest.excluded_entries)
     assert any(e.relative_path == "read_fail.py" and e.reason == "file read error" for e in manifest.excluded_entries)
+
+
+@pytest.mark.unit
+def test_bounded_directory_enumeration_posix_and_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    chal = tmp_path / "chal_enum"
+    chal.mkdir()
+    (chal / ".challenge.json").write_text(json.dumps({"id": 14, "name": "enum"}), encoding="utf-8")
+    (chal / "a_dir").mkdir()
+    (chal / "a_dir" / "x.py").write_text("x = 1\n", encoding="utf-8")
+    (chal / "a_dir" / "y.py").write_text("y = 2\n", encoding="utf-8")
+    (chal / "b.py").write_text("b = 3\n", encoding="utf-8")
+    (chal / "c.py").write_text("c = 4\n", encoding="utf-8")
+
+    # Never allow unrestricted os.listdir() inside walkers
+    def _forbid_listdir(*_args: object, **_kwargs: object) -> list[str]:
+        raise AssertionError("Unbounded os.listdir() must not be used in AI walkers")
+
+    monkeypatch.setattr(os, "listdir", _forbid_listdir)
+
+    for posix_mode in (True, False):
+        if posix_mode:
+            monkeypatch.undo()
+            monkeypatch.setattr(os, "listdir", _forbid_listdir)
+        else:
+            monkeypatch.setattr("src.ai_assistant.supports_dir_fd", lambda: False)
+
+        # 1. Exact budget boundary: 6 total entries (.challenge.json, a_dir, b.py, c.py, a_dir/x.py, a_dir/y.py)
+        exact_manifest = prepare_analysis_manifest(chal, limits=AIResourceLimits(max_visited_entries=6))
+        assert [f.relative_path for f in exact_manifest.included_files] == [
+            "a_dir/x.py",
+            "a_dir/y.py",
+            "b.py",
+            "c.py",
+        ]
+        assert exact_manifest.limit_stop_reason is None
+
+        # 2. Overflow by 1: max_visited_entries=5 -> root takes 4, a_dir needs 2 (> remaining 1)
+        overflow_manifest = prepare_analysis_manifest(chal, limits=AIResourceLimits(max_visited_entries=5))
+        assert overflow_manifest.limit_stop_reason is not None
+        assert "visited entries" in overflow_manifest.limit_stop_reason
+        assert any(
+            e.relative_path == "a_dir" and e.category == "resource_limit_excluded"
+            for e in overflow_manifest.excluded_entries
+        )
+
+    # 3. Oversized directory with instrumented os.scandir() + mid-iteration OSError cleanup
+    monkeypatch.undo()
+    monkeypatch.setattr(os, "listdir", _forbid_listdir)
+    big_chal = tmp_path / "chal_big_enum"
+    big_chal.mkdir()
+    (big_chal / ".challenge.json").write_text(json.dumps({"id": 15, "name": "big_enum"}), encoding="utf-8")
+    for i in range(20):
+        (big_chal / f"f_{i:02d}.py").write_text(f"v = {i}\n", encoding="utf-8")
+
+    real_scandir = os.scandir
+    stats = {"opened": 0, "closed": 0, "yielded": 0}
+
+    class _InstrumentedScandir:
+        def __init__(self, path_or_fd: object, *, fail_after: int | None = None) -> None:
+            self._inner = real_scandir(path_or_fd)  # type: ignore[arg-type]
+            self._fail_after = fail_after
+            self._seen = 0
+            stats["opened"] += 1
+
+        def __enter__(self) -> "_InstrumentedScandir":
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+            self.close()
+
+        def close(self) -> None:
+            stats["closed"] += 1
+            self._inner.close()
+
+        def __iter__(self) -> "_InstrumentedScandir":
+            return self
+
+        def __next__(self) -> os.DirEntry[str]:
+            if self._fail_after is not None and self._seen >= self._fail_after:
+                raise OSError("Injected mid-iteration scandir failure")
+            entry = next(self._inner)
+            self._seen += 1
+            stats["yielded"] += 1
+            return entry
+
+    monkeypatch.setattr(os, "scandir", lambda p: _InstrumentedScandir(p))
+    big_manifest = prepare_analysis_manifest(big_chal, limits=AIResourceLimits(max_visited_entries=4))
+    assert big_manifest.limit_stop_reason is not None
+    assert "visited entries" in big_manifest.limit_stop_reason
+    assert stats["opened"] >= 1
+    assert stats["closed"] == stats["opened"]
+    assert stats["yielded"] <= 5  # remaining (4) + 1 overflow-detection entry
+
+    # Mid-iteration OSError must still close scandir iterator cleanly
+    stats = {"opened": 0, "closed": 0, "yielded": 0}
+    monkeypatch.setattr(os, "scandir", lambda p: _InstrumentedScandir(p, fail_after=2))
+    err_manifest = prepare_analysis_manifest(big_chal, limits=AIResourceLimits(max_visited_entries=50))
+    assert stats["opened"] >= 1
+    assert stats["closed"] == stats["opened"]
+    assert err_manifest.included_files == ()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_analysis_root_classification_depth_budget_inaccessible_and_zero_network(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import aiohttp
+
+    from src import ai_assistant
+
+    # 1. Valid metadata-backed challenge directory accepts deep subdirectories
+    meta_chal = tmp_path / "meta_chal"
+    (meta_chal / "d1" / "d2" / "d3" / "d4").mkdir(parents=True)
+    (meta_chal / ".challenge.json").write_text(json.dumps({"id": 20, "name": "meta"}), encoding="utf-8")
+    (meta_chal / "d1" / "d2" / "d3" / "d4" / "deep.py").write_text("x = 1\n", encoding="utf-8")
+    assert resolve_analysis_root(meta_chal) == meta_chal.resolve()
+
+    # 2. Ordinary standalone challenge directory (depth 3) + excluded deep dir is accepted
+    standalone = tmp_path / "standalone_ok"
+    (standalone / "src" / "pkg" / "sub").mkdir(parents=True)
+    (standalone / "src" / "pkg" / "sub" / "file.py").write_text("x = 1\n", encoding="utf-8")
+    (standalone / "node_modules" / "a" / "b" / "c" / "d" / "e").mkdir(parents=True)
+    (standalone / "node_modules" / "a" / "b" / "c" / "d" / "e" / "f.js").write_text("x = 1\n", encoding="utf-8")
+    assert resolve_analysis_root(standalone) == standalone.resolve()
+
+    # 3. Nested challenge/workspace container rejected
+    ws_container = tmp_path / "ws_container"
+    (ws_container / "sub").mkdir(parents=True)
+    (ws_container / "sub" / ".ctf_config.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(AIAnalysisError, match="container"):
+        resolve_analysis_root(ws_container)
+
+    # 4. Entry-budget exhaustion rejected
+    budget_dir = tmp_path / "budget_dir"
+    budget_dir.mkdir()
+    for i in range(8):
+        (budget_dir / f"f{i}.py").write_text("x = 1\n", encoding="utf-8")
+    monkeypatch.setattr(ai_assistant, "_ROOT_CLASSIFICATION_MAX_ENTRIES", 5)
+    with pytest.raises(AIAnalysisError, match="too large"):
+        resolve_analysis_root(budget_dir)
+    monkeypatch.undo()
+
+    # 5. Relevant directory beyond classification depth rejected
+    too_deep = tmp_path / "too_deep"
+    (too_deep / "d1" / "d2" / "d3" / "d4").mkdir(parents=True)
+    (too_deep / "d1" / "d2" / "d3" / "d4" / "a.py").write_text("x = 1\n", encoding="utf-8")
+    with pytest.raises(AIAnalysisError, match="depth"):
+        resolve_analysis_root(too_deep)
+
+    # 6. Inaccessible child directory rejected (privilege-independent PermissionError)
+    locked = tmp_path / "locked_standalone"
+    (locked / "locked_child").mkdir(parents=True)
+    real_scandir = os.scandir
+
+    def _deny_child_scandir(path_or_fd: object) -> object:
+        if str(path_or_fd).endswith("locked_child"):
+            raise PermissionError("Injected EACCES on locked_child")
+        return real_scandir(path_or_fd)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "scandir", _deny_child_scandir)
+    with pytest.raises(AIAnalysisError, match="(?i)inaccessible"):
+        resolve_analysis_root(locked)
+    monkeypatch.undo()
+
+    # 7. Zero outbound requests when root classification fails
+    def _forbid_http(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("Outbound network call must not occur on root classification failure")
+
+    monkeypatch.setattr(aiohttp, "ClientSession", _forbid_http)
+    ok = await ai_assistant.analyze_challenge_with_llm(
+        too_deep,
+        "AIzaSySyntheticTestKey0001",
+        auto_approve=True,
+    )
+    assert ok is False

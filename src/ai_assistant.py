@@ -21,7 +21,7 @@ import re
 import stat
 import sys
 import time
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
 
 import aiohttp
 import click
@@ -55,6 +55,8 @@ GEMINI_API_ORIGIN = HttpOrigin(
 
 _READ_CHUNK_SIZE = 8192
 _RESPONSE_CHUNK_SIZE = 16384
+_ROOT_CLASSIFICATION_MAX_ENTRIES = 500
+_ROOT_CLASSIFICATION_MAX_DEPTH = 4
 _MODEL_NAME_RE = re.compile(r"^models/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 _PREFERRED_MODELS: Tuple[str, ...] = (
     "models/gemini-2.5-pro",
@@ -308,6 +310,47 @@ def _sanitize_model_output(text: str, max_chars: int) -> str:
     return cleaned
 
 
+def _child_marker_exists(child_path: Path, filename: str) -> bool:
+    """Check whether `child_path / filename` exists without swallowing permission/IO errors."""
+    try:
+        os.lstat(child_path / filename)
+        return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
+def _enumerate_directory_bounded(
+    target: Union[int, Path],
+    remaining_budget: int,
+) -> Tuple[List[str], bool]:
+    """
+    Enumerate at most `remaining_budget` entries from `target` via `os.scandir()`.
+
+    Consumes at most `remaining_budget + 1` entries to detect overflow without
+    materializing an unbounded directory listing. Returns `(sorted_names, False)`
+    when within budget, or `([], True)` on overflow so oversized directories are
+    rejected rather than returning an arbitrary unsorted subset.
+    """
+    if remaining_budget <= 0:
+        with os.scandir(target) as it:
+            for _ in it:
+                return [], True
+        return [], False
+
+    names: List[str] = []
+    overflowed = False
+    with os.scandir(target) as it:
+        for entry in it:
+            if len(names) >= remaining_budget:
+                overflowed = True
+                break
+            names.append(entry.name)
+    if overflowed:
+        return [], True
+    names.sort()
+    return names, False
+
+
 def resolve_analysis_root(challenge_dir: Path) -> Path:
     """
     Validate and resolve a safe challenge analysis root before any file discovery.
@@ -354,41 +397,53 @@ def resolve_analysis_root(challenge_dir: Path) -> Path:
             "Refusing to analyze an unrelated git repository root without .challenge.json."
         )
 
-    # Bounded BFS container check up to depth 4, max 500 entries
+    # Bounded BFS container check up to _ROOT_CLASSIFICATION_MAX_DEPTH, max _ROOT_CLASSIFICATION_MAX_ENTRIES
     queue: List[Tuple[Path, int]] = [(resolved, 0)]
     scanned = 0
-    budget_exhausted = False
     while queue:
         cur_dir, depth = queue.pop(0)
         try:
             with os.scandir(cur_dir) as it:
                 for entry in it:
                     scanned += 1
-                    if scanned > 500:
-                        budget_exhausted = True
-                        break
+                    if scanned > _ROOT_CLASSIFICATION_MAX_ENTRIES:
+                        raise AIAnalysisError(
+                            "Analysis directory is too large to classify safely; "
+                            "run inside a specific challenge directory."
+                        )
                     if entry.name.startswith(".") or _classify_excluded_dir(entry.name) is not None:
                         continue
                     try:
-                        if entry.is_dir(follow_symlinks=False):
-                            child_path = Path(entry.path)
-                            if os.path.lexists(child_path / ".challenge.json"):
-                                raise AIAnalysisError(
-                                    "Refusing to analyze a container directory with child challenges; "
-                                    "run inside a single challenge directory."
-                                )
-                            if depth + 1 < 4:
-                                queue.append((child_path, depth + 1))
-                    except OSError:
-                        continue
+                        is_sub_dir = entry.is_dir(follow_symlinks=False)
+                    except OSError as exc:
+                        raise AIAnalysisError(
+                            f"Inaccessible entry during root classification: {entry.name}"
+                        ) from exc
+                    if is_sub_dir:
+                        child_path = Path(entry.path)
+                        try:
+                            has_marker = _child_marker_exists(child_path, ".challenge.json") or _child_marker_exists(
+                                child_path, ".ctf_config.json"
+                            )
+                        except OSError as exc:
+                            raise AIAnalysisError(
+                                f"Inaccessible child directory during root classification: {entry.name}"
+                            ) from exc
+                        if has_marker:
+                            raise AIAnalysisError(
+                                "Refusing to analyze a container directory with child challenges; "
+                                "run inside a single challenge directory."
+                            )
+                        if depth + 1 >= _ROOT_CLASSIFICATION_MAX_DEPTH:
+                            raise AIAnalysisError(
+                                "Analysis directory exceeds safe standalone classification depth; "
+                                "run inside a specific challenge directory."
+                            )
+                        queue.append((child_path, depth + 1))
+        except AIAnalysisError:
+            raise
         except OSError as exc:
-            if cur_dir == resolved:
-                raise AIAnalysisError(f"Failed to inspect analysis directory: {exc}") from exc
-        if budget_exhausted:
-            raise AIAnalysisError(
-                "Analysis directory is too large to classify safely; "
-                "run inside a specific challenge directory."
-            )
+            raise AIAnalysisError(f"Inaccessible directory during root classification: {exc}") from exc
 
     return resolved
 
@@ -552,6 +607,13 @@ def prepare_analysis_manifest(
     """
     Safely discover eligible challenge files, exclude sensitive material, read
     bounded content, and construct an immutable outbound payload snapshot.
+
+    The `max_visited_entries` budget tracks total enumerated entries across
+    accepted directories (accounted once per directory upon bounded `os.scandir()`
+    enumeration, before descending into subdirectories). Oversized directories
+    are stopped after consuming at most `remaining + 1` entries without partial
+    unsorted selection. This bounds application memory and metadata work; it does
+    not bound kernel-level filesystem latency.
     """
     active_limits = limits or AIResourceLimits()
     root = resolve_analysis_root(challenge_dir)
@@ -673,7 +735,7 @@ def prepare_analysis_manifest(
             )
         )
 
-    use_dir_fd = supports_dir_fd()
+    use_dir_fd = supports_dir_fd() and (os.scandir in os.supports_fd)
     visited_dirs: Set[Tuple[int, int]] = set()
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
     o_nonblock = getattr(os, "O_NONBLOCK", 0)
@@ -682,21 +744,32 @@ def prepare_analysis_manifest(
         nonlocal visited_entries, limit_stop_reason
         if limit_stop_reason is not None:
             return
+        if len(included) >= active_limits.max_files:
+            limit_stop_reason = f"max included files ({active_limits.max_files})"
+            return
+        remaining_entries = active_limits.max_visited_entries - visited_entries
         try:
-            names = sorted(os.listdir(dir_fd))
+            names, overflowed = _enumerate_directory_bounded(dir_fd, remaining_entries)
         except OSError as exc:
             logger.warning("Cannot list directory %s: %s", rel_prefix or ".", exc)
+            if rel_prefix:
+                _record_exclusion(rel_prefix, "unsupported_or_ambiguous", "unreadable directory")
             return
+        if overflowed:
+            limit_stop_reason = f"max visited entries ({active_limits.max_visited_entries})"
+            _record_exclusion(
+                rel_prefix or ".",
+                "resource_limit_excluded",
+                "directory exceeds visited entry budget",
+            )
+            return
+        visited_entries += len(names)
 
         for name in names:
             if limit_stop_reason is not None:
                 return
             if len(included) >= active_limits.max_files:
                 limit_stop_reason = f"max included files ({active_limits.max_files})"
-                return
-            visited_entries += 1
-            if visited_entries > active_limits.max_visited_entries:
-                limit_stop_reason = f"max visited entries ({active_limits.max_visited_entries})"
                 return
 
             rel_path = f"{rel_prefix}/{name}" if rel_prefix else name
@@ -766,21 +839,32 @@ def prepare_analysis_manifest(
         nonlocal visited_entries, limit_stop_reason
         if limit_stop_reason is not None:
             return
+        if len(included) >= active_limits.max_files:
+            limit_stop_reason = f"max included files ({active_limits.max_files})"
+            return
+        remaining_entries = active_limits.max_visited_entries - visited_entries
         try:
-            names = sorted(os.listdir(cur_dir))
+            names, overflowed = _enumerate_directory_bounded(cur_dir, remaining_entries)
         except OSError as exc:
             logger.warning("Cannot list directory %s: %s", rel_prefix or ".", exc)
+            if rel_prefix:
+                _record_exclusion(rel_prefix, "unsupported_or_ambiguous", "unreadable directory")
             return
+        if overflowed:
+            limit_stop_reason = f"max visited entries ({active_limits.max_visited_entries})"
+            _record_exclusion(
+                rel_prefix or ".",
+                "resource_limit_excluded",
+                "directory exceeds visited entry budget",
+            )
+            return
+        visited_entries += len(names)
 
         for name in names:
             if limit_stop_reason is not None:
                 return
             if len(included) >= active_limits.max_files:
                 limit_stop_reason = f"max included files ({active_limits.max_files})"
-                return
-            visited_entries += 1
-            if visited_entries > active_limits.max_visited_entries:
-                limit_stop_reason = f"max visited entries ({active_limits.max_visited_entries})"
                 return
 
             rel_path = f"{rel_prefix}/{name}" if rel_prefix else name
