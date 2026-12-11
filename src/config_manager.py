@@ -22,6 +22,8 @@ from urllib.parse import urlparse
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field, field_validator
 
+from src.security import read_safe_json_file, redact_text, sanitize_url
+
 logger = logging.getLogger(__name__)
 
 # ─── Pydantic Config Model ────────────────────────────────────────────────────
@@ -41,6 +43,7 @@ class CTFdConfig(BaseModel):
         ...,
         min_length=1,
         description="API token from CTFd platform",
+        repr=False,
     )
     poll_interval: int = Field(
         default=30,
@@ -71,10 +74,12 @@ class CTFdConfig(BaseModel):
     discord_webhook_url: Optional[str] = Field(
         default=None,
         description="Discord webhook URL for flag-solved notifications (optional)",
+        repr=False,
     )
     llm_api_key: str = Field(
         default="",
         description="API key for LLM-based autonomous analysis",
+        repr=False,
     )
     flag_format: str = Field(
         default="",
@@ -90,7 +95,7 @@ class CTFdConfig(BaseModel):
         url = str(v).strip().rstrip("/")
         if not (url.startswith("https://") or url.startswith("http://")):
             raise ValueError(
-                f"discord_webhook_url must start with http:// or https://, got: {url!r}"
+                "discord_webhook_url must start with http:// or https:// (value redacted)"
             )
         return url
 
@@ -110,7 +115,7 @@ class CTFdConfig(BaseModel):
 
         if not (v.startswith("https://") or v.startswith("http://")):
             raise ValueError(
-                f"CTF URL must start with http:// or https://, got: {v!r}"
+                f"CTF URL must start with http:// or https://, got: {sanitize_url(v)!r}"
             )
 
         parsed = urlparse(v)
@@ -119,7 +124,7 @@ class CTFdConfig(BaseModel):
         if parsed.path and parsed.path != "/":
             clean = f"{parsed.scheme}://{parsed.netloc}"
             logger.warning(
-                f"CTF URL path stripped: {v!r} → {clean!r}. "
+                f"CTF URL path stripped: {sanitize_url(v)!r} → {sanitize_url(clean)!r}. "
                 "The base URL must not include a path; /api/v1/* is appended automatically."
             )
             return clean
@@ -144,7 +149,7 @@ class CTFdConfig(BaseModel):
             raise ValueError(f"LOG_LEVEL must be one of {valid}, got {v!r}")
         return upper
 
-    model_config = {"arbitrary_types_allowed": True}
+    model_config = {"arbitrary_types_allowed": True, "hide_input_in_errors": True}
 
 
 # ─── Config Manager ───────────────────────────────────────────────────────────
@@ -280,7 +285,7 @@ def load_from_env(env_path: Optional[Path] = None) -> ConfigManager:
         )
     except (ValueError, TypeError) as e:
         raise ValueError(
-            f"Configuration validation failed: {e}\n"
+            f"Configuration validation failed: {redact_text(str(e))}\n"
             "Please check your .env file."
         ) from e
 
@@ -303,14 +308,13 @@ def load_from_workspace(config_path: Path) -> ConfigManager:
         ValueError:        If JSON is malformed or validation fails.
     """
     config_path = Path(config_path)
-    if not config_path.exists():
+    if not os.path.lexists(config_path):
         raise FileNotFoundError(
             f"Workspace config not found: {config_path}"
         )
 
     try:
-        with open(config_path, "r", encoding="utf-8") as f:
-            raw = json.load(f)
+        raw = read_safe_json_file(config_path)
     except json.JSONDecodeError as e:
         raise ValueError(f"Malformed .ctf_config.json: {e}") from e
 
@@ -329,7 +333,7 @@ def load_from_workspace(config_path: Path) -> ConfigManager:
         )
     except (ValueError, TypeError) as e:
         raise ValueError(
-            f"Workspace config validation failed: {e}\n"
+            f"Workspace config validation failed: {redact_text(str(e))}\n"
             f"Check {config_path}"
         ) from e
 
@@ -364,7 +368,7 @@ def resolve_config(env_path: Optional[Path] = None) -> ConfigManager:
             logger.info(f"Using workspace config: {workspace_config}")
             return mgr
         except (FileNotFoundError, ValueError) as e:
-            logger.warning(f"Workspace config invalid, falling back to .env: {e}")
+            logger.warning(f"Workspace config invalid, falling back to .env: {redact_text(str(e))}")
 
     # Fall back to .env
     return load_from_env(env_path)

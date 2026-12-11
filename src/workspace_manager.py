@@ -11,10 +11,24 @@ Design:
 
 import json
 import logging
+import os
 import re
+import stat
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
+
+from src.security import (
+    ensure_contained_path,
+    ensure_safe_workspace_subdirs,
+    is_sensitive_config_key,
+    read_safe_json_file,
+    redact_value,
+    supports_dir_fd,
+    validate_challenge_path_parts,
+    write_regular_file_at_fd,
+    write_secure_json_file,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -325,8 +339,7 @@ def load_workspace_config(workspace_root: Optional[Path] = None) -> dict:
 
     config_path = root / WORKSPACE_CONFIG_FILENAME
     try:
-        with open(config_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        data = read_safe_json_file(config_path)
         logger.debug(f"Loaded workspace config from {config_path}")
         return data
     except json.JSONDecodeError as e:
@@ -343,13 +356,12 @@ def detect_challenge_context(start: Optional[Path] = None) -> Optional[dict]:
     """
     current = Path(start or Path.cwd()).resolve()
     meta_file = current / CHALLENGE_META_FILENAME
-    if meta_file.is_file():
+    if os.path.lexists(meta_file):
         try:
-            with open(meta_file, "r", encoding="utf-8") as f:
-                data = json.load(f)
+            data = read_safe_json_file(meta_file)
             logger.debug(f"Detected challenge context: {data}")
             return data
-        except (json.JSONDecodeError, OSError) as e:
+        except (json.JSONDecodeError, OSError, ValueError) as e:
             logger.warning(f"Could not read {CHALLENGE_META_FILENAME}: {e}")
     return None
 
@@ -388,11 +400,14 @@ def init_workspace(
     path = Path(path).resolve()
     config_file = path / WORKSPACE_CONFIG_FILENAME
 
-    if config_file.exists() and not force:
-        raise FileExistsError(
-            f"Workspace already initialized at {path}.\n"
-            f"Use --force to reinitialize."
-        )
+    if os.path.lexists(config_file):
+        if os.path.islink(config_file) or not config_file.is_file():
+            raise ValueError(f"Refusing to overwrite symlink or non-regular config target: {config_file}")
+        if not force:
+            raise FileExistsError(
+                f"Workspace already initialized at {path}.\n"
+                f"Use --force to reinitialize."
+            )
 
     if not ctf_url:
         raise ValueError("CTF URL must not be empty.")
@@ -412,22 +427,34 @@ def init_workspace(
         "created_at": datetime.now().isoformat(),
         "version": "2.0",
     }
-    with open(config_file, "w", encoding="utf-8") as f:
-        json.dump(config_data, f, indent=2)
+    write_secure_json_file(config_file, config_data, mode=0o600)
     logger.info(f"Created workspace config: {config_file}")
 
-    # Create flags CSV
+    # Create flags CSV (reject symlinks / non-regular targets)
     flags_csv = path / DEFAULT_FLAGS_CSV
-    if not flags_csv.exists():
+    if os.path.lexists(flags_csv):
+        st_flags = os.lstat(flags_csv)
+        if stat.S_ISLNK(st_flags.st_mode) or not stat.S_ISREG(st_flags.st_mode):
+            raise ValueError(f"Refusing to use unsafe flags.csv target: {flags_csv}")
+    else:
         with open(flags_csv, "w", encoding="utf-8") as f:
             f.write(FLAGS_CSV_HEADER)
         logger.info(f"Created flags.csv: {flags_csv}")
 
-    # Create notes directory
+    # Create notes directory (reject symlinks / non-directory targets)
     notes_dir = path / DEFAULT_NOTES_DIR
-    notes_dir.mkdir(exist_ok=True)
+    if os.path.lexists(notes_dir):
+        st_notes = os.lstat(notes_dir)
+        if stat.S_ISLNK(st_notes.st_mode) or not stat.S_ISDIR(st_notes.st_mode):
+            raise ValueError(f"Refusing to use unsafe notes directory: {notes_dir}")
+    else:
+        notes_dir.mkdir()
     gitkeep = notes_dir / ".gitkeep"
-    if not gitkeep.exists():
+    if os.path.lexists(gitkeep):
+        st_keep = os.lstat(gitkeep)
+        if stat.S_ISLNK(st_keep.st_mode) or not stat.S_ISREG(st_keep.st_mode):
+            raise ValueError(f"Refusing to use unsafe .gitkeep target: {gitkeep}")
+    else:
         gitkeep.touch()
     logger.info(f"Created notes directory: {notes_dir}")
 
@@ -461,16 +488,10 @@ def add_challenge(
         ValueError: If challenge_path format is invalid.
         FileNotFoundError: If workspace root not found.
     """
-    # Parse and validate path
-    parts = [p.strip() for p in challenge_path.strip("/").split("/") if p.strip()]
-    if len(parts) < 2:
-        raise ValueError(
-            f"Challenge path must be 'category/name', got: '{challenge_path}'"
-        )
-
-    category = parts[0].lower()
-    name = "/".join(parts[1:])  # Support nested like 'web/easy/sqli'
-    name_slug = name.lower().replace(" ", "-")
+    # Parse and validate path before touching the filesystem
+    parts = validate_challenge_path_parts(challenge_path)
+    category = parts[0]
+    name_slug = "/".join(parts[1:])  # Support nested like 'web/easy/sqli'
 
     # Resolve workspace root
     root = workspace_root or find_workspace_root()
@@ -478,26 +499,31 @@ def add_challenge(
         raise FileNotFoundError(
             "No CTF workspace found. Run 'ctf init' first."
         )
+    root_resolved = Path(root).resolve()
+    if not root_resolved.is_dir():
+        raise ValueError(f"Workspace root is not a valid directory: {root_resolved}")
 
-    # Build challenge directory path
-    challenge_dir = root / category / name_slug
-    challenge_dir.mkdir(parents=True, exist_ok=True)
+    # Pre-flight symlink/object-type check on existing components so we reject
+    # invalid targets before creating any partial directory structure.
+    probe = root_resolved
+    for seg in parts:
+        probe = probe / seg
+        if os.path.lexists(probe):
+            st_probe = os.lstat(probe)
+            if stat.S_ISLNK(st_probe.st_mode) or not stat.S_ISDIR(st_probe.st_mode):
+                raise ValueError(f"Unsafe or non-directory workspace component at {probe}")
 
-    created = {"root": challenge_dir}
+    intended_dir = ensure_contained_path(root_resolved, root_resolved.joinpath(*parts), allow_equal=False)
 
-    # challenge.txt
-    challenge_txt_path = challenge_dir / "challenge.txt"
-    if not challenge_txt_path.exists():
-        with open(challenge_txt_path, "w", encoding="utf-8") as f:
-            if description:
-                f.write(description)
-            else:
-                f.write("<!-- Soru açıklaması buraya gelecek -->\n")
-        created["challenge_txt"] = challenge_txt_path
-        logger.info(f"Created challenge.txt: {challenge_txt_path}")
+    if os.path.lexists(intended_dir):
+        for fname in ("challenge.txt", CHALLENGE_META_FILENAME):
+            fpath = intended_dir / fname
+            if os.path.lexists(fpath):
+                st_file = os.lstat(fpath)
+                if stat.S_ISLNK(st_file.st_mode) or not stat.S_ISREG(st_file.st_mode):
+                    raise ValueError(f"Refusing to write unsafe file target: {fpath}")
 
-    # .challenge.json metadata
-    meta_path = challenge_dir / CHALLENGE_META_FILENAME
+    challenge_txt_content = description if description else "<!-- Soru açıklaması buraya gelecek -->\n"
     meta_data = {
         "id": challenge_id,
         "name": name_slug,
@@ -507,10 +533,40 @@ def add_challenge(
         "flag": None,
         "created_at": datetime.now().isoformat(),
     }
-    with open(meta_path, "w", encoding="utf-8") as f:
-        json.dump(meta_data, f, indent=2)
-    created["meta"] = meta_path
-    logger.info(f"Created .challenge.json: {meta_path}")
+    meta_payload = json.dumps(meta_data, indent=2)
+
+    if supports_dir_fd():
+        challenge_dir, leaf_fd = ensure_safe_workspace_subdirs(root_resolved, parts)
+        try:
+            created = {"root": challenge_dir}
+            challenge_txt_path = challenge_dir / "challenge.txt"
+            if write_regular_file_at_fd(leaf_fd, "challenge.txt", challenge_txt_content, exclusive=True):
+                created["challenge_txt"] = challenge_txt_path
+                logger.info(f"Created challenge.txt: {challenge_txt_path}")
+
+            meta_path = challenge_dir / CHALLENGE_META_FILENAME
+            write_regular_file_at_fd(leaf_fd, CHALLENGE_META_FILENAME, meta_payload, exclusive=False)
+            created["meta"] = meta_path
+            logger.info(f"Created .challenge.json: {meta_path}")
+        finally:
+            os.close(leaf_fd)
+    else:
+        intended_dir.mkdir(parents=True, exist_ok=True)
+        challenge_dir = ensure_contained_path(root_resolved, intended_dir, allow_equal=False)
+        created = {"root": challenge_dir}
+
+        challenge_txt_path = challenge_dir / "challenge.txt"
+        if not os.path.lexists(challenge_txt_path):
+            with open(challenge_txt_path, "w", encoding="utf-8") as f:
+                f.write(challenge_txt_content)
+            created["challenge_txt"] = challenge_txt_path
+            logger.info(f"Created challenge.txt: {challenge_txt_path}")
+
+        meta_path = challenge_dir / CHALLENGE_META_FILENAME
+        with open(meta_path, "w", encoding="utf-8") as f:
+            f.write(meta_payload)
+        created["meta"] = meta_path
+        logger.info(f"Created .challenge.json: {meta_path}")
 
     return created
 
@@ -528,17 +584,24 @@ def update_challenge_meta(
     """
     cdir = Path(challenge_dir or Path.cwd()).resolve()
     meta_path = cdir / CHALLENGE_META_FILENAME
-    if not meta_path.exists():
+    if not os.path.lexists(meta_path):
         logger.warning(f"No .challenge.json found at {cdir}")
         return
 
-    with open(meta_path, "r", encoding="utf-8") as f:
-        data = json.load(f)
-
+    data = read_safe_json_file(meta_path)
     data.update(kwargs)
 
-    with open(meta_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
+    if supports_dir_fd():
+        o_dir = getattr(os, "O_DIRECTORY")
+        o_nofollow = getattr(os, "O_NOFOLLOW")
+        dir_fd = os.open(cdir, os.O_RDONLY | o_dir | o_nofollow)
+        try:
+            write_regular_file_at_fd(dir_fd, CHALLENGE_META_FILENAME, json.dumps(data, indent=2), exclusive=False)
+        finally:
+            os.close(dir_fd)
+    else:
+        with open(meta_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
     logger.debug(f"Updated .challenge.json: {kwargs}")
 
 
@@ -621,19 +684,22 @@ def update_workspace_config(
         )
 
     config_path = root / WORKSPACE_CONFIG_FILENAME
-    if not config_path.exists():
+    if not os.path.lexists(config_path):
         raise FileNotFoundError(f"{WORKSPACE_CONFIG_FILENAME} not found at {root}")
 
-    # Read → patch → write
-    with open(config_path, "r", encoding="utf-8") as f:
-        data = json.load(f)
+    # Read → patch → write (rejects symlinks/non-regular files, enforces 0o600)
+    data = read_safe_json_file(config_path)
 
     old_value = data.get(canonical, "<not set>")
     data[canonical] = coerced
 
-    with open(config_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
+    write_secure_json_file(config_path, data, mode=0o600)
 
-    logger.info(f"Config updated: {canonical} = {coerced!r} (was {old_value!r})")
+    if is_sensitive_config_key(canonical):
+        logged_new = redact_value(coerced, empty_placeholder="<empty>")
+        logged_old = redact_value(old_value, empty_placeholder="<not set>")
+        logger.info("Config updated: %s = %s (was %s)", canonical, logged_new, logged_old)
+    else:
+        logger.info(f"Config updated: {canonical} = {coerced!r} (was {old_value!r})")
     return canonical, coerced
 

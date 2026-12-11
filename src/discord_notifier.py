@@ -16,6 +16,8 @@ from typing import Optional
 
 import aiohttp
 
+from src.security import redact_text
+
 logger = logging.getLogger(__name__)
 
 # Discord embed colour codes
@@ -85,6 +87,12 @@ async def send_flag_notification(
                         f"Discord webhook returned HTTP {resp.status}: {body[:200]}"
                     )
     except aiohttp.ClientError as e:
-        logger.warning(f"Discord notification failed (network): {e}")
+        logger.warning(
+            "Discord notification failed (network): %s",
+            redact_text(str(e), extra_secrets=(webhook_url,)),
+        )
     except Exception as e:
-        logger.warning(f"Discord notification failed (unexpected): {e}")
+        logger.warning(
+            "Discord notification failed (unexpected): %s",
+            redact_text(str(e), extra_secrets=(webhook_url,)),
+        )

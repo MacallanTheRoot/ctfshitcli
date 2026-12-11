@@ -113,7 +113,8 @@ def test_cli_set_updates_config_and_masks_token(
     assert res_tok.exit_code == 0
     out = strip_ansi(res_tok.output)
     assert "ctfd_rotated_dummy_secret_9999" not in out
-    assert "ctfd_rotated" in out
+    assert "ctfd_rotated" not in out
+    assert "[REDACTED]" in out
 
     res_bad_key = cli_runner.invoke(cli, ["set", "bogus_key", "val"])
     assert res_bad_key.exit_code == 1

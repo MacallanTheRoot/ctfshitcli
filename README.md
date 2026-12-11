@@ -76,7 +76,15 @@ pip install -e .
 | `ctf track` | Launch the live scoreboard polling tracker. |
 | `ctf categories` | Display category overview with solve statistics. |
 | `ctf config` | Show and validate the active configuration. |
-| `ctf set <key> <value>` | Update a config value in-place. |
+| `ctf set <key> <value>` | Update a config value in-place (prefer `--prompt` for secrets). |
+
+## 🔒 Security & Workspace Safety
+
+- **Credential Redaction:** Sensitive configuration values (`ctf_token`, `llm_api_key`, `discord_webhook_url`, and aliases `token`, `llm`, `discord`) and known token/webhook patterns are masked as `[REDACTED]` in `ctf_client.log`, `ctf set`, and `ctf config` output.
+- **Configuration File Permissions:** On POSIX systems, `.ctf_config.json` is created and updated with `0600` (owner read/write only) permissions and refuses symlink or non-regular file targets. POSIX file permissions are access controls, not encryption at rest, and Windows ACLs behave differently.
+- **Secure Credential Entry:** Prefer `ctf set <key> --prompt` (and `ctf init`'s hidden prompt) when entering API tokens, LLM keys, or Discord webhook URLs so secrets are not echoed or stored in shell history. Positional `ctf set <key> <value>` and `ctf init -t <token>` remain supported for backward compatibility, and arguments passed directly on the command line may be visible in shell history or process listings.
+- **Historical Log Notice:** Existing `ctf_client.log` files created with earlier versions may contain previously logged plaintext credentials. If exposure is suspected, inspect or remove old log files and rotate affected tokens or webhook URLs.
+- **Workspace Path Containment:** `ctf add` validates `<category>/<name>` paths against the trusted workspace root and rejects traversal segments (`..`, `.`), unintended absolute paths, backslashes, control characters, and unsafe symlinks.
 
 ---
 
@@ -154,7 +162,15 @@ pip install -e .
 | `ctf track` | Canlı skor tablosu takip aracını başlatır. |
 | `ctf categories` | Çözüm istatistikleriyle kategori özetini gösterir. |
 | `ctf config` | Aktif yapılandırmayı gösterir ve doğrular. |
-| `ctf set <anahtar> <değer>` | Bir yapılandırma değerini anında günceller. |
+| `ctf set <anahtar> <değer>` | Bir yapılandırma değerini anında günceller (gizli anahtarlar için `--prompt` önerilir). |
+
+## 🔒 Güvenlik ve Çalışma Alanı Koruması
+
+- **Kimlik Bilgisi Maskeleme:** Hassas yapılandırma alanları (`ctf_token`, `llm_api_key`, `discord_webhook_url` ve `token`, `llm`, `discord` takma adları) `ctf_client.log`, `ctf set` ve `ctf config` çıktılarında `[REDACTED]` olarak maskelenir.
+- **Yapılandırma Dosyası İzinleri:** POSIX sistemlerde `.ctf_config.json` dosyası `0600` (yalnızca sahip okuma/yazma) izinleriyle oluşturulur/güncellenir ve sembolik bağlantıları (symlink) reddeder. POSIX izinleri erişim kontrolüdür; durağan şifreleme sağlamaz ve Windows ACL davranışı farklıdır.
+- **Güvenli Gizli Anahtar Girişi:** Token, LLM anahtarı veya Discord webhook URL'si girerken kabuk geçmişinde ve işlem listelerinde görünmemesi için `ctf set <anahtar> --prompt` (ve `ctf init` gizli istemi) tercih edilmelidir. Geriye dönük uyumluluk için konumsal argümanlar desteklenmeye devam eder.
+- **Eski Log Uyarısı:** Önceki sürümlerde oluşturulmuş `ctf_client.log` dosyaları düz metin kimlik bilgileri içerebilir; şüphe durumunda eski logları temizleyip ilgili anahtarları yenileyin.
+- **Çalışma Alanı Yol Doğrulaması:** `ctf add`, yolları güvenilen çalışma alanı kökü içinde doğrular; üst dizin geçişlerini (`..`, `.`), mutlak yolları, ters eğik çizgileri ve güvenli olmayan sembolik bağlantıları reddeder.
 
 ---
 **Lisans:** MIT  
