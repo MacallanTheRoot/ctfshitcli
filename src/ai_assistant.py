@@ -57,6 +57,7 @@ _READ_CHUNK_SIZE = 8192
 _RESPONSE_CHUNK_SIZE = 16384
 _ROOT_CLASSIFICATION_MAX_ENTRIES = 500
 _ROOT_CLASSIFICATION_MAX_DEPTH = 4
+_SUPPORTS_SCANDIR_FD = os.scandir in os.supports_fd
 _MODEL_NAME_RE = re.compile(r"^models/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 _PREFERRED_MODELS: Tuple[str, ...] = (
     "models/gemini-2.5-pro",
@@ -319,21 +320,35 @@ def _child_marker_exists(child_path: Path, filename: str) -> bool:
         return False
 
 
+def _dir_fd_has_marker(dir_fd: int, filename: str) -> bool:
+    """Check via `dir_fd` whether `filename` exists without swallowing permission/IO errors."""
+    try:
+        os.stat(filename, dir_fd=dir_fd, follow_symlinks=False)
+        return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
 def _enumerate_directory_bounded(
     target: Union[int, Path],
     remaining_budget: int,
+    on_entry: Optional[Callable[[], None]] = None,
 ) -> Tuple[List[str], bool]:
     """
     Enumerate at most `remaining_budget` entries from `target` via `os.scandir()`.
 
     Consumes at most `remaining_budget + 1` entries to detect overflow without
-    materializing an unbounded directory listing. Returns `(sorted_names, False)`
-    when within budget, or `([], True)` on overflow so oversized directories are
-    rejected rather than returning an arbitrary unsorted subset.
+    materializing an unbounded directory listing. Invokes `on_entry()` for each
+    entry yielded (even if a subsequent `OSError` occurs). Returns
+    `(sorted_names, False)` when within budget, or `([], True)` on overflow so
+    oversized directories are rejected rather than returning an arbitrary unsorted
+    subset.
     """
     if remaining_budget <= 0:
         with os.scandir(target) as it:
             for _ in it:
+                if on_entry is not None:
+                    on_entry()
                 return [], True
         return [], False
 
@@ -341,6 +356,8 @@ def _enumerate_directory_bounded(
     overflowed = False
     with os.scandir(target) as it:
         for entry in it:
+            if on_entry is not None:
+                on_entry()
             if len(names) >= remaining_budget:
                 overflowed = True
                 break
@@ -594,7 +611,7 @@ def _safe_utf8_display_path(rel_path: str) -> Optional[str]:
         rel_path.encode("utf-8")
         return None
     except UnicodeEncodeError:
-        return rel_path.encode("utf-8", errors="surrogateescape").decode("utf-8", errors="replace")
+        return rel_path.encode("utf-8", errors="replace").decode("utf-8")
 
 
 def prepare_analysis_manifest(
@@ -634,6 +651,8 @@ def prepare_analysis_manifest(
     def _record_exclusion(rel_path: str, category: str, reason: str) -> None:
         safe_rel = _safe_utf8_display_path(rel_path) or rel_path
         safe_rel = redact_text(safe_rel, extra_secrets=secrets_list)
+        if flag_regex is not None:
+            safe_rel = flag_regex.sub("[REDACTED]", safe_rel)
         excluded_counts[category] = excluded_counts.get(category, 0) + 1
         if len(excluded_records) < active_limits.max_manifest_excluded_records:
             excluded_records.append(
@@ -735,13 +754,17 @@ def prepare_analysis_manifest(
             )
         )
 
-    use_dir_fd = supports_dir_fd() and (os.scandir in os.supports_fd)
+    use_dir_fd = supports_dir_fd() and _SUPPORTS_SCANDIR_FD
     visited_dirs: Set[Tuple[int, int]] = set()
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
     o_nonblock = getattr(os, "O_NONBLOCK", 0)
 
+    def _charge_entry() -> None:
+        nonlocal visited_entries
+        visited_entries += 1
+
     def _walk_posix(dir_fd: int, rel_prefix: str, depth: int) -> None:
-        nonlocal visited_entries, limit_stop_reason
+        nonlocal limit_stop_reason
         if limit_stop_reason is not None:
             return
         if len(included) >= active_limits.max_files:
@@ -749,7 +772,11 @@ def prepare_analysis_manifest(
             return
         remaining_entries = active_limits.max_visited_entries - visited_entries
         try:
-            names, overflowed = _enumerate_directory_bounded(dir_fd, remaining_entries)
+            names, overflowed = _enumerate_directory_bounded(
+                dir_fd,
+                remaining_entries,
+                on_entry=_charge_entry,
+            )
         except OSError as exc:
             logger.warning("Cannot list directory %s: %s", rel_prefix or ".", exc)
             if rel_prefix:
@@ -763,7 +790,6 @@ def prepare_analysis_manifest(
                 "directory exceeds visited entry budget",
             )
             return
-        visited_entries += len(names)
 
         for name in names:
             if limit_stop_reason is not None:
@@ -804,6 +830,16 @@ def prepare_analysis_manifest(
                 except OSError:
                     _record_exclusion(rel_path, "unsupported_or_ambiguous", "unreadable directory")
                     continue
+                try:
+                    has_nested_marker = _dir_fd_has_marker(child_fd, ".challenge.json") or _dir_fd_has_marker(
+                        child_fd, ".ctf_config.json"
+                    )
+                except OSError:
+                    has_nested_marker = True
+                if has_nested_marker:
+                    os.close(child_fd)
+                    _record_exclusion(rel_path, "excluded_directory", "nested challenge or workspace directory")
+                    continue
                 visited_dirs.add(dir_key)
                 try:
                     _walk_posix(child_fd, rel_path, depth + 1)
@@ -836,7 +872,7 @@ def prepare_analysis_manifest(
             _process_opened_file(file_fd, rel_path, st.st_dev, st.st_ino, st.st_size)
 
     def _walk_fallback(cur_dir: Path, rel_prefix: str, depth: int) -> None:
-        nonlocal visited_entries, limit_stop_reason
+        nonlocal limit_stop_reason
         if limit_stop_reason is not None:
             return
         if len(included) >= active_limits.max_files:
@@ -844,7 +880,11 @@ def prepare_analysis_manifest(
             return
         remaining_entries = active_limits.max_visited_entries - visited_entries
         try:
-            names, overflowed = _enumerate_directory_bounded(cur_dir, remaining_entries)
+            names, overflowed = _enumerate_directory_bounded(
+                cur_dir,
+                remaining_entries,
+                on_entry=_charge_entry,
+            )
         except OSError as exc:
             logger.warning("Cannot list directory %s: %s", rel_prefix or ".", exc)
             if rel_prefix:
@@ -858,7 +898,6 @@ def prepare_analysis_manifest(
                 "directory exceeds visited entry budget",
             )
             return
-        visited_entries += len(names)
 
         for name in names:
             if limit_stop_reason is not None:
@@ -900,6 +939,15 @@ def prepare_analysis_manifest(
                 if dir_key in visited_dirs:
                     _record_exclusion(rel_path, "unsupported_or_ambiguous", "directory cycle")
                     continue
+                try:
+                    has_nested_marker = _child_marker_exists(entry_path, ".challenge.json") or _child_marker_exists(
+                        entry_path, ".ctf_config.json"
+                    )
+                except OSError:
+                    has_nested_marker = True
+                if has_nested_marker:
+                    _record_exclusion(rel_path, "excluded_directory", "nested challenge or workspace directory")
+                    continue
                 visited_dirs.add(dir_key)
                 _walk_fallback(entry_path, rel_path, depth + 1)
                 continue
@@ -928,15 +976,24 @@ def prepare_analysis_manifest(
 
     if use_dir_fd:
         o_dir = getattr(os, "O_DIRECTORY")
-        root_fd = os.open(root, os.O_RDONLY | o_dir | o_nofollow)
         try:
-            root_st = os.fstat(root_fd)
+            root_fd = os.open(root, os.O_RDONLY | o_dir | o_nofollow)
+        except OSError as exc:
+            raise AIAnalysisError(f"Analysis directory is not accessible: {root}") from exc
+        try:
+            try:
+                root_st = os.fstat(root_fd)
+            except OSError as exc:
+                raise AIAnalysisError(f"Analysis directory is not accessible: {root}") from exc
             visited_dirs.add((root_st.st_dev, root_st.st_ino))
             _walk_posix(root_fd, "", 0)
         finally:
             os.close(root_fd)
     else:
-        root_st = os.lstat(root)
+        try:
+            root_st = os.lstat(root)
+        except OSError as exc:
+            raise AIAnalysisError(f"Analysis directory is not accessible: {root}") from exc
         visited_dirs.add((root_st.st_dev, root_st.st_ino))
         _walk_fallback(root, "", 0)
 

@@ -803,7 +803,7 @@ async def download_challenge_files(
                     except (APIError, ValueError) as exc:
                         safe_err = _safe_terminal_text(exc)
                         logger.error("Rejected attachment for challenge #%d: %s", challenge_id, redact_text(str(exc)))
-                        bad_name = sanitize_url(str(raw_url))
+                        bad_name = redact_text(sanitize_url(str(raw_url)))
                         failed.append(bad_name)
                         active_budget.failed_files.append(bad_name)
                         console.print(f"  [red]✗ Rejected:[/red] {safe_err}")
