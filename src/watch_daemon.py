@@ -1,48 +1,481 @@
 """
 Watch Daemon Module (v3.0)
-Monitors directory trees for 'flag.txt' changes and auto-submits found flags.
-
-Design:
-  - Uses watchdog for filesystem events (runs in its own thread).
-  - Bridges the synchronous watchdog callbacks to the main asyncio event loop
-    using asyncio.run_coroutine_threadsafe().
-  - Reads flag.txt, extracts flags via regex, and calls CTFd API.
-  - Logs attempts locally (submission_history) and sends Discord webhooks.
-  - Can watch a single challenge directory or the entire workspace.
+Monitors directory trees for 'flag.txt' changes and auto-submits found flags
+using normalized submission outcomes, bounded resource controls, and safe
+async task lifecycle management.
 """
 
+from __future__ import annotations
+
 import asyncio
+import errno
+import hashlib
 import json
 import logging
+import math
 import os
 import re
+import stat
+import threading
 import time
+from collections import OrderedDict, deque
+from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
-from typing import Optional
+from typing import Any, Callable, Deque, Dict, List, Optional, Pattern, Set, Tuple
 
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
 
-from src.api_client import APIError, CTFdAPIClient
+from src.api_client import CTFdAPIClient
 from src.config_manager import ConfigManager
 from src.discord_notifier import send_flag_notification
-from src.security import read_safe_json_file, redact_text
+from src.security import (
+    ensure_contained_path,
+    parse_http_origin,
+    read_safe_json_at_fd,
+    read_safe_json_file,
+    redact_text,
+    supports_dir_fd,
+)
 from src.submission_history import log_attempt
+from src.submission_outcomes import (
+    NormalizedSubmissionOutcome,
+    SubmissionOutcome,
+    classify_submission_exception,
+    normalize_submission_response,
+)
 from src.ui_renderer import _safe_markup_text, console
-from src.workspace_manager import MAX_META_JSON_BYTES, update_challenge_meta
+from src.workspace_manager import (
+    CHALLENGE_META_FILENAME,
+    MAX_CONFIG_JSON_BYTES,
+    MAX_META_JSON_BYTES,
+    WORKSPACE_CONFIG_FILENAME,
+    update_challenge_meta,
+)
 
 logger = logging.getLogger(__name__)
 
 # Default regex to match flags (e.g. flag{...} or CTF{...})
 DEFAULT_PATTERN = r"(?:flag|CTF)\{.*?\}"
 
+FileSignature = Tuple[int, int, int, int, int]
+DedupKey = Tuple[str, int, str]
+
+
+class WatcherSubmissionState(str, Enum):
+    """Internal watcher submission lifecycle state."""
+
+    OBSERVED = "observed"
+    VALIDATED_PENDING = "validated_pending"
+    IN_FLIGHT = "in_flight"
+    CONFIRMED_CORRECT = "confirmed_correct"
+    CONFIRMED_INCORRECT = "confirmed_incorrect"
+    ALREADY_SOLVED = "already_solved"
+    DEFINITE_TRANSIENT_REJECTION = "definite_transient_rejection"
+    INDETERMINATE_REMOTE = "indeterminate_remote"
+    LOCAL_PERSISTENCE_FAILURE = "local_persistence_failure"
+    CANCELLED_BEFORE_SUBMISSION = "cancelled_before_submission"
+
+
+@dataclass(frozen=True)
+class WatcherLimits:
+    """Finite resource boundaries enforced by the watch daemon."""
+
+    max_flag_file_bytes: int = 64 * 1024
+    max_flag_chars: int = 1_024
+    max_matches_per_event: int = 16
+    max_pending_events: int = 64
+    max_pending_submissions: int = 64
+    max_in_flight_submissions: int = 1
+    max_dedup_entries: int = 2_048
+    debounce_seconds: float = 0.05
+    shutdown_timeout_seconds: float = 5.0
+    default_ratelimit_cooldown_seconds: float = 5.0
+
+    def __post_init__(self) -> None:
+        for name in (
+            "max_flag_file_bytes",
+            "max_flag_chars",
+            "max_matches_per_event",
+            "max_pending_events",
+            "max_pending_submissions",
+            "max_in_flight_submissions",
+            "max_dedup_entries",
+        ):
+            val = getattr(self, name)
+            if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+                raise ValueError(f"{name} must be a positive integer, got {val!r}")
+
+        for name, allow_zero in (
+            ("debounce_seconds", True),
+            ("shutdown_timeout_seconds", False),
+            ("default_ratelimit_cooldown_seconds", True),
+        ):
+            val = getattr(self, name)
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                raise ValueError(f"{name} must be a finite number, got {val!r}")
+            num = float(val)
+            if not math.isfinite(num) or (num < 0.0 if allow_zero else num <= 0.0):
+                bound = ">= 0" if allow_zero else "> 0"
+                raise ValueError(f"{name} must be finite and {bound}, got {val!r}")
+
+
+@dataclass
+class DedupEntry:
+    """In-memory deduplication state for `(event_identity, challenge_id, flag_digest)`."""
+
+    state: WatcherSubmissionState
+    updated_at: float
+    not_before: float = 0.0
+    file_signature: Optional[FileSignature] = None
+    remote_outcome: Optional[SubmissionOutcome] = None
+    local_metadata_persisted: Optional[bool] = None
+    local_history_persisted: Optional[bool] = None
+
+
+@dataclass(frozen=True)
+class _PendingSubmission:
+    """Validated flag submission queued for async execution."""
+
+    flag_path: Path
+    challenge_id: int
+    challenge_name: str
+    category: str
+    points: Any
+    flag: str
+    dedup_key: DedupKey
+    file_signature: Optional[FileSignature]
+    observed_at: float
+
+
+def compute_event_identity(ctf_url: str) -> str:
+    """Return canonical non-secret event origin `scheme://host:port`."""
+    origin = parse_http_origin(ctf_url)
+    return f"{origin.scheme}://{origin.host}:{origin.port}"
+
+
+def validate_watch_workspace_config(
+    config: ConfigManager,
+    workspace_root: Optional[Path] = None,
+) -> str:
+    """
+    Compute event identity and verify workspace `.ctf_config.json` does not
+    conflict with the active `ConfigManager` event origin (preserving `--env`).
+    """
+    active_identity = compute_event_identity(config.ctf_url)
+    if workspace_root is None:
+        return active_identity
+
+    cfg_path = Path(workspace_root) / WORKSPACE_CONFIG_FILENAME
+    if not os.path.lexists(cfg_path):
+        return active_identity
+
+    try:
+        raw = read_safe_json_file(cfg_path, max_bytes=MAX_CONFIG_JSON_BYTES)
+    except (json.JSONDecodeError, OSError, ValueError) as exc:
+        raise ValueError(
+            f"Could not read workspace configuration {cfg_path}: {redact_text(str(exc))}"
+        ) from exc
+
+    if not isinstance(raw, dict):
+        raise ValueError(f"Invalid {WORKSPACE_CONFIG_FILENAME}: expected JSON object.")
+
+    ws_url = raw.get("ctf_url")
+    if isinstance(ws_url, str) and ws_url.strip():
+        ws_identity = compute_event_identity(ws_url.strip().rstrip("/"))
+        if ws_identity != active_identity:
+            raise ValueError(
+                f"Active configuration event ({active_identity}) does not match "
+                f"workspace {WORKSPACE_CONFIG_FILENAME} ({ws_identity}). "
+                "Run inside the matching workspace or align --env."
+            )
+    return active_identity
+
+
+def _flag_digest(flag: str) -> str:
+    """Return compact SHA-256 digest for in-memory deduplication keying."""
+    return hashlib.sha256(flag.encode("utf-8")).hexdigest()
+
+
+def _extract_regex_matches(
+    compiled: Pattern[str],
+    content: str,
+    *,
+    max_flag_chars: int,
+    max_matches: int,
+) -> Tuple[List[str], bool]:
+    """Extract bounded, non-empty matches from `content` using `match.group(0)`."""
+    results: List[str] = []
+    truncated = False
+    for match in compiled.finditer(content):
+        val = match.group(0)
+        if not val or not val.strip():
+            continue
+        if len(val) > max_flag_chars:
+            logger.warning(
+                "WatchDaemon: Skipping matched flag exceeding max_flag_chars (%d)",
+                max_flag_chars,
+            )
+            continue
+        if len(results) >= max_matches:
+            truncated = True
+            break
+        results.append(val)
+    return results, truncated
+
+
+def compile_flag_extractor(
+    config: ConfigManager,
+    pattern: str = DEFAULT_PATTERN,
+    *,
+    limits: Optional[WatcherLimits] = None,
+) -> Tuple[str, Callable[[str], Tuple[List[str], bool]]]:
+    """
+    Validate and compile a bounded flag extractor from custom pattern or `config.flag_format`.
+
+    Returns:
+        `(display_pattern, extractor_fn)` where `extractor_fn(text)` returns
+        `(matched_flags, truncated)`.
+    """
+    effective_limits = limits or WatcherLimits()
+    if not isinstance(pattern, str) or not pattern:
+        raise ValueError("Watch pattern must be a non-empty string.")
+
+    use_flag_format = (
+        pattern == DEFAULT_PATTERN
+        and isinstance(config.flag_format, str)
+        and bool(config.flag_format.strip())
+    )
+    if use_flag_format:
+        fmt = config.flag_format.strip()
+        if "{}" not in fmt:
+            raise ValueError(
+                f"Invalid flag_format {fmt!r}: expected '{{}}' placeholder (e.g. 'CTF{{}}')."
+            )
+        prefix = fmt.split("{", 1)[0]
+        if not prefix:
+            raise ValueError(f"Invalid flag_format {fmt!r}: prefix before '{{' must not be empty.")
+        display_pattern = re.escape(prefix) + r"\{.*?\}"
+        # Linear-time non-backtracking pattern preserves exact Unicode indexing
+        compiled_prefix: Pattern[str] = re.compile(
+            re.escape(prefix) + r"\{[^}\r\n]+\}",
+            re.IGNORECASE,
+        )
+
+        def _extract_prefix(content: str) -> Tuple[List[str], bool]:
+            return _extract_regex_matches(
+                compiled_prefix,
+                content,
+                max_flag_chars=effective_limits.max_flag_chars,
+                max_matches=effective_limits.max_matches_per_event,
+            )
+
+        return display_pattern, _extract_prefix
+
+    try:
+        compiled: Pattern[str] = re.compile(pattern, re.IGNORECASE)
+    except re.error as exc:
+        raise ValueError(f"Invalid watch regex pattern: {exc}") from exc
+
+    def _extract_regex(content: str) -> Tuple[List[str], bool]:
+        return _extract_regex_matches(
+            compiled,
+            content,
+            max_flag_chars=effective_limits.max_flag_chars,
+            max_matches=effective_limits.max_matches_per_event,
+        )
+
+    return pattern, _extract_regex
+
+
+def _read_regular_text_from_fd(fd: int, label: object, max_bytes: int) -> Tuple[str, FileSignature]:
+    """Read bounded UTF-8 text from an open regular file descriptor, always closing `fd`."""
+    fd_open = True
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing non-regular flag file: {label}")
+        if st.st_size > max_bytes:
+            raise ValueError(
+                f"Flag file exceeds byte limit ({st.st_size} > {max_bytes} bytes): {label}"
+            )
+        with os.fdopen(fd, "rb") as handle:
+            fd_open = False
+            raw_bytes = handle.read(max_bytes + 1)
+    finally:
+        if fd_open:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    if len(raw_bytes) > max_bytes:
+        raise ValueError(f"Flag file exceeds byte limit ({max_bytes} bytes): {label}")
+
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"Flag file is not valid UTF-8: {label}") from exc
+
+    sig: FileSignature = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+    return text, sig
+
+
+def _lexical_rel_parts(watch_root: Path, challenge_dir: Path) -> Tuple[Path, Tuple[str, ...]]:
+    """Compute lexical relative path segments under `watch_root` without resolving symlinks inside it."""
+    root_resolved = Path(watch_root).resolve()
+    lexical_dir = Path(os.path.abspath(str(challenge_dir)))
+    try:
+        rel = lexical_dir.relative_to(root_resolved)
+    except ValueError:
+        contained = ensure_contained_path(root_resolved, challenge_dir, allow_equal=True)
+        rel = contained.relative_to(root_resolved)
+    return root_resolved, rel.parts
+
+
+def _open_contained_dir_fd(watch_root: Path, challenge_dir: Path) -> Tuple[Path, int]:
+    """
+    Verify `challenge_dir` is inside `watch_root` without symlink traversal
+    and return `(resolved_challenge_dir, open_dir_fd)`. Caller must close `dir_fd`.
+    """
+    root_resolved, rel_parts = _lexical_rel_parts(watch_root, challenge_dir)
+
+    o_dir = getattr(os, "O_DIRECTORY")
+    o_nofollow = getattr(os, "O_NOFOLLOW")
+    cur_fd = os.open(root_resolved, os.O_RDONLY | o_dir | o_nofollow)
+    cur_path = root_resolved
+    try:
+        for seg in rel_parts:
+            cur_path = cur_path / seg
+            try:
+                next_fd = os.open(seg, os.O_RDONLY | o_dir | o_nofollow, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise ValueError(f"Refusing symlink or non-directory component: {cur_path}") from exc
+                raise
+            os.close(cur_fd)
+            cur_fd = next_fd
+        return cur_path, cur_fd
+    except Exception:
+        os.close(cur_fd)
+        raise
+
+
+def _verify_contained_non_posix(watch_root: Path, flag_path: Path) -> Path:
+    """Fallback containment & symlink check for platforms without dir_fd."""
+    root_resolved, rel_parts = _lexical_rel_parts(watch_root, flag_path.parent)
+    probe = root_resolved
+    for seg in rel_parts:
+        probe = probe / seg
+        if probe.is_symlink():
+            raise ValueError(f"Refusing symlink directory component: {probe}")
+    if flag_path.is_symlink():
+        raise ValueError(f"Refusing symlink flag file: {flag_path}")
+    return ensure_contained_path(root_resolved, probe, allow_equal=True)
+
+
+def _read_bounded_flag_file(
+    flag_path: Path,
+    *,
+    watch_root: Optional[Path],
+    max_bytes: int,
+) -> Tuple[str, FileSignature]:
+    """Safely read a regular `flag.txt` within `watch_root` without following symlinks or blocking on FIFOs."""
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_nonblock = getattr(os, "O_NONBLOCK", 0)
+
+    if watch_root is not None and supports_dir_fd():
+        _, dir_fd = _open_contained_dir_fd(watch_root, flag_path.parent)
+        try:
+            try:
+                fd = os.open(flag_path.name, os.O_RDONLY | o_nofollow | o_nonblock, dir_fd=dir_fd)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise ValueError(f"Refusing symlink flag file: {flag_path}") from exc
+                if exc.errno in (errno.EISDIR, errno.ENXIO):
+                    raise ValueError(f"Refusing non-regular flag file: {flag_path}") from exc
+                raise
+            return _read_regular_text_from_fd(fd, flag_path, max_bytes)
+        finally:
+            os.close(dir_fd)
+
+    if watch_root is not None:
+        _verify_contained_non_posix(watch_root, flag_path)
+
+    if o_nofollow:
+        try:
+            fd = os.open(flag_path, os.O_RDONLY | o_nofollow | o_nonblock)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ValueError(f"Refusing symlink flag file: {flag_path}") from exc
+            if exc.errno in (errno.EISDIR, errno.ENXIO):
+                raise ValueError(f"Refusing non-regular flag file: {flag_path}") from exc
+            raise
+        return _read_regular_text_from_fd(fd, flag_path, max_bytes)
+
+    if not os.path.lexists(flag_path):
+        raise FileNotFoundError(f"Flag file not found: {flag_path}")
+    st_link = os.lstat(flag_path)
+    if stat.S_ISLNK(st_link.st_mode):
+        raise ValueError(f"Refusing symlink flag file: {flag_path}")
+    if not stat.S_ISREG(st_link.st_mode):
+        raise ValueError(f"Refusing non-regular flag file: {flag_path}")
+
+    with open(flag_path, "rb") as handle:
+        st = os.fstat(handle.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing non-regular flag file: {flag_path}")
+        if st.st_size > max_bytes:
+            raise ValueError(f"Flag file exceeds byte limit ({st.st_size} > {max_bytes} bytes): {flag_path}")
+        raw_bytes = handle.read(max_bytes + 1)
+    if len(raw_bytes) > max_bytes:
+        raise ValueError(f"Flag file exceeds byte limit ({max_bytes} bytes): {flag_path}")
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"Flag file is not valid UTF-8: {flag_path}") from exc
+    sig: FileSignature = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+    return text, sig
+
+
+def _read_challenge_metadata(
+    challenge_dir: Path,
+    *,
+    watch_root: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Safely read `.challenge.json` from `challenge_dir`, validating containment when `watch_root` is set."""
+    if watch_root is not None and supports_dir_fd():
+        _, dir_fd = _open_contained_dir_fd(watch_root, challenge_dir)
+        try:
+            meta = read_safe_json_at_fd(dir_fd, CHALLENGE_META_FILENAME, max_bytes=MAX_META_JSON_BYTES)
+        finally:
+            os.close(dir_fd)
+    else:
+        if watch_root is not None:
+            _verify_contained_non_posix(watch_root, challenge_dir / CHALLENGE_META_FILENAME)
+        meta = read_safe_json_file(challenge_dir / CHALLENGE_META_FILENAME, max_bytes=MAX_META_JSON_BYTES)
+
+    if not isinstance(meta, dict):
+        raise ValueError(f"Invalid {CHALLENGE_META_FILENAME}: expected JSON object.")
+    return meta
+
+
+def _parse_valid_challenge_id(meta: Dict[str, Any]) -> Optional[int]:
+    """Return positive non-boolean challenge ID or None."""
+    cid = meta.get("id")
+    if isinstance(cid, bool) or not isinstance(cid, int) or cid <= 0:
+        return None
+    return cid
+
 
 class FlagFileHandler(FileSystemEventHandler):
     """
-    Watchdog event handler for flag.txt modifications.
-    
-    When a change is detected, it parses the file, extracts the flag,
-    and dispatches an asynchronous task to the main event loop to submit it.
+    Watchdog event handler for `flag.txt` creations, modifications, and moves.
+
+    Bridges synchronous Watchdog callbacks to an asyncio worker without blocking
+    the Watchdog thread, enforcing bounded queues, deduplication identity, and
+    safe task lifecycle management.
     """
 
     def __init__(
@@ -51,112 +484,575 @@ class FlagFileHandler(FileSystemEventHandler):
         api_client: CTFdAPIClient,
         config: ConfigManager,
         pattern: str = DEFAULT_PATTERN,
+        *,
+        watch_root: Optional[Path] = None,
+        limits: Optional[WatcherLimits] = None,
+        event_identity: Optional[str] = None,
+        clock: Callable[[], float] = time.monotonic,
     ):
         super().__init__()
         self.loop = loop
         self.api_client = api_client
         self.config = config
-        self.pattern = re.compile(pattern, re.IGNORECASE)
-        # Prevent rapid double-submissions for the same file modification
-        self._processed_flags: set = set()
+        self.limits = limits or WatcherLimits()
+        self.watch_root = Path(watch_root).resolve() if watch_root is not None else None
+        self.event_identity = event_identity or compute_event_identity(config.ctf_url)
+        self._clock = clock
+
+        self.display_pattern, self._extract_flags = compile_flag_extractor(
+            config, pattern, limits=self.limits
+        )
+
+        self._state_lock = threading.Lock()
+        self._pending_paths: "OrderedDict[str, float]" = OrderedDict()
+        self._pending_submissions: Deque[_PendingSubmission] = deque()
+        self._dedup: Dict[DedupKey, DedupEntry] = {}
+        self._active_tasks: Set[asyncio.Task[Any]] = set()
+        self._worker_task: Optional[asyncio.Task[Any]] = None
+        self._wakeup_event: Optional[asyncio.Event] = None
+        self._idle_event: Optional[asyncio.Event] = None
+        self._closing = False
+
+    # ── Watchdog Thread Callbacks ─────────────────────────────────────────────
 
     def on_modified(self, event: FileSystemEvent) -> None:
-        self._process_event(event)
+        self._enqueue_fs_event(event)
 
     def on_created(self, event: FileSystemEvent) -> None:
-        self._process_event(event)
+        self._enqueue_fs_event(event)
 
-    def _process_event(self, event: FileSystemEvent) -> None:
+    def on_moved(self, event: FileSystemEvent) -> None:
+        self._enqueue_fs_event(event, use_dest=True)
+
+    def _enqueue_fs_event(self, event: FileSystemEvent, *, use_dest: bool = False) -> None:
         if event.is_directory:
             return
-
-        path = Path(event.src_path)
+        raw_path = getattr(event, "dest_path", None) if use_dest else event.src_path
+        if not raw_path:
+            return
+        path = Path(os.fsdecode(raw_path))
         if path.name.lower() != "flag.txt":
             return
 
-        # Slight delay to ensure the writing process has flushed to disk
-        time.sleep(0.1)
+        now = self._clock()
+        path_key = str(path)
+        with self._state_lock:
+            if self._closing:
+                return
+            if path_key not in self._pending_paths and len(self._pending_paths) >= self.limits.max_pending_events:
+                logger.warning(
+                    "WatchDaemon: Pending event queue full (%d); dropping new event for %s",
+                    self.limits.max_pending_events,
+                    path.name,
+                )
+                return
+            self._pending_paths[path_key] = now
+            self._pending_paths.move_to_end(path_key)
 
+        self._schedule_wakeup()
+
+    def _schedule_wakeup(self) -> None:
         try:
-            with open(path, "r", encoding="utf-8") as f:
-                content = f.read()
-        except OSError as e:
-            logger.warning(f"WatchDaemon: Could not read {path}: {e}")
+            self.loop.call_soon_threadsafe(self._on_loop_wakeup)
+        except RuntimeError:
+            # Event loop already closed during shutdown.
+            pass
+
+    def _on_loop_wakeup(self) -> None:
+        if self._closing:
+            return
+        if self._wakeup_event is None:
+            self._wakeup_event = asyncio.Event()
+        if self._idle_event is None:
+            self._idle_event = asyncio.Event()
+        self._idle_event.clear()
+        if self._worker_task is None or self._worker_task.done():
+            self._worker_task = self.loop.create_task(self._run_worker())
+            self._worker_task.add_done_callback(self._on_worker_done)
+        self._wakeup_event.set()
+
+    def _on_worker_done(self, task: asyncio.Task[Any]) -> None:
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.error("WatchDaemon: Worker task failed: %s", redact_text(str(exc)))
+
+    # ── Worker & Scheduling ───────────────────────────────────────────────────
+
+    async def _run_worker(self) -> None:
+        assert self._wakeup_event is not None
+        assert self._idle_event is not None
+
+        while True:
+            self._wakeup_event.clear()
+
+            if self._closing:
+                self._cancel_pending_submissions()
+                break
+
+            ready_paths, next_wait = self._pop_ready_paths()
+            for flag_path, observed_at in ready_paths:
+                if self._closing:
+                    break
+                self._ingest_flag_file(flag_path, observed_at)
+
+            self._dispatch_available_submissions()
+
+            with self._state_lock:
+                has_pending_paths = bool(self._pending_paths)
+                has_pending_subs = bool(self._pending_submissions)
+                has_active = bool(self._active_tasks)
+
+            if not has_pending_paths and not has_pending_subs and not has_active:
+                self._idle_event.set()
+
+            if self._closing:
+                self._cancel_pending_submissions()
+                break
+
+            if next_wait is not None and next_wait > 0.0:
+                try:
+                    await asyncio.wait_for(self._wakeup_event.wait(), timeout=next_wait)
+                except asyncio.TimeoutError:
+                    pass
+            elif not has_pending_paths and not (has_pending_subs and len(self._active_tasks) < self.limits.max_in_flight_submissions):
+                await self._wakeup_event.wait()
+
+    def _pop_ready_paths(self) -> Tuple[List[Tuple[Path, float]], Optional[float]]:
+        now = self._clock()
+        debounce = self.limits.debounce_seconds
+        ready: List[Tuple[Path, float]] = []
+        min_remaining: Optional[float] = None
+
+        with self._state_lock:
+            to_remove: List[str] = []
+            for path_str, observed_at in self._pending_paths.items():
+                elapsed = now - observed_at
+                if elapsed >= debounce:
+                    ready.append((Path(path_str), observed_at))
+                    to_remove.append(path_str)
+                else:
+                    rem = debounce - elapsed
+                    if min_remaining is None or rem < min_remaining:
+                        min_remaining = rem
+            for key in to_remove:
+                self._pending_paths.pop(key, None)
+
+        return ready, min_remaining
+
+    def _can_insert_dedup_locked(self, now: float) -> bool:
+        if len(self._dedup) < self.limits.max_dedup_entries:
+            return True
+        expired_keys = [
+            key
+            for key, entry in self._dedup.items()
+            if entry.state == WatcherSubmissionState.DEFINITE_TRANSIENT_REJECTION
+            and now >= entry.not_before
+        ]
+        for key in expired_keys:
+            self._dedup.pop(key, None)
+        return len(self._dedup) < self.limits.max_dedup_entries
+
+    def _is_eligible_locked(
+        self,
+        dedup_key: DedupKey,
+        *,
+        observed_at: float,
+        file_signature: Optional[FileSignature],
+        now: float,
+    ) -> bool:
+        entry = self._dedup.get(dedup_key)
+        if entry is None:
+            return self._can_insert_dedup_locked(now)
+
+        if entry.state == WatcherSubmissionState.DEFINITE_TRANSIENT_REJECTION:
+            if now < entry.not_before:
+                return False
+            if observed_at <= entry.updated_at:
+                return False
+            if file_signature is not None and entry.file_signature is not None and file_signature == entry.file_signature:
+                return False
+            return True
+
+        return False
+
+    def _ingest_flag_file(self, flag_path: Path, observed_at: float) -> None:
+        challenge_dir = flag_path.parent
+        try:
+            content, file_sig = _read_bounded_flag_file(
+                flag_path,
+                watch_root=self.watch_root,
+                max_bytes=self.limits.max_flag_file_bytes,
+            )
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError) as exc:
+            logger.warning("WatchDaemon: Skipping flag file %s: %s", flag_path.name, redact_text(str(exc)))
             return
 
-        matches = self.pattern.findall(content)
-        for flag in matches:
-            if flag in self._processed_flags:
-                continue  # Already submitted this exact flag recently
-
-            self._processed_flags.add(flag)
-            
-            # Dispatch to async loop
-            asyncio.run_coroutine_threadsafe(
-                self._submit_async(path, flag), self.loop
+        flags, truncated = self._extract_flags(content)
+        if truncated:
+            logger.warning(
+                "WatchDaemon: Truncated flag extraction in %s at max_matches_per_event=%d",
+                _safe_markup_text(challenge_dir.name),
+                self.limits.max_matches_per_event,
             )
+        if not flags:
+            return
 
-    async def _submit_async(self, flag_path: Path, flag: str) -> None:
-        """Asynchronous worker that performs the actual API submission."""
-        challenge_dir = flag_path.parent
-        meta_path = challenge_dir / ".challenge.json"
-
-        # 1. Read metadata to get challenge ID
+        meta_path = challenge_dir / CHALLENGE_META_FILENAME
         if not os.path.lexists(meta_path):
             console.print(
-                f"[yellow]⚠ Auto-Submit:[/yellow] Captured '{_safe_markup_text(flag)}' in {_safe_markup_text(challenge_dir.name)}, "
-                f"but no .challenge.json found. Skipping."
+                f"[yellow]⚠ Auto-Submit:[/yellow] Captured flag in {_safe_markup_text(challenge_dir.name)}, "
+                f"but no {CHALLENGE_META_FILENAME} found. Skipping."
             )
             return
 
         try:
-            meta = read_safe_json_file(meta_path, max_bytes=MAX_META_JSON_BYTES)
-            if not isinstance(meta, dict):
-                raise ValueError("Invalid .challenge.json: expected JSON object.")
-        except (json.JSONDecodeError, OSError, ValueError) as e:
+            meta = _read_challenge_metadata(challenge_dir, watch_root=self.watch_root)
+        except (json.JSONDecodeError, OSError, ValueError) as exc:
             console.print(
-                f"[red]✗ Auto-Submit:[/red] Failed to read metadata in {_safe_markup_text(challenge_dir.name)}: {_safe_markup_text(redact_text(str(e)))}"
+                f"[red]✗ Auto-Submit:[/red] Failed to read metadata in {_safe_markup_text(challenge_dir.name)}: "
+                f"{_safe_markup_text(redact_text(str(exc)))}"
             )
             return
 
-        challenge_id = meta.get("id")
-        challenge_name = meta.get("name", challenge_dir.name)
-        category = meta.get("category", "")
-        points = meta.get("points", 0)
-
-        if not challenge_id:
-            console.print(f"[red]✗ Auto-Submit:[/red] No 'id' found in {_safe_markup_text(meta_path.name)}")
+        challenge_id = _parse_valid_challenge_id(meta)
+        if challenge_id is None:
+            console.print(
+                f"[red]✗ Auto-Submit:[/red] Invalid or missing 'id' in {_safe_markup_text(CHALLENGE_META_FILENAME)}"
+            )
             return
 
-        # If already marked solved locally, we might want to skip, but it's
-        # safer to attempt anyway in case the local state is stale.
+        challenge_name = str(meta.get("name") or challenge_dir.name)
+        category = str(meta.get("category") or "")
+        points = meta.get("points", 0)
+        now = self._clock()
+
+        for flag in flags:
+            dedup_key: DedupKey = (self.event_identity, challenge_id, _flag_digest(flag))
+            with self._state_lock:
+                if self._closing:
+                    return
+                if not self._is_eligible_locked(
+                    dedup_key,
+                    observed_at=observed_at,
+                    file_signature=file_sig,
+                    now=now,
+                ):
+                    if dedup_key not in self._dedup and len(self._dedup) >= self.limits.max_dedup_entries:
+                        logger.warning(
+                            "WatchDaemon: Deduplication capacity (%d) reached; failing closed.",
+                            self.limits.max_dedup_entries,
+                        )
+                    continue
+                if len(self._pending_submissions) >= self.limits.max_pending_submissions:
+                    logger.warning(
+                        "WatchDaemon: Pending submission queue full (%d); refusing additional submission.",
+                        self.limits.max_pending_submissions,
+                    )
+                    break
+
+                self._dedup[dedup_key] = DedupEntry(
+                    state=WatcherSubmissionState.VALIDATED_PENDING,
+                    updated_at=now,
+                    file_signature=file_sig,
+                )
+                self._pending_submissions.append(
+                    _PendingSubmission(
+                        flag_path=flag_path,
+                        challenge_id=challenge_id,
+                        challenge_name=challenge_name,
+                        category=category,
+                        points=points,
+                        flag=flag,
+                        dedup_key=dedup_key,
+                        file_signature=file_sig,
+                        observed_at=observed_at,
+                    )
+                )
+
+    def _dispatch_available_submissions(self) -> None:
+        while True:
+            item: Optional[_PendingSubmission] = None
+            with self._state_lock:
+                if self._closing:
+                    break
+                if len(self._active_tasks) >= self.limits.max_in_flight_submissions:
+                    break
+                if not self._pending_submissions:
+                    break
+                item = self._pending_submissions.popleft()
+
+            if item is None:
+                break
+
+            task = self.loop.create_task(self._run_pending_submission(item))
+            with self._state_lock:
+                self._active_tasks.add(task)
+            task.add_done_callback(self._on_submission_task_done)
+
+    def _on_submission_task_done(self, task: asyncio.Task[Any]) -> None:
+        with self._state_lock:
+            self._active_tasks.discard(task)
+            no_more_work = (
+                not self._pending_paths
+                and not self._pending_submissions
+                and not self._active_tasks
+            )
+        if not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                logger.error("WatchDaemon: Submission task failed: %s", redact_text(str(exc)))
+        if no_more_work and self._idle_event is not None:
+            self._idle_event.set()
+        if not self._closing and self._wakeup_event is not None:
+            self._wakeup_event.set()
+
+    def _cancel_pending_submissions(self) -> None:
+        with self._state_lock:
+            while self._pending_submissions:
+                item = self._pending_submissions.popleft()
+                entry = self._dedup.get(item.dedup_key)
+                if entry is not None and entry.state == WatcherSubmissionState.VALIDATED_PENDING:
+                    self._dedup.pop(item.dedup_key, None)
+
+    async def _run_pending_submission(self, item: _PendingSubmission) -> Optional[WatcherSubmissionState]:
+        return await self._execute_submission(
+            flag_path=item.flag_path,
+            flag=item.flag,
+            challenge_id=item.challenge_id,
+            challenge_name=item.challenge_name,
+            category=item.category,
+            points=item.points,
+            dedup_key=item.dedup_key,
+            file_signature=item.file_signature,
+            observed_at=item.observed_at,
+        )
+
+    # ── Submission & Outcome Handling ─────────────────────────────────────────
+
+    async def _submit_async(
+        self,
+        flag_path: Path,
+        flag: str,
+        *,
+        file_signature: Optional[FileSignature] = None,
+        observed_at: Optional[float] = None,
+    ) -> Optional[WatcherSubmissionState]:
+        """Validate metadata and execute a single normalized flag submission."""
+        challenge_dir = flag_path.parent
+        meta_path = challenge_dir / CHALLENGE_META_FILENAME
+
+        if not os.path.lexists(meta_path):
+            console.print(
+                f"[yellow]⚠ Auto-Submit:[/yellow] Captured flag in {_safe_markup_text(challenge_dir.name)}, "
+                f"but no {CHALLENGE_META_FILENAME} found. Skipping."
+            )
+            return None
+
+        try:
+            meta = _read_challenge_metadata(challenge_dir, watch_root=self.watch_root)
+        except (json.JSONDecodeError, OSError, ValueError) as exc:
+            console.print(
+                f"[red]✗ Auto-Submit:[/red] Failed to read metadata in {_safe_markup_text(challenge_dir.name)}: "
+                f"{_safe_markup_text(redact_text(str(exc)))}"
+            )
+            return None
+
+        challenge_id = _parse_valid_challenge_id(meta)
+        if challenge_id is None:
+            console.print(
+                f"[red]✗ Auto-Submit:[/red] Invalid or missing 'id' in {_safe_markup_text(CHALLENGE_META_FILENAME)}"
+            )
+            return None
+
+        challenge_name = str(meta.get("name") or challenge_dir.name)
+        category = str(meta.get("category") or "")
+        points = meta.get("points", 0)
+
+        now = self._clock()
+        obs_time = observed_at if observed_at is not None else now
+        dedup_key: DedupKey = (self.event_identity, challenge_id, _flag_digest(flag))
+
+        with self._state_lock:
+            if self._closing:
+                return WatcherSubmissionState.CANCELLED_BEFORE_SUBMISSION
+            if not self._is_eligible_locked(
+                dedup_key,
+                observed_at=obs_time,
+                file_signature=file_signature,
+                now=now,
+            ):
+                return None
+            self._dedup[dedup_key] = DedupEntry(
+                state=WatcherSubmissionState.VALIDATED_PENDING,
+                updated_at=now,
+                file_signature=file_signature,
+            )
+
+        return await self._execute_submission(
+            flag_path=flag_path,
+            flag=flag,
+            challenge_id=challenge_id,
+            challenge_name=challenge_name,
+            category=category,
+            points=points,
+            dedup_key=dedup_key,
+            file_signature=file_signature,
+            observed_at=obs_time,
+        )
+
+    async def _execute_submission(
+        self,
+        *,
+        flag_path: Path,
+        flag: str,
+        challenge_id: int,
+        challenge_name: str,
+        category: str,
+        points: Any,
+        dedup_key: DedupKey,
+        file_signature: Optional[FileSignature],
+        observed_at: float,
+    ) -> WatcherSubmissionState:
+        challenge_dir = flag_path.parent
+        sensitive = tuple(s for s in (flag, self.config.api_token) if isinstance(s, str) and s)
+
+        with self._state_lock:
+            if self._closing:
+                entry = self._dedup.get(dedup_key)
+                if entry is not None and entry.state == WatcherSubmissionState.VALIDATED_PENDING:
+                    self._dedup.pop(dedup_key, None)
+                return WatcherSubmissionState.CANCELLED_BEFORE_SUBMISSION
+            self._dedup[dedup_key] = DedupEntry(
+                state=WatcherSubmissionState.IN_FLIGHT,
+                updated_at=self._clock(),
+                file_signature=file_signature,
+            )
+
         console.print(
             f"\n[bold magenta]🤖 Auto-Submit triggered![/bold magenta] Extracted flag for '{_safe_markup_text(challenge_name)}'"
         )
 
-        # 2. Submit to CTFd
+        normalized: NormalizedSubmissionOutcome
         try:
-            status, message = await self.api_client.submit_flag(challenge_id, flag)
-        except APIError as e:
-            status, message = "error", str(e)
-            console.print(f"  [red]✗ API Error:[/red] {_safe_markup_text(e)}")
-        else:
-            if status == "correct":
-                console.print(f"  [bold green]✔ Correct![/bold green] {_safe_markup_text(message)}")
+            response = await self.api_client.submit_flag(challenge_id, flag)
+            normalized = normalize_submission_response(response, sensitive_values=sensitive)
+        except asyncio.CancelledError:
+            with self._state_lock:
+                self._dedup[dedup_key] = DedupEntry(
+                    state=WatcherSubmissionState.INDETERMINATE_REMOTE,
+                    updated_at=self._clock(),
+                    file_signature=file_signature,
+                    remote_outcome=SubmissionOutcome.UNKNOWN,
+                )
+            raise
+        except Exception as exc:
+            normalized = classify_submission_exception(exc, sensitive_values=sensitive)
 
-                # Update local metadata atomically without clobbering concurrent fields
+        now = self._clock()
+        outcome = normalized.outcome
+
+        # Re-check local challenge identity before mutating .challenge.json or attempts.json
+        identity_matches = True
+        try:
+            current_meta = _read_challenge_metadata(challenge_dir, watch_root=self.watch_root)
+            current_id = _parse_valid_challenge_id(current_meta)
+            if current_id != challenge_id:
+                identity_matches = False
+        except (json.JSONDecodeError, OSError, ValueError):
+            identity_matches = False
+
+        local_meta_ok: Optional[bool] = None
+        local_hist_ok: Optional[bool] = None
+
+        if outcome == SubmissionOutcome.CORRECT:
+            console.print(f"  [bold green]✔ Correct![/bold green] {_safe_markup_text(normalized.message)}")
+            if identity_matches:
                 try:
-                    if not update_challenge_meta(challenge_dir, solved=True, flag=flag):
+                    local_meta_ok = update_challenge_meta(challenge_dir, solved=True, flag=flag)
+                    if not local_meta_ok:
                         console.print("  [yellow]⚠ Could not update .challenge.json: file not found.[/yellow]")
-                except (OSError, ValueError) as e:
-                    logger.error("WatchDaemon: Failed to update .challenge.json: %s", redact_text(str(e)))
+                except (OSError, ValueError) as exc:
+                    local_meta_ok = False
+                    logger.error("WatchDaemon: Failed to update .challenge.json: %s", redact_text(str(exc)))
                     console.print(
-                        f"  [yellow]⚠ Could not update .challenge.json:[/yellow] {_safe_markup_text(redact_text(str(e)))}"
+                        f"  [yellow]⚠ Could not update .challenge.json:[/yellow] {_safe_markup_text(redact_text(str(exc)))}"
                     )
+            else:
+                local_meta_ok = False
+                console.print(
+                    "  [yellow]⚠ Challenge metadata identity changed in flight; skipping .challenge.json update.[/yellow]"
+                )
 
-                # Trigger Discord notification if configured
-                webhook_url = self.config.discord_webhook_url
-                if webhook_url:
+        elif outcome == SubmissionOutcome.ALREADY_SOLVED:
+            console.print(f"  [bold yellow]★ Already Solved![/bold yellow] {_safe_markup_text(normalized.message)}")
+            if identity_matches:
+                try:
+                    local_meta_ok = update_challenge_meta(challenge_dir, solved=True)
+                    if not local_meta_ok:
+                        console.print("  [yellow]⚠ Could not update .challenge.json: file not found.[/yellow]")
+                except (OSError, ValueError) as exc:
+                    local_meta_ok = False
+                    logger.error("WatchDaemon: Failed to update .challenge.json: %s", redact_text(str(exc)))
+            else:
+                local_meta_ok = False
+
+        elif outcome == SubmissionOutcome.INCORRECT:
+            console.print(f"  [bold red]✗ Incorrect.[/bold red] {_safe_markup_text(normalized.message)}")
+
+        elif outcome in (SubmissionOutcome.PAUSED, SubmissionOutcome.RATELIMITED):
+            label = "Competition Paused" if outcome == SubmissionOutcome.PAUSED else "Rate Limited"
+            console.print(f"  [yellow]⏳ {label}:[/yellow] {_safe_markup_text(normalized.message)}")
+
+        elif outcome == SubmissionOutcome.ERROR:
+            console.print(f"  [red]✗ API Error:[/red] {_safe_markup_text(normalized.message)}")
+
+        else:
+            console.print(f"  [yellow]? Outcome Unknown:[/yellow] {_safe_markup_text(normalized.message)}")
+
+        if identity_matches:
+            local_hist_ok = log_attempt(
+                challenge_dir=challenge_dir,
+                challenge_id=challenge_id,
+                challenge_name=challenge_name,
+                flag=flag,
+                result=outcome.value,
+                message=normalized.message or normalized.error or "",
+                source="watch",
+            )
+            if not local_hist_ok:
+                console.print("  [yellow]⚠ Could not persist local submission history (attempts.json).[/yellow]")
+        else:
+            local_hist_ok = False
+            console.print("  [yellow]⚠ Skipping attempts.json write due to changed challenge identity.[/yellow]")
+
+        final_state = self._classify_final_state(normalized, local_meta_ok=local_meta_ok, local_hist_ok=local_hist_ok)
+        not_before = 0.0
+        if final_state == WatcherSubmissionState.DEFINITE_TRANSIENT_REJECTION:
+            cooldown = normalized.retry_after
+            if cooldown is None and outcome == SubmissionOutcome.RATELIMITED:
+                cooldown = self.limits.default_ratelimit_cooldown_seconds
+            if cooldown is not None:
+                not_before = math.inf if math.isinf(cooldown) else (now + max(0.0, cooldown))
+
+        with self._state_lock:
+            self._dedup[dedup_key] = DedupEntry(
+                state=final_state,
+                updated_at=max(now, observed_at),
+                not_before=not_before,
+                file_signature=file_signature,
+                remote_outcome=outcome,
+                local_metadata_persisted=local_meta_ok,
+                local_history_persisted=local_hist_ok,
+            )
+
+        if outcome == SubmissionOutcome.CORRECT:
+            webhook_url = self.config.discord_webhook_url
+            if webhook_url:
+                try:
                     await send_flag_notification(
                         webhook_url=webhook_url,
                         challenge_name=challenge_name,
@@ -164,24 +1060,112 @@ class FlagFileHandler(FileSystemEventHandler):
                         category=category,
                         points=points,
                         flag=flag,
-                        source="watch"
+                        source="watch",
                     )
-            elif status == "already_solved":
-                console.print(f"  [bold yellow]★ Already Solved![/bold yellow] {_safe_markup_text(message)}")
-            else:
-                console.print(f"  [bold red]✗ Incorrect.[/bold red] {_safe_markup_text(message)}")
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning("WatchDaemon: Discord notification failed: %s", redact_text(str(exc)))
 
-        # 3. Log attempt locally
-        if not log_attempt(
-            challenge_dir=challenge_dir,
-            challenge_id=challenge_id,
-            challenge_name=challenge_name,
-            flag=flag,
-            result=status,
-            message=message,
-            source="watch",
-        ):
-            console.print("  [yellow]⚠ Could not persist local submission history (attempts.json).[/yellow]")
+        return final_state
+
+    @staticmethod
+    def _classify_final_state(
+        normalized: NormalizedSubmissionOutcome,
+        *,
+        local_meta_ok: Optional[bool],
+        local_hist_ok: Optional[bool],
+    ) -> WatcherSubmissionState:
+        outcome = normalized.outcome
+        if outcome == SubmissionOutcome.CORRECT:
+            if local_meta_ok is False or local_hist_ok is False:
+                return WatcherSubmissionState.LOCAL_PERSISTENCE_FAILURE
+            return WatcherSubmissionState.CONFIRMED_CORRECT
+        if outcome == SubmissionOutcome.ALREADY_SOLVED:
+            if local_meta_ok is False or local_hist_ok is False:
+                return WatcherSubmissionState.LOCAL_PERSISTENCE_FAILURE
+            return WatcherSubmissionState.ALREADY_SOLVED
+        if outcome == SubmissionOutcome.INCORRECT:
+            return WatcherSubmissionState.CONFIRMED_INCORRECT
+        if outcome in (SubmissionOutcome.PAUSED, SubmissionOutcome.RATELIMITED):
+            return WatcherSubmissionState.DEFINITE_TRANSIENT_REJECTION
+        if outcome == SubmissionOutcome.ERROR and normalized.definite_rejection and not normalized.indeterminate:
+            return WatcherSubmissionState.DEFINITE_TRANSIENT_REJECTION
+        return WatcherSubmissionState.INDETERMINATE_REMOTE
+
+    # ── Lifecycle & Shutdown ──────────────────────────────────────────────────
+
+    def get_dedup_state(self, challenge_id: int, flag: str) -> Optional[DedupEntry]:
+        """Return a copy of the deduplication entry for inspection in tests."""
+        key: DedupKey = (self.event_identity, challenge_id, _flag_digest(flag))
+        with self._state_lock:
+            entry = self._dedup.get(key)
+            if entry is None:
+                return None
+            return DedupEntry(
+                state=entry.state,
+                updated_at=entry.updated_at,
+                not_before=entry.not_before,
+                file_signature=entry.file_signature,
+                remote_outcome=entry.remote_outcome,
+                local_metadata_persisted=entry.local_metadata_persisted,
+                local_history_persisted=entry.local_history_persisted,
+            )
+
+    def begin_shutdown(self) -> None:
+        """Stop accepting new events and cancel unstarted pending submissions."""
+        with self._state_lock:
+            self._closing = True
+            self._pending_paths.clear()
+        self._cancel_pending_submissions()
+        if self._wakeup_event is not None:
+            try:
+                self.loop.call_soon_threadsafe(self._wakeup_event.set)
+            except RuntimeError:
+                pass
+
+    async def wait_idle(self, timeout: float = 5.0) -> None:
+        """Wait until all queued paths, pending submissions, and active tasks settle."""
+        deadline = time.monotonic() + timeout
+        while True:
+            with self._state_lock:
+                has_work = bool(self._pending_paths or self._pending_submissions or self._active_tasks)
+            if not has_work and (self._idle_event is None or self._idle_event.is_set()):
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise asyncio.TimeoutError("Timed out waiting for watcher to become idle.")
+            if self._idle_event is None or (has_work and self._idle_event.is_set()):
+                await asyncio.sleep(0)
+                continue
+            await asyncio.wait_for(self._idle_event.wait(), timeout=remaining)
+
+    async def shutdown(self, timeout: Optional[float] = None) -> None:
+        """Drain or cancel tracked submission and worker tasks within `timeout`."""
+        eff_timeout = self.limits.shutdown_timeout_seconds if timeout is None else timeout
+        self.begin_shutdown()
+
+        with self._state_lock:
+            active = list(self._active_tasks)
+
+        if active:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*active, return_exceptions=True),
+                    timeout=eff_timeout,
+                )
+            except asyncio.TimeoutError:
+                for task in active:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*active, return_exceptions=True)
+
+        if self._worker_task is not None and not self._worker_task.done():
+            self._worker_task.cancel()
+            try:
+                await self._worker_task
+            except asyncio.CancelledError:
+                pass
 
 
 async def start_watch_daemon(
@@ -189,25 +1173,30 @@ async def start_watch_daemon(
     api_client: CTFdAPIClient,
     config: ConfigManager,
     pattern: str = DEFAULT_PATTERN,
+    *,
+    workspace_root: Optional[Path] = None,
+    limits: Optional[WatcherLimits] = None,
+    stop_event: Optional[asyncio.Event] = None,
 ) -> None:
     """
-    Start the watchdog observer and block until interrupted.
+    Start the watchdog observer and block until stopped or cancelled.
 
     Args:
-        target_dir: Directory to watch (either workspace root or challenge dir).
-        api_client: Initialized API client.
-        config:     Loaded config manager (for Discord webhook URL).
-        pattern:    Regex pattern to extract flags.
+        target_dir:     Directory to watch (either workspace root or challenge dir).
+        api_client:     Initialized API client.
+        config:         Loaded config manager.
+        pattern:        Regex pattern to extract flags.
+        workspace_root: Optional workspace root for `.ctf_config.json` identity check.
+        limits:         Optional finite resource limits.
+        stop_event:     Optional asyncio.Event to stop the daemon cleanly.
     """
-    target_dir = Path(target_dir).resolve()
-    if not target_dir.is_dir():
-        console.print(f"[red]Error:[/red] '{target_dir}' is not a valid directory.")
+    resolved_target = Path(target_dir).resolve()
+    if not resolved_target.is_dir():
+        console.print(f"[red]Error:[/red] '{_safe_markup_text(resolved_target)}' is not a valid directory.")
         return
 
-    # Use flag_format to build regex if available and no custom pattern was given
-    if pattern == DEFAULT_PATTERN and config.flag_format and "{}" in config.flag_format:
-        prefix = config.flag_format.split("{")[0]
-        pattern = re.escape(prefix) + r"\{.*?\}"
+    event_identity = validate_watch_workspace_config(config, workspace_root)
+    effective_limits = limits or WatcherLimits()
 
     loop = asyncio.get_running_loop()
     event_handler = FlagFileHandler(
@@ -215,25 +1204,36 @@ async def start_watch_daemon(
         api_client=api_client,
         config=config,
         pattern=pattern,
+        watch_root=resolved_target,
+        limits=effective_limits,
+        event_identity=event_identity,
     )
 
     observer = Observer()
-    # Recursive=True allows watching all subdirectories if target_dir is workspace root
-    observer.schedule(event_handler, str(target_dir), recursive=True)
+    observer.schedule(event_handler, str(resolved_target), recursive=True)
     observer.start()
 
-    console.print(f"[bold magenta]👁 Watch Daemon started[/bold magenta]")
-    console.print(f"  Directory: [cyan]{target_dir}[/cyan]")
-    console.print(f"  Pattern:   [yellow]{pattern}[/yellow]")
-    console.print(f"  [dim]Monitoring for 'flag.txt' changes... Press Ctrl+C to stop.[/dim]\n")
+    console.print("[bold magenta]👁 Watch Daemon started[/bold magenta]")
+    console.print(f"  Directory: [cyan]{_safe_markup_text(resolved_target)}[/cyan]")
+    console.print(f"  Pattern:   [yellow]{_safe_markup_text(event_handler.display_pattern)}[/yellow]")
+    console.print("  [dim]Monitoring for 'flag.txt' changes... Press Ctrl+C to stop.[/dim]\n")
 
     try:
-        # Keep the async task alive indefinitely
-        while True:
-            await asyncio.sleep(1)
-    except asyncio.CancelledError:
-        pass
+        if stop_event is not None:
+            await stop_event.wait()
+        else:
+            while True:
+                await asyncio.sleep(1)
     finally:
+        event_handler.begin_shutdown()
         observer.stop()
-        observer.join()
+        try:
+            await event_handler.shutdown(timeout=effective_limits.shutdown_timeout_seconds)
+        finally:
+            observer.join(timeout=effective_limits.shutdown_timeout_seconds)
+            if observer.is_alive():
+                logger.warning(
+                    "WatchDaemon: Observer thread did not exit within %.1fs timeout.",
+                    effective_limits.shutdown_timeout_seconds,
+                )
         console.print("\n[dim]Watch Daemon stopped.[/dim]")

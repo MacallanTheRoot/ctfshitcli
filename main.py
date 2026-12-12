@@ -56,7 +56,12 @@ from src.challenge_scraper import ChallengeScraper
 from src.config_manager import ConfigManager, WorkspaceConfigError, load_from_env, resolve_config
 from src.flag_submitter import FlagSubmitter
 from src.hint_manager import HintManager
-from src.offline_cache import OfflineCache, cache_exists
+from src.offline_cache import (
+    OfflineCache,
+    OfflineCacheError,
+    canonical_event_origin,
+    inspect_cache,
+)
 from src.scoreboard_tracker import ScoreboardTracker, default_change_callback
 from src.submission_history import find_attempts_result_for_challenge, render_submission_history
 from src.ui_renderer import (
@@ -305,6 +310,41 @@ def cmd_add(ctx, challenge_path, challenge_id, points, desc, lang):
 
 # ── API COMMANDS ──────────────────────────────────────────────────────────────
 
+def _resolve_offline_expected_origin(ctx_obj: dict, workspace_root: Path) -> Optional[str]:
+    """Read non-secret event origin from workspace `.ctf_config.json` or explicit `--env` without requiring tokens."""
+    env_path = ctx_obj.get("env")
+    if env_path:
+        try:
+            from dotenv import dotenv_values
+
+            vals = dotenv_values(Path(env_path))
+            raw_url = vals.get("CTF_URL")
+            if isinstance(raw_url, str) and raw_url.strip():
+                return canonical_event_origin(raw_url.strip().rstrip("/"))
+        except (OSError, ValueError):
+            return None
+        return None
+
+    from src.security import read_safe_json_file
+    from src.workspace_manager import MAX_CONFIG_JSON_BYTES, WORKSPACE_CONFIG_FILENAME
+
+    cfg_path = workspace_root / WORKSPACE_CONFIG_FILENAME
+    if not cfg_path.exists():
+        return None
+    try:
+        raw = read_safe_json_file(cfg_path, max_bytes=MAX_CONFIG_JSON_BYTES)
+    except (OSError, ValueError):
+        return None
+    if isinstance(raw, dict):
+        raw_url = raw.get("ctf_url")
+        if isinstance(raw_url, str) and raw_url.strip():
+            try:
+                return canonical_event_origin(raw_url.strip().rstrip("/"))
+            except ValueError:
+                return None
+    return None
+
+
 @cli.command("list")
 @click.option("--category", "-c", default=None, help="Filter by category.")
 @click.option("--flat",     "-f", is_flag=True, help="Flat table (no category grouping).")
@@ -321,30 +361,83 @@ def cmd_list(ctx, category, flat, no_cache, offline):
       ctf list --category web   # Web only
       ctf list --flat           # Flat table
     """
+    if offline:
+        root = find_workspace_root()
+        if not root:
+            render_error("No Cache", "Run 'ctf sync --offline' first.")
+            sys.exit(1)
+
+        expected_origin = _resolve_offline_expected_origin(ctx.obj, root)
+        inspection = inspect_cache(root, expected_origin=expected_origin)
+        if inspection.status == "missing":
+            render_error("No Cache", "Run 'ctf sync --offline' first.")
+            sys.exit(1)
+        if inspection.status == "empty":
+            render_info(
+                "No Challenges Found",
+                f"No challenges{f' in [{category}]' if category else ''} (cached snapshot is empty).",
+            )
+            sys.exit(0)
+        if inspection.status != "ok":
+            render_error("Offline Cache Error", inspection.error or f"Cache state: {inspection.status}")
+            sys.exit(1)
+
+        try:
+            with OfflineCache(root, read_only=True, expected_origin=expected_origin) as cache:
+                challenges = cache.get_challenges(category)
+                cache_meta = cache.get_metadata()
+        except (OfflineCacheError, OSError) as e:
+            render_error("Offline Cache Error", str(e))
+            sys.exit(1)
+
+        if not challenges:
+            render_info("No Challenges Found",
+                        f"No challenges{f' in [{category}]' if category else ''}.")
+            sys.exit(0)
+
+        if flat:
+            render_challenges_table(challenges)
+        else:
+            render_challenges_by_category(challenges)
+
+        solved = sum(1 for c in challenges if c.get("solved_by_me") is True)
+        pts_e = sum((c.get("value") or 0) for c in challenges if c.get("solved_by_me") is True)
+        pts_t = sum((c.get("value") or 0) for c in challenges)
+        console.print(f"[dim]  {solved}/{len(challenges)} solved · {pts_e}/{pts_t} pts[/dim]")
+
+        meta_notes = []
+        if cache_meta.last_sync_at:
+            meta_notes.append(f"synced {cache_meta.last_sync_at}")
+        if cache_meta.is_stale:
+            meta_notes.append("stale")
+        if cache_meta.is_legacy:
+            meta_notes.append("legacy cache (unverified event provenance)")
+        if cache_meta.team_state == "unavailable":
+            meta_notes.append("team solves unavailable")
+        elif cache_meta.team_state == "retained_stale":
+            meta_notes.append("team solves retained/stale")
+        if meta_notes:
+            console.print(f"[dim]  cache: {_safe_markup_text(' · '.join(meta_notes))}[/dim]\n")
+        else:
+            console.print()
+        sys.exit(0)
+
     config = _load_config(ctx.obj)
 
     async def _run():
         from rich.status import Status
-        if offline:
-            root = find_workspace_root()
-            if not root or not cache_exists(root):
-                render_error("No Cache", "Run 'ctf sync --offline' first.")
-                return 1
-            with OfflineCache(root) as cache:
-                challenges = cache.get_challenges(category)
-        else:
-            async with _make_client(config) as api:
-                scraper = ChallengeScraper(api)
-                with Status("[cyan]Fetching challenges…[/cyan]", console=console):
-                    try:
-                        challenges = (
-                            await scraper.get_challenges_by_category(category, use_cache=not no_cache)
-                            if category
-                            else await scraper.fetch_challenges(use_cache=not no_cache)
-                        )
-                    except APIError as e:
-                        render_error("Fetch Failed", str(e))
-                        return 1
+        async with _make_client(config) as api:
+            scraper = ChallengeScraper(api)
+            with Status("[cyan]Fetching challenges…[/cyan]", console=console):
+                try:
+                    challenges = (
+                        await scraper.get_challenges_by_category(category, use_cache=not no_cache)
+                        if category
+                        else await scraper.fetch_challenges(use_cache=not no_cache)
+                    )
+                except APIError as e:
+                    render_error("Fetch Failed", str(e))
+                    return 1
 
         if not challenges:
             render_info("No Challenges Found",
@@ -356,9 +449,9 @@ def cmd_list(ctx, category, flat, no_cache, offline):
         else:
             render_challenges_by_category(challenges)
 
-        solved = sum(1 for c in challenges if c.get("solved_by_me"))
-        pts_e  = sum(c.get("value", 0) for c in challenges if c.get("solved_by_me"))
-        pts_t  = sum(c.get("value", 0) for c in challenges)
+        solved = sum(1 for c in challenges if c.get("solved_by_me") is True)
+        pts_e = sum((c.get("value") or 0) for c in challenges if c.get("solved_by_me") is True)
+        pts_t = sum((c.get("value") or 0) for c in challenges)
         console.print(f"[dim]  {solved}/{len(challenges)} solved · {pts_e}/{pts_t} pts[/dim]\n")
         return 0
 
@@ -1190,9 +1283,14 @@ def cmd_watch(ctx, watch_all):
 
     async def _run():
         async with _make_client(config) as api:
-            await start_watch_daemon(target_dir, api, config)
+            await start_watch_daemon(target_dir, api, config, workspace_root=root)
+        return 0
+
     try:
         sys.exit(asyncio.run(_run()))
+    except ValueError as e:
+        render_error("Watch Configuration Error", str(e))
+        sys.exit(1)
     except KeyboardInterrupt:
         sys.exit(0)
 
@@ -1213,25 +1311,52 @@ def cmd_sync(ctx, offline):
         sys.exit(1)
 
     async def _run():
+        import sqlite3
         from rich.status import Status
 
+        from src.api_client import AuthenticationError
         from src.challenge_scraper import ChallengeScraper
+
         async with _make_client(config) as api:
             scraper = ChallengeScraper(api)
             with Status("[cyan]Fetching for offline cache…[/cyan]", console=console):
                 try:
                     challenges = await scraper.fetch_challenges(use_cache=False)
-                    # Also fetch team solves if applicable
-                    team_info = await api.get_team_solves()
-                    team_solves = set(s.get("challenge_id") for s in team_info.get("solves", [])) if team_info else None
                 except APIError as e:
                     render_error("Fetch Failed", str(e))
                     return 1
 
-            with OfflineCache(root) as cache:
-                cache.upsert_challenges(challenges, solved_team_ids=team_solves)
-            
-            render_success("Sync Complete", f"Cached {len(challenges)} challenges.")
+                team_solves = None
+                try:
+                    team_info = await api.get_team_solves()
+                    if isinstance(team_info, dict) and isinstance(team_info.get("solves"), list):
+                        parsed_ids = set()
+                        for item in team_info["solves"]:
+                            if isinstance(item, dict):
+                                cid = item.get("challenge_id")
+                                if isinstance(cid, int) and not isinstance(cid, bool) and cid > 0:
+                                    parsed_ids.add(cid)
+                        team_solves = parsed_ids
+                except AuthenticationError as e:
+                    render_error("Fetch Failed", str(e))
+                    return 1
+                except APIError as e:
+                    render_warning("Team Solves Unavailable", f"Continuing without team solve data: {e}")
+
+            try:
+                expected_origin = canonical_event_origin(config.ctf_url)
+                with OfflineCache(root, expected_origin=expected_origin) as cache:
+                    count = cache.replace_snapshot(
+                        challenges,
+                        solved_team_ids=team_solves,
+                        event_origin=expected_origin,
+                        event_name=config.ctf_name,
+                    )
+            except (OfflineCacheError, sqlite3.Error, OSError, ValueError) as e:
+                render_error("Sync Failed", str(e))
+                return 1
+
+            render_success("Sync Complete", f"Cached {count} challenges.")
             return 0
     sys.exit(asyncio.run(_run()))
 

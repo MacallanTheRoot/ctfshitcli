@@ -1,0 +1,497 @@
+"""Unit tests for WatchDaemon state machine, deduplication, resource bounds, and lifecycle."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from watchdog.events import DirModifiedEvent, FileCreatedEvent, FileModifiedEvent, FileMovedEvent
+
+from src.api_client import (
+    AmbiguousRequestError,
+    APIError,
+    AuthenticationError,
+    RateLimitError,
+    ResponseValidationError,
+    ServerError,
+)
+from src.config_manager import resolve_config
+from src.submission_history import load_attempts_result
+from src.submission_outcomes import SubmissionOutcome
+from src.watch_daemon import (
+    DEFAULT_PATTERN,
+    FlagFileHandler,
+    WatcherLimits,
+    WatcherSubmissionState,
+    compile_flag_extractor,
+    validate_watch_workspace_config,
+)
+from src.workspace_manager import add_challenge, update_challenge_meta
+
+
+def _make_handler(
+    temp_workspace: Path,
+    submit_mock: Any,
+    *,
+    pattern: str = DEFAULT_PATTERN,
+    limits: WatcherLimits | None = None,
+    clock: Any = None,
+    watch_root: Path | None = None,
+) -> FlagFileHandler:
+    cfg = resolve_config()
+    mock_api = MagicMock()
+    mock_api.submit_flag = submit_mock
+    return FlagFileHandler(
+        loop=asyncio.get_running_loop(),
+        api_client=mock_api,
+        config=cfg,
+        pattern=pattern,
+        watch_root=watch_root if watch_root is not None else temp_workspace,
+        limits=limits or WatcherLimits(debounce_seconds=0.0),
+        clock=clock or (lambda: 100.0),
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("response", "expected_state", "expected_solved", "expected_result"),
+    [
+        ({"success": True, "data": {"status": "correct", "message": "Correct!"}}, WatcherSubmissionState.CONFIRMED_CORRECT, True, "correct"),
+        ({"success": True, "data": {"status": "incorrect", "message": "Wrong!"}}, WatcherSubmissionState.CONFIRMED_INCORRECT, False, "incorrect"),
+        ({"success": True, "data": {"status": "already_solved", "message": "Already!"}}, WatcherSubmissionState.ALREADY_SOLVED, True, "already_solved"),
+        ({"success": True, "data": {"status": "paused", "message": "Paused"}}, WatcherSubmissionState.DEFINITE_TRANSIENT_REJECTION, False, "paused"),
+        ({"success": True, "data": {"status": "ratelimited", "message": "Slow down"}}, WatcherSubmissionState.DEFINITE_TRANSIENT_REJECTION, False, "ratelimited"),
+        ({"success": True, "data": {"status": "mystery"}}, WatcherSubmissionState.INDETERMINATE_REMOTE, False, "unknown"),
+        ("not-a-dict", WatcherSubmissionState.INDETERMINATE_REMOTE, False, "unknown"),
+    ],
+)
+async def test_watcher_submission_response_outcomes(
+    temp_workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    response: Any,
+    expected_state: WatcherSubmissionState,
+    expected_solved: bool,
+    expected_result: str,
+) -> None:
+    chal_dir = add_challenge("web/chal1", challenge_id=10, points=100, workspace_root=temp_workspace)["root"]
+    if expected_state == WatcherSubmissionState.ALREADY_SOLVED:
+        update_challenge_meta(chal_dir, flag="flag{verified_old}")
+    flag_file = chal_dir / "flag.txt"
+    flag_file.write_text("flag{test_flag}", encoding="utf-8")
+
+    monkeypatch.chdir(temp_workspace)
+    handler = _make_handler(temp_workspace, AsyncMock(return_value=response))
+    state = await handler._submit_async(flag_file, "flag{test_flag}")
+    assert state == expected_state
+
+    meta = json.loads((chal_dir / ".challenge.json").read_text(encoding="utf-8"))
+    assert meta["solved"] is expected_solved
+    if expected_state == WatcherSubmissionState.ALREADY_SOLVED:
+        # Must NOT overwrite previously verified flag on already_solved
+        assert meta["flag"] == "flag{verified_old}"
+    elif expected_state == WatcherSubmissionState.CONFIRMED_CORRECT:
+        assert meta["flag"] == "flag{test_flag}"
+
+    hist = load_attempts_result(chal_dir)
+    assert hist.status == "ok"
+    assert hist.attempts[-1]["result"] == expected_result
+    assert hist.attempts[-1]["source"] == "watch"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("exc", "expected_state", "expected_outcome"),
+    [
+        (RateLimitError("429", retry_after=12.0), WatcherSubmissionState.DEFINITE_TRANSIENT_REJECTION, SubmissionOutcome.RATELIMITED),
+        (AuthenticationError("401"), WatcherSubmissionState.DEFINITE_TRANSIENT_REJECTION, SubmissionOutcome.ERROR),
+        (APIError("400", status_code=400), WatcherSubmissionState.DEFINITE_TRANSIENT_REJECTION, SubmissionOutcome.ERROR),
+        (APIError("generic unknown error"), WatcherSubmissionState.INDETERMINATE_REMOTE, SubmissionOutcome.ERROR),
+        (AmbiguousRequestError("timeout"), WatcherSubmissionState.INDETERMINATE_REMOTE, SubmissionOutcome.UNKNOWN),
+        (ServerError("500", status_code=500), WatcherSubmissionState.INDETERMINATE_REMOTE, SubmissionOutcome.UNKNOWN),
+        (ResponseValidationError("bad json"), WatcherSubmissionState.INDETERMINATE_REMOTE, SubmissionOutcome.UNKNOWN),
+    ],
+)
+async def test_watcher_exception_classification_and_quarantine(
+    temp_workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    exc: Exception,
+    expected_state: WatcherSubmissionState,
+    expected_outcome: SubmissionOutcome,
+) -> None:
+    chal_dir = add_challenge("web/chal-exc", challenge_id=11, points=100, workspace_root=temp_workspace)["root"]
+    flag_file = chal_dir / "flag.txt"
+    flag_file.write_text("flag{exc_test}", encoding="utf-8")
+
+    monkeypatch.chdir(temp_workspace)
+    clock_val = {"t": 100.0}
+    submit_mock = AsyncMock(side_effect=exc)
+    handler = _make_handler(temp_workspace, submit_mock, clock=lambda: clock_val["t"])
+    state = await handler._submit_async(flag_file, "flag{exc_test}", file_signature=(1, 1, 1, 1, 14), observed_at=100.0)
+    assert state == expected_state
+
+    entry = handler.get_dedup_state(11, "flag{exc_test}")
+    assert entry is not None
+    assert entry.remote_outcome == expected_outcome
+
+    # Ambiguous outcomes stay quarantined even after time advances & file is edited
+    if expected_state == WatcherSubmissionState.INDETERMINATE_REMOTE:
+        clock_val["t"] = 999.0
+        res2 = await handler._submit_async(flag_file, "flag{exc_test}", file_signature=(1, 1, 2, 2, 14), observed_at=999.0)
+        assert res2 is None
+        assert submit_mock.await_count == 1
+
+
+@pytest.mark.unit
+async def test_watcher_429_suppresses_duplicates_and_allows_genuine_later_edit(
+    temp_workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    chal_dir = add_challenge("web/chal-429", challenge_id=12, points=100, workspace_root=temp_workspace)["root"]
+    flag_file = chal_dir / "flag.txt"
+    flag_file.write_text("flag{retry_me}", encoding="utf-8")
+    monkeypatch.chdir(temp_workspace)
+
+    clock_val = {"t": 100.0}
+    submit_mock = AsyncMock(
+        side_effect=[
+            RateLimitError("429", retry_after=10.0),
+            {"success": True, "data": {"status": "correct", "message": "Accepted"}},
+        ]
+    )
+    handler = _make_handler(temp_workspace, submit_mock, clock=lambda: clock_val["t"])
+
+    # Duplicate created/modified notifications with same timestamp/sig -> only 1 POST
+    handler.on_created(FileCreatedEvent(str(flag_file)))
+    handler.on_modified(FileModifiedEvent(str(flag_file)))
+    await handler.wait_idle(timeout=2.0)
+    assert submit_mock.await_count == 1
+
+    # Duplicate burst before cooldown expires -> suppressed
+    clock_val["t"] = 105.0
+    flag_file.write_text("flag{retry_me} ", encoding="utf-8")
+    handler.on_modified(FileModifiedEvent(str(flag_file)))
+    await handler.wait_idle(timeout=2.0)
+    assert submit_mock.await_count == 1
+
+    # After cooldown expires with genuine new edit -> eligible and succeeds
+    clock_val["t"] = 111.0
+    flag_file.write_text("flag{retry_me}\n", encoding="utf-8")
+    handler.on_modified(FileModifiedEvent(str(flag_file)))
+    await handler.wait_idle(timeout=2.0)
+    assert submit_mock.await_count == 2
+    entry = handler.get_dedup_state(12, "flag{retry_me}")
+    assert entry is not None and entry.state == WatcherSubmissionState.CONFIRMED_CORRECT
+    await handler.shutdown()
+
+
+@pytest.mark.unit
+async def test_watcher_atomic_moved_event_and_same_flag_different_challenges(
+    temp_workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    c1 = add_challenge("web/c1", challenge_id=1, points=100, workspace_root=temp_workspace)["root"]
+    c2 = add_challenge("web/c2", challenge_id=2, points=200, workspace_root=temp_workspace)["root"]
+    monkeypatch.chdir(temp_workspace)
+
+    submit_mock = AsyncMock(return_value={"success": True, "data": {"status": "correct", "message": "OK"}})
+    handler = _make_handler(temp_workspace, submit_mock)
+
+    tmp1 = c1 / "flag.tmp"
+    flag1 = c1 / "flag.txt"
+    tmp1.write_text("flag{shared_text}", encoding="utf-8")
+    tmp1.rename(flag1)
+    handler.on_moved(FileMovedEvent(str(tmp1), str(flag1)))
+
+    # Directory & unrelated filename events are ignored
+    handler.on_modified(DirModifiedEvent(str(c1)))
+    (c2 / "notes.txt").write_text("flag{ignored}", encoding="utf-8")
+    handler.on_created(FileCreatedEvent(str(c2 / "notes.txt")))
+
+    flag2 = c2 / "flag.txt"
+    flag2.write_text("flag{shared_text}", encoding="utf-8")
+    handler.on_created(FileCreatedEvent(str(flag2)))
+
+    await handler.wait_idle(timeout=2.0)
+    assert submit_mock.await_count == 2
+    await handler.shutdown()
+
+
+@pytest.mark.unit
+async def test_watcher_metadata_identity_and_filesystem_safety_rejections(
+    temp_workspace: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(temp_workspace)
+    submit_mock = AsyncMock(return_value={"success": True, "data": {"status": "correct", "message": "OK"}})
+    handler = _make_handler(temp_workspace, submit_mock, limits=WatcherLimits(max_flag_file_bytes=32, debounce_seconds=0.0))
+
+    # 1. Missing metadata
+    no_meta = temp_workspace / "web" / "nometa"
+    no_meta.mkdir(parents=True)
+    (no_meta / "flag.txt").write_text("flag{nometa}", encoding="utf-8")
+    handler.on_created(FileCreatedEvent(str(no_meta / "flag.txt")))
+
+    # 2. Invalid challenge ID (bool)
+    bad_id = add_challenge("web/badid", challenge_id=5, points=100, workspace_root=temp_workspace)["root"]
+    (bad_id / ".challenge.json").write_text(json.dumps({"id": True, "name": "Bad"}), encoding="utf-8")
+    (bad_id / "flag.txt").write_text("flag{badid}", encoding="utf-8")
+    handler.on_created(FileCreatedEvent(str(bad_id / "flag.txt")))
+
+    # 3. Oversized flag.txt
+    big_dir = add_challenge("web/big", challenge_id=6, points=100, workspace_root=temp_workspace)["root"]
+    (big_dir / "flag.txt").write_text("flag{" + ("x" * 100) + "}", encoding="utf-8")
+    handler.on_created(FileCreatedEvent(str(big_dir / "flag.txt")))
+
+    # 4. Invalid UTF-8
+    utf_dir = add_challenge("web/badutf", challenge_id=7, points=100, workspace_root=temp_workspace)["root"]
+    (utf_dir / "flag.txt").write_bytes(b"\xff\xfe\xfdflag{x}")
+    handler.on_created(FileCreatedEvent(str(utf_dir / "flag.txt")))
+
+    # 5. Symlink and FIFO rejection
+    if os.name == "posix":
+        outside = tmp_path / "outside_flag.txt"
+        outside.write_text("flag{outside}", encoding="utf-8")
+        sym_dir = add_challenge("web/sym", challenge_id=8, points=100, workspace_root=temp_workspace)["root"]
+        (sym_dir / "flag.txt").symlink_to(outside)
+        handler.on_created(FileCreatedEvent(str(sym_dir / "flag.txt")))
+
+        fifo_dir = add_challenge("web/fifo", challenge_id=9, points=100, workspace_root=temp_workspace)["root"]
+        os.mkfifo(fifo_dir / "flag.txt")
+        handler.on_created(FileCreatedEvent(str(fifo_dir / "flag.txt")))
+
+    await handler.wait_idle(timeout=2.0)
+    assert submit_mock.await_count == 0
+    await handler.shutdown()
+
+
+@pytest.mark.unit
+async def test_watcher_changed_metadata_identity_in_flight_does_not_mutate_unrelated_challenge(
+    temp_workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    chal_dir = add_challenge("web/swap", challenge_id=20, points=100, workspace_root=temp_workspace)["root"]
+    flag_file = chal_dir / "flag.txt"
+    flag_file.write_text("flag{swap}", encoding="utf-8")
+    monkeypatch.chdir(temp_workspace)
+
+    async def _slow_submit(cid: int, flag: str) -> dict[str, Any]:
+        # Swap .challenge.json id while POST is in flight
+        (chal_dir / ".challenge.json").write_text(json.dumps({"id": 999, "name": "Other", "solved": False}), encoding="utf-8")
+        return {"success": True, "data": {"status": "correct", "message": "OK"}}
+
+    handler = _make_handler(temp_workspace, AsyncMock(side_effect=_slow_submit))
+    state = await handler._submit_async(flag_file, "flag{swap}")
+    assert state == WatcherSubmissionState.LOCAL_PERSISTENCE_FAILURE
+    meta = json.loads((chal_dir / ".challenge.json").read_text(encoding="utf-8"))
+    assert meta["id"] == 999
+    assert meta["solved"] is False
+    assert load_attempts_result(chal_dir).status == "missing"
+
+
+@pytest.mark.unit
+async def test_watcher_resource_bounds_and_fail_closed_dedup_capacity(
+    temp_workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    chal_dir = add_challenge("web/bounds", challenge_id=30, points=100, workspace_root=temp_workspace)["root"]
+    monkeypatch.chdir(temp_workspace)
+
+    # Max matches per event = 2, max_dedup_entries = 2
+    submit_mock = AsyncMock(return_value={"success": True, "data": {"status": "incorrect", "message": "No"}})
+    limits = WatcherLimits(
+        max_matches_per_event=2,
+        max_dedup_entries=2,
+        max_pending_events=2,
+        debounce_seconds=0.0,
+    )
+    handler = _make_handler(temp_workspace, submit_mock, limits=limits)
+    (chal_dir / "flag.txt").write_text("flag{a} flag{b} flag{c}", encoding="utf-8")
+    handler.on_created(FileCreatedEvent(str(chal_dir / "flag.txt")))
+    await handler.wait_idle(timeout=2.0)
+    assert submit_mock.await_count == 2  # capped by max_matches_per_event=2
+
+    # Dedup capacity reached (2 terminal entries): 3rd flag must fail closed without evicting or replaying
+    (chal_dir / "flag.txt").write_text("flag{d}", encoding="utf-8")
+    handler.on_modified(FileModifiedEvent(str(chal_dir / "flag.txt")))
+    await handler.wait_idle(timeout=2.0)
+    assert submit_mock.await_count == 2
+    await handler.shutdown()
+
+
+@pytest.mark.unit
+async def test_watcher_persistence_and_notification_failures_do_not_alter_remote_result(
+    temp_workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    chal_dir = add_challenge("web/notif", challenge_id=40, points=100, workspace_root=temp_workspace)["root"]
+    flag_file = chal_dir / "flag.txt"
+    flag_file.write_text("flag{notif}", encoding="utf-8")
+    monkeypatch.chdir(temp_workspace)
+
+    cfg = resolve_config()
+    cfg.config.discord_webhook_url = "https://discord.com/api/webhooks/123456/abcdef"
+    mock_api = MagicMock()
+    mock_api.submit_flag = AsyncMock(return_value={"success": True, "data": {"status": "correct", "message": "OK"}})
+    handler = FlagFileHandler(loop=asyncio.get_running_loop(), api_client=mock_api, config=cfg)
+
+    with patch("src.watch_daemon.send_flag_notification", side_effect=RuntimeError("discord down")):
+        state = await handler._submit_async(flag_file, "flag{notif}")
+    assert state == WatcherSubmissionState.CONFIRMED_CORRECT
+    assert load_attempts_result(chal_dir).status == "ok"
+
+    # History failure still reports LOCAL_PERSISTENCE_FAILURE without replaying
+    flag_file2 = chal_dir / "flag2.txt"
+    with patch("src.watch_daemon.log_attempt", return_value=False):
+        state2 = await handler._submit_async(flag_file2, "flag{histfail}")
+    assert state2 == WatcherSubmissionState.LOCAL_PERSISTENCE_FAILURE
+
+
+@pytest.mark.unit
+async def test_watcher_cancellation_and_clean_bounded_shutdown(
+    temp_workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    chal_dir = add_challenge("web/cancel", challenge_id=50, points=100, workspace_root=temp_workspace)["root"]
+    flag_file = chal_dir / "flag.txt"
+    flag_file.write_text("flag{cancel_me}", encoding="utf-8")
+    monkeypatch.chdir(temp_workspace)
+
+    entered = asyncio.Event()
+    gate = asyncio.Event()
+
+    async def _blocking_submit(cid: int, flag: str) -> dict[str, Any]:
+        entered.set()
+        await gate.wait()
+        return {"success": True, "data": {"status": "correct", "message": "OK"}}
+
+    handler = _make_handler(
+        temp_workspace,
+        AsyncMock(side_effect=_blocking_submit),
+        limits=WatcherLimits(debounce_seconds=0.0, shutdown_timeout_seconds=0.1),
+    )
+    handler.on_created(FileCreatedEvent(str(flag_file)))
+    await asyncio.wait_for(entered.wait(), timeout=2.0)
+
+    # Shutdown cancels the blocked in-flight task cleanly and quarantines it
+    await handler.shutdown(timeout=0.1)
+    entry = handler.get_dedup_state(50, "flag{cancel_me}")
+    assert entry is not None
+    assert entry.state == WatcherSubmissionState.INDETERMINATE_REMOTE
+
+
+@pytest.mark.unit
+def test_watcher_pattern_safety_and_workspace_identity_validation(
+    temp_workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(temp_workspace)
+    cfg = resolve_config()
+
+    # Invalid custom regex fails before observer starts
+    with pytest.raises(ValueError, match="Invalid watch regex"):
+        compile_flag_extractor(cfg, "[unclosed")
+
+    # Capturing group returns full match, not just group 1
+    _, ext_cap = compile_flag_extractor(cfg, r"CTF\{(inner)\}")
+    matched, _ = ext_cap("CTF{inner}")
+    assert matched == ["CTF{inner}"]
+
+    # Punctuation-leading flag_format & Unicode
+    cfg.config.flag_format = "[flag]{}"
+    _, ext_fmt = compile_flag_extractor(cfg, DEFAULT_PATTERN)
+    matched_fmt, _ = ext_fmt("noise [flag]{ünîçødé} [flag]{} end")
+    assert matched_fmt == ["[flag]{ünîçødé}"]
+
+    # Workspace/event identity mismatch rejected
+    env_file = temp_workspace / ".env"
+    env_file.write_text("CTF_URL=https://other-event.example/challenges\nCTF_TOKEN=ctfd_other\n", encoding="utf-8")
+    from src.config_manager import load_from_env
+
+    other_cfg = load_from_env(env_file)
+    with pytest.raises(ValueError, match="does not match"):
+        validate_watch_workspace_config(other_cfg, temp_workspace)
+
+
+@pytest.mark.unit
+async def test_watcher_limits_validation_queue_saturation_and_non_posix_fallback(
+    temp_workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with pytest.raises(ValueError, match="positive integer"):
+        WatcherLimits(max_flag_file_bytes=0)
+    with pytest.raises(ValueError, match="positive integer"):
+        WatcherLimits(max_matches_per_event=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="finite"):
+        WatcherLimits(shutdown_timeout_seconds=-1.0)
+
+    monkeypatch.chdir(temp_workspace)
+    cfg = resolve_config()
+    cfg.config.flag_format = "NO_BRACES"
+    with pytest.raises(ValueError, match="placeholder"):
+        compile_flag_extractor(cfg, DEFAULT_PATTERN)
+    cfg.config.flag_format = "{}"
+    with pytest.raises(ValueError, match="prefix"):
+        compile_flag_extractor(cfg, DEFAULT_PATTERN)
+
+    # Oversized matched flag skipped
+    cfg.config.flag_format = "CTF{}"
+    _, ext_len = compile_flag_extractor(cfg, DEFAULT_PATTERN, limits=WatcherLimits(max_flag_chars=10))
+    matched, _ = ext_len("CTF{way_too_long_flag} CTF{ok}")
+    assert matched == ["CTF{ok}"]
+
+    # Non-POSIX fallback path coverage + start_watch_daemon invalid directory
+    from src.watch_daemon import start_watch_daemon
+
+    mock_api = MagicMock()
+    mock_api.submit_flag = AsyncMock(return_value={"success": True, "data": {"status": "correct", "message": "OK"}})
+    await start_watch_daemon(temp_workspace / "nonexistent_dir", mock_api, cfg)
+
+    chal_dir = add_challenge("web/nonposix", challenge_id=60, points=100, workspace_root=temp_workspace)["root"]
+    flag_file = chal_dir / "flag.txt"
+    flag_file.write_text("CTF{fallback}", encoding="utf-8")
+
+    with monkeypatch.context() as mp:
+        mp.setattr("src.watch_daemon.supports_dir_fd", lambda: False)
+        handler = _make_handler(temp_workspace, mock_api.submit_flag)
+        handler.on_created(FileCreatedEvent(str(flag_file)))
+        await handler.wait_idle(timeout=2.0)
+        assert mock_api.submit_flag.await_count == 1
+        await handler.shutdown()
+
+    # Pending event queue saturation drops excess events cleanly
+    handler2 = _make_handler(
+        temp_workspace,
+        mock_api.submit_flag,
+        limits=WatcherLimits(max_pending_events=1, max_pending_submissions=1, debounce_seconds=0.5),
+    )
+    c_a = add_challenge("web/sat1", challenge_id=61, points=100, workspace_root=temp_workspace)["root"]
+    c_b = add_challenge("web/sat2", challenge_id=62, points=100, workspace_root=temp_workspace)["root"]
+    (c_a / "flag.txt").write_text("CTF{1}", encoding="utf-8")
+    (c_b / "flag.txt").write_text("CTF{2}", encoding="utf-8")
+    handler2.on_created(FileCreatedEvent(str(c_a / "flag.txt")))
+    handler2.on_created(FileCreatedEvent(str(c_b / "flag.txt")))
+    await handler2.shutdown()
+
+    # Unicode \u0130 prefix indexing & intra-workspace symlink directory rejection
+    cfg.config.flag_format = "CTF{}"
+    _, ext_uni = compile_flag_extractor(cfg, DEFAULT_PATTERN)
+    matched_uni, _ = ext_uni("\u0130 prefix CTF{after_dotless_i}")
+    assert matched_uni == ["CTF{after_dotless_i}"]
+
+    if os.name == "posix":
+        real_chal = add_challenge("web/real_sym", challenge_id=63, points=100, workspace_root=temp_workspace)["root"]
+        (real_chal / "flag.txt").write_text("CTF{via_symlink_dir}", encoding="utf-8")
+        sym_dir = temp_workspace / "web" / "sym_chal_dir"
+        sym_dir.symlink_to(real_chal)
+        mock_sym_api = AsyncMock(return_value={"success": True, "data": {"status": "correct", "message": "OK"}})
+        handler_sym = _make_handler(temp_workspace, mock_sym_api)
+        handler_sym.on_created(FileCreatedEvent(str(sym_dir / "flag.txt")))
+        await handler_sym.wait_idle(timeout=2.0)
+        assert mock_sym_api.await_count == 0
+        await handler_sym.shutdown()

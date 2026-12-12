@@ -32,17 +32,7 @@ from tests.fixtures.helpers import strip_ansi
 from tests.fixtures.mock_ctfd_server import MockCTFdServer
 
 
-@pytest.mark.known_defect
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "DEF-001: watch_daemon._submit_async unpacks submit_flag() dict as a 2-tuple "
-        "('success', 'data') instead of reading response['data']['status'/'message']. "
-        "Intended: mark .challenge.json solved=True and log result='correct'. "
-        "Remediation: Phase 3. Removal: unmark xfail when watch_daemon parses CTFd dict."
-    ),
-)
+@pytest.mark.unit
 async def test_def001_watch_daemon_parses_submit_flag_dict(
     temp_workspace: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -65,17 +55,7 @@ async def test_def001_watch_daemon_parses_submit_flag_dict(
     assert meta["solved"] is True
 
 
-@pytest.mark.known_defect
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "DEF-002: ui_renderer.render_challenges_by_category shadows loop condition with outer "
-        "integer `solved`, rendering unsolved challenges as solved. "
-        "Intended: unsolved challenge renders 'Çözülmedi'. "
-        "Remediation: Phase 3. Removal: unmark xfail when ui_renderer checks ch.get('solved_by_me')."
-    ),
-)
+@pytest.mark.cli
 def test_def002_grouped_list_distinguishes_unsolved_challenges(
     cli_runner: CliRunner,
     temp_workspace: Path,

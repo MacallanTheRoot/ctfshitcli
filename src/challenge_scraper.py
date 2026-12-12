@@ -91,7 +91,7 @@ class ChallengeScraper:
         all_challenges = await self.fetch_challenges(use_cache=use_cache)
         filtered = [
             c for c in all_challenges
-            if c.get("category", "").lower() == category.lower()
+            if (c.get("category") or "").lower() == category.lower()
         ]
         logger.info(f"Found {len(filtered)} challenges in category '{category}'")
         return filtered
@@ -174,7 +174,7 @@ class ChallengeScraper:
             render_challenges_table(challenges, show_files=show_files)
 
             # Display summary
-            solved = sum(1 for c in challenges if c.get("solved_by_me"))
+            solved = sum(1 for c in challenges if c.get("solved_by_me") is True)
             total = len(challenges)
             print(f"\n[cyan]Summary:[/cyan] {solved}/{total} challenges solved")
 
@@ -226,8 +226,8 @@ class ChallengeScraper:
         """
         challenges = await self.fetch_challenges()
 
-        solved = [c for c in challenges if c.get("solved_by_me")]
-        unsolved = [c for c in challenges if not c.get("solved_by_me")]
+        solved = [c for c in challenges if c.get("solved_by_me") is True]
+        unsolved = [c for c in challenges if c.get("solved_by_me") is not True]
 
         total_points = sum(c.get("value", 0) for c in challenges)
         earned_points = sum(c.get("value", 0) for c in solved)
