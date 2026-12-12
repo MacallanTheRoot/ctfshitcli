@@ -51,6 +51,7 @@ from src.config_manager import resolve_config, load_from_env, ConfigManager
 from src.flag_submitter import FlagSubmitter
 from src.scoreboard_tracker import ScoreboardTracker, default_change_callback
 from src.ui_renderer import (
+    _safe_markup_text,
     console,
     print_header,
     render_error,
@@ -680,7 +681,7 @@ def cmd_submit(ctx, flag, challenge_id):
         if meta and meta.get("id"):
             cid = int(meta["id"])
             console.print(f"[dim]Auto-detected [cyan]#{cid}[/cyan] "
-                          f"({meta.get('name', '?')}) from .challenge.json[/dim]")
+                          f"({_safe_markup_text(meta.get('name', '?'))}) from .challenge.json[/dim]")
         else:
             render_error("Challenge ID Required",
                          "Provide --id or run inside a challenge directory.")
@@ -692,7 +693,7 @@ def cmd_submit(ctx, flag, challenge_id):
         prefix = fmt.split("{")[0]
         if not flag.startswith(prefix):
             flag = fmt.format(flag)
-            console.print(f"[dim]Auto-formatted flag: [cyan]{flag}[/cyan][/dim]")
+            console.print(f"[dim]Auto-formatted flag: [cyan]{_safe_markup_text(flag)}[/cyan][/dim]")
 
     async def _run():
         from rich.status import Status
@@ -947,7 +948,7 @@ def cmd_set(ctx, key, value, prompt):
     elif canonical == "ctf_url":
         display = escape(sanitize_url(str(written)))
     else:
-        display = str(written)
+        display = _safe_markup_text(written)
 
     console.print(
         f"\n[bold green]✔[/bold green]  [bold]{canonical}[/bold] "
@@ -998,7 +999,7 @@ def cmd_categories(ctx):
             chs    = groups[cat]
             solved = sum(1 for c in chs if c.get("solved_by_me"))
             pts    = sum(c.get("value", 0) for c in chs)
-            table.add_row(cat, str(len(chs)), str(solved),
+            table.add_row(_safe_markup_text(cat), str(len(chs)), str(solved),
                           str(len(chs) - solved), str(pts))
         console.print(table)
         return 0
@@ -1196,7 +1197,8 @@ def cmd_script_list():
 @click.argument("script_name")
 @click.option("--out", "-o", type=click.Path(file_okay=False, path_type=Path), default=None,
               help="Output directory (default: cwd).")
-def cmd_script_generate(script_name, out):
+@click.option("--force", "-f", is_flag=True, help="Overwrite existing script file.")
+def cmd_script_generate(script_name, out, force):
     """Generate a specific CTF solution script in the current directory."""
     from src.script_manager import generate_script
     
@@ -1204,9 +1206,12 @@ def cmd_script_generate(script_name, out):
     dest.mkdir(parents=True, exist_ok=True)
     
     try:
-        file_path = generate_script(script_name, dest)
-        render_success("Script Generated", f"Saved to [bold white]{file_path}[/bold white]")
+        file_path = generate_script(script_name, dest, force=force)
+        render_success("Script Generated", f"Saved to {file_path}")
         return 0
+    except FileExistsError as e:
+        render_error("File Exists", str(e))
+        return 1
     except ValueError as e:
         render_error("Generation Failed", str(e))
         # Provide helpful hint

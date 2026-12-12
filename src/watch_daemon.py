@@ -26,7 +26,7 @@ from src.api_client import APIError, CTFdAPIClient
 from src.config_manager import ConfigManager
 from src.discord_notifier import send_flag_notification
 from src.submission_history import log_attempt
-from src.ui_renderer import console
+from src.ui_renderer import _safe_markup_text, console
 
 logger = logging.getLogger(__name__)
 
@@ -101,7 +101,7 @@ class FlagFileHandler(FileSystemEventHandler):
         # 1. Read metadata to get challenge ID
         if not meta_path.exists():
             console.print(
-                f"[yellow]⚠ Auto-Submit:[/yellow] Captured '{flag}' in {challenge_dir.name}, "
+                f"[yellow]⚠ Auto-Submit:[/yellow] Captured '{_safe_markup_text(flag)}' in {_safe_markup_text(challenge_dir.name)}, "
                 f"but no .challenge.json found. Skipping."
             )
             return
@@ -110,7 +110,9 @@ class FlagFileHandler(FileSystemEventHandler):
             with open(meta_path, "r", encoding="utf-8") as f:
                 meta = json.load(f)
         except (json.JSONDecodeError, OSError) as e:
-            console.print(f"[red]✗ Auto-Submit:[/red] Failed to read metadata in {challenge_dir.name}: {e}")
+            console.print(
+                f"[red]✗ Auto-Submit:[/red] Failed to read metadata in {_safe_markup_text(challenge_dir.name)}: {_safe_markup_text(e)}"
+            )
             return
 
         challenge_id = meta.get("id")
@@ -119,22 +121,24 @@ class FlagFileHandler(FileSystemEventHandler):
         points = meta.get("points", 0)
 
         if not challenge_id:
-            console.print(f"[red]✗ Auto-Submit:[/red] No 'id' found in {meta_path.name}")
+            console.print(f"[red]✗ Auto-Submit:[/red] No 'id' found in {_safe_markup_text(meta_path.name)}")
             return
 
         # If already marked solved locally, we might want to skip, but it's
         # safer to attempt anyway in case the local state is stale.
-        console.print(f"\n[bold magenta]🤖 Auto-Submit triggered![/bold magenta] Extracted flag for '{challenge_name}'")
+        console.print(
+            f"\n[bold magenta]🤖 Auto-Submit triggered![/bold magenta] Extracted flag for '{_safe_markup_text(challenge_name)}'"
+        )
 
         # 2. Submit to CTFd
         try:
             status, message = await self.api_client.submit_flag(challenge_id, flag)
         except APIError as e:
             status, message = "error", str(e)
-            console.print(f"  [red]✗ API Error:[/red] {e}")
+            console.print(f"  [red]✗ API Error:[/red] {_safe_markup_text(e)}")
         else:
             if status == "correct":
-                console.print(f"  [bold green]✔ Correct![/bold green] {message}")
+                console.print(f"  [bold green]✔ Correct![/bold green] {_safe_markup_text(message)}")
                 
                 # Update local metadata as solved
                 meta["solved"] = True
@@ -158,9 +162,9 @@ class FlagFileHandler(FileSystemEventHandler):
                         source="watch"
                     )
             elif status == "already_solved":
-                console.print(f"  [bold yellow]★ Already Solved![/bold yellow] {message}")
+                console.print(f"  [bold yellow]★ Already Solved![/bold yellow] {_safe_markup_text(message)}")
             else:
-                console.print(f"  [bold red]✗ Incorrect.[/bold red] {message}")
+                console.print(f"  [bold red]✗ Incorrect.[/bold red] {_safe_markup_text(message)}")
 
         # 3. Log attempt locally
         log_attempt(

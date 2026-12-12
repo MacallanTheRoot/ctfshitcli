@@ -31,6 +31,11 @@ from src.security import REDACTED_PLACEHOLDER, redact_value, sanitize_url, strip
 console = Console(highlight=False)
 
 
+def _safe_markup_text(value: object) -> str:
+    """Strip terminal control characters and escape Rich markup tags in untrusted text."""
+    return escape(strip_control_chars(str(value)))
+
+
 # ─── Challenges ───────────────────────────────────────────────────────────────
 
 def render_challenges_table(
@@ -61,10 +66,10 @@ def render_challenges_table(
         table.add_column("Files", style="bright_black", width=6,  justify="center")
 
     for ch in challenges:
-        ch_id    = str(ch.get("id", "?"))
-        name     = ch.get("name", "Unknown")
-        category = ch.get("category", "—")
-        points   = str(ch.get("value", 0))
+        ch_id    = _safe_markup_text(ch.get("id", "?"))
+        name     = _safe_markup_text(ch.get("name", "Unknown"))
+        category = _safe_markup_text(ch.get("category", "—"))
+        points   = _safe_markup_text(ch.get("value", 0))
         solved   = ch.get("solved_by_me", False)
 
         team_solved = ch.get("solved_by_team", False)
@@ -136,9 +141,10 @@ def render_challenges_by_category(
         cat_pts      = sum(c.get("value", 0) for c in chs)
         solved_pts   = sum(c.get("value", 0) for c in chs if c.get("solved_by_me"))
 
+        cat_label    = _safe_markup_text(str(category).upper())
         table = Table(
             title=(
-                f"[bold {colour}]{category.upper()}[/bold {colour}]  "
+                f"[bold {colour}]{cat_label}[/bold {colour}]  "
                 f"[dim]{cat_solved}/{cat_total} solved · "
                 f"{solved_pts}/{cat_pts} pts[/dim]"
             ),
@@ -165,9 +171,9 @@ def render_challenges_by_category(
             else:
                 status = "[red]○ Çözülmedi[/red]"
             table.add_row(
-                str(ch.get("id", "?")),
-                ch.get("name", "Unknown"),
-                str(ch.get("value", 0)),
+                _safe_markup_text(ch.get("id", "?")),
+                _safe_markup_text(ch.get("name", "Unknown")),
+                _safe_markup_text(ch.get("value", 0)),
                 status,
                 str(file_cnt) if file_cnt else "—",
             )
@@ -206,12 +212,14 @@ def render_flag_result(
     else:
         icon, title, style = "⚠", "[yellow]Submission Error[/yellow]", "yellow"
 
+    safe_name = _safe_markup_text(challenge_name)
+    safe_message = _safe_markup_text(message)
     content = (
-        f"[bold]Challenge:[/bold] [cyan]#{challenge_id}[/cyan] — {challenge_name}\n"
-        f"[bold]Result:[/bold]    {message}"
+        f"[bold]Challenge:[/bold] [cyan]#{challenge_id}[/cyan] — {safe_name}\n"
+        f"[bold]Result:[/bold]    {safe_message}"
     )
     if status:
-        content += f"\n[bold]Status:[/bold]    [dim]{status}[/dim]"
+        content += f"\n[bold]Status:[/bold]    [dim]{_safe_markup_text(status)}[/dim]"
 
     console.print(
         Panel(
@@ -228,9 +236,9 @@ def render_flag_result(
 
 def render_error(message: str, details: Optional[str] = None) -> None:
     """Render an error panel."""
-    content = f"[bold white]{message}[/bold white]"
+    content = f"[bold white]{_safe_markup_text(message)}[/bold white]"
     if details:
-        content += f"\n[dim]{details}[/dim]"
+        content += f"\n[dim]{_safe_markup_text(details)}[/dim]"
     console.print(
         Panel(content, title="[bold red]✗  Error[/bold red]", style="red",
               expand=False, padding=(0, 2))
@@ -239,9 +247,9 @@ def render_error(message: str, details: Optional[str] = None) -> None:
 
 def render_success(message: str, details: Optional[str] = None) -> None:
     """Render a success panel."""
-    content = f"[bold white]{message}[/bold white]"
+    content = f"[bold white]{_safe_markup_text(message)}[/bold white]"
     if details:
-        content += f"\n[dim]{details}[/dim]"
+        content += f"\n[dim]{_safe_markup_text(details)}[/dim]"
     console.print(
         Panel(content, title="[bold green]✔  Success[/bold green]", style="green",
               expand=False, padding=(0, 2))
@@ -250,9 +258,9 @@ def render_success(message: str, details: Optional[str] = None) -> None:
 
 def render_info(message: str, details: Optional[str] = None) -> None:
     """Render an info panel."""
-    content = f"[bold white]{message}[/bold white]"
+    content = f"[bold white]{_safe_markup_text(message)}[/bold white]"
     if details:
-        content += f"\n[dim]{details}[/dim]"
+        content += f"\n[dim]{_safe_markup_text(details)}[/dim]"
     console.print(
         Panel(content, title="[bold blue]ℹ  Info[/bold blue]", style="blue",
               expand=False, padding=(0, 2))
@@ -261,9 +269,9 @@ def render_info(message: str, details: Optional[str] = None) -> None:
 
 def render_warning(message: str, details: Optional[str] = None) -> None:
     """Render a warning panel."""
-    content = f"[bold white]{message}[/bold white]"
+    content = f"[bold white]{_safe_markup_text(message)}[/bold white]"
     if details:
-        content += f"\n[dim]{details}[/dim]"
+        content += f"\n[dim]{_safe_markup_text(details)}[/dim]"
     console.print(
         Panel(content, title="[bold yellow]⚠  Warning[/bold yellow]", style="yellow",
               expand=False, padding=(0, 2))
@@ -317,8 +325,8 @@ def render_scoreboard_table(
     MEDAL = {1: "🥇", 2: "🥈", 3: "🥉"}
     for idx, team in enumerate(data, start=1):
         rank_str      = MEDAL.get(idx, str(idx))
-        name          = team.get("name", "Unknown")
-        score         = str(team.get("score", 0))
+        name          = _safe_markup_text(team.get("name", "Unknown"))
+        score         = _safe_markup_text(team.get("score", 0))
         challenge_cnt = str(len(team.get("solves", [])))
         table.add_row(rank_str, name, score, challenge_cnt)
 
@@ -396,7 +404,7 @@ def render_workspace_init(
         ctf_url:        CTFd platform URL.
     """
     tree = Tree(
-        f"[bold cyan]{workspace_path.name}/[/bold cyan]",
+        f"[bold cyan]{_safe_markup_text(workspace_path.name)}/[/bold cyan]",
         guide_style="bright_black",
     )
     tree.add("[green].ctf_config.json[/green]  [dim]← workspace config[/dim]")
@@ -412,9 +420,9 @@ def render_workspace_init(
     tree_str = cap.get().rstrip()
 
     content = (
-        f"[bold]CTF:[/bold]      [cyan]{ctf_name}[/cyan]\n"
+        f"[bold]CTF:[/bold]      [cyan]{_safe_markup_text(ctf_name)}[/cyan]\n"
         f"[bold]Platform:[/bold] {_format_safe_url_markup(ctf_url)}\n"
-        f"[bold]Path:[/bold]     {workspace_path}\n\n"
+        f"[bold]Path:[/bold]     {_safe_markup_text(workspace_path)}\n\n"
         f"{tree_str}"
     )
 
@@ -441,10 +449,10 @@ def render_challenge_added(
         created_files: Dict mapping file type → Path.
     """
     tree = Tree(
-        f"[bold cyan]{challenge_dir.parent.name}/[/bold cyan]",
+        f"[bold cyan]{_safe_markup_text(challenge_dir.parent.name)}/[/bold cyan]",
         guide_style="bright_black",
     )
-    branch = tree.add(f"[bold magenta]{challenge_dir.name}/[/bold magenta]")
+    branch = tree.add(f"[bold magenta]{_safe_markup_text(challenge_dir.name)}/[/bold magenta]")
 
     labels = {
         "readme":    ("[green]README.md[/green]",   "challenge notes template"),
@@ -472,7 +480,7 @@ def render_challenge_added(
         )
     )
     console.print(
-        f"  [dim]cd[/dim] [bold]{challenge_dir}[/bold]"
+        f"  [dim]cd[/dim] [bold]{_safe_markup_text(challenge_dir)}[/bold]"
     )
 
 
@@ -489,13 +497,13 @@ def render_config_panel(config) -> None:
     token_display = redact_value(token, empty_placeholder="—")
 
     content = (
-        f"[bold]CTF Name:[/bold]      [cyan]{config.ctf_name or '—'}[/cyan]\n"
+        f"[bold]CTF Name:[/bold]      [cyan]{_safe_markup_text(config.ctf_name) or '—'}[/cyan]\n"
         f"[bold]Platform URL:[/bold]  {_format_safe_url_markup(config.ctf_url)}\n"
-        f"[bold]API Token:[/bold]     [dim]{token_display}[/dim]\n"
-        f"[bold]Poll Interval:[/bold] {config.poll_interval}s\n"
-        f"[bold]API Timeout:[/bold]   {config.api_timeout}s\n"
-        f"[bold]Max Retries:[/bold]   {config.max_retries}\n"
-        f"[bold]Log Level:[/bold]     {config.log_level}"
+        f"[bold]API Token:[/bold]     [dim]{_safe_markup_text(token_display)}[/dim]\n"
+        f"[bold]Poll Interval:[/bold] {_safe_markup_text(config.poll_interval)}s\n"
+        f"[bold]API Timeout:[/bold]   {_safe_markup_text(config.api_timeout)}s\n"
+        f"[bold]Max Retries:[/bold]   {_safe_markup_text(config.max_retries)}\n"
+        f"[bold]Log Level:[/bold]     {_safe_markup_text(config.log_level)}"
     )
     console.print(
         Panel(
@@ -555,8 +563,8 @@ def render_hints_table(hints: List[Dict[str, Any]]) -> None:
     table.add_column("Status", style="white", width=12)
 
     for hint in hints:
-        h_id = str(hint.get("id", "?"))
-        cost = str(hint.get("cost", 0))
+        h_id = _safe_markup_text(hint.get("id", "?"))
+        cost = _safe_markup_text(hint.get("cost", 0))
         # Depending on CTFd data, it might have 'content' if unlocked or just a boolean
         unlocked = hint.get("content") is not None or hint.get("unlocked", False)
         status = "[bold green]Unlocked[/bold green]" if unlocked else "[dim]Locked[/dim]"
@@ -587,8 +595,8 @@ def render_submission_history(attempts: List[Dict[str, Any]], challenge_id: Opti
     table.add_column("Status", style="white", width=15)
 
     for att in attempts:
-        time_str = att.get("time", att.get("timestamp", "Unknown"))
-        flag = att.get("flag", "Unknown")
+        time_str = _safe_markup_text(att.get("time", att.get("timestamp", "Unknown")))
+        flag = _safe_markup_text(att.get("flag", "Unknown"))
         status_val = att.get("status", "")
         correct = att.get("correct", False)
         
@@ -619,13 +627,13 @@ def _fmt_size(n: int) -> str:
 def print_header(text: str) -> None:
     """Print a bold cyan rule header."""
     console.print()
-    console.print(Rule(f"[bold cyan]{text}[/bold cyan]", style="cyan"))
+    console.print(Rule(f"[bold cyan]{_safe_markup_text(text)}[/bold cyan]", style="cyan"))
     console.print()
 
 
 def print_loading(message: str) -> None:
     """Print a simple loading indicator (no spinner — use rich.status for live)."""
-    console.print(f"[dim cyan]⠋[/dim cyan] {message}", end="\r")
+    console.print(f"[dim cyan]⠋[/dim cyan] {_safe_markup_text(message)}", end="\r")
 
 
 def clear_line() -> None:

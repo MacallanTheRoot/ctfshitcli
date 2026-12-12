@@ -18,12 +18,14 @@ Changes in v3.0:
 import asyncio
 import logging
 import random
-from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from typing import Any, Dict, List, Optional
 
 import aiohttp
 
 logger = logging.getLogger(__name__)
+_IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 
 # ─── Exceptions ──────────────────────────────────────────────────────────────
@@ -132,20 +134,50 @@ class CTFdAPIClient:
 
     # ── Retry / Backoff ──────────────────────────────────────────────────────
 
-    async def _handle_rate_limit(self, attempt: int) -> None:
+    def _parse_retry_after(self, header_value: Optional[str]) -> Optional[float]:
+        """Parse Retry-After header (seconds or HTTP-date), clamped to [0.0, BACKOFF_MAX]."""
+        if not header_value:
+            return None
+        raw = str(header_value).strip()
+        if not raw:
+            return None
+        try:
+            seconds = float(raw)
+        except ValueError:
+            try:
+                target_dt = parsedate_to_datetime(raw)
+            except (TypeError, ValueError):
+                return None
+            if target_dt.tzinfo is None:
+                target_dt = target_dt.replace(tzinfo=timezone.utc)
+            seconds = (target_dt - datetime.now(timezone.utc)).total_seconds()
+        if seconds != seconds:  # NaN guard
+            return None
+        return max(0.0, min(seconds, self.BACKOFF_MAX))
+
+    async def _handle_rate_limit(
+        self,
+        attempt: int,
+        retry_after: Optional[str] = None,
+    ) -> None:
         """
-        Handle HTTP 429 (Too Many Requests) with exponential backoff + jitter.
+        Handle HTTP 429 (Too Many Requests) using Retry-After or exponential backoff + jitter.
 
         Args:
-            attempt: Current retry attempt number (0-indexed).
+            attempt:     Current retry attempt number (0-indexed).
+            retry_after: Optional Retry-After HTTP header value.
         """
-        backoff = min(self.BACKOFF_BASE * (2 ** attempt), self.BACKOFF_MAX)
-        jitter  = backoff * random.uniform(0.8, 1.2)
+        parsed_delay = self._parse_retry_after(retry_after)
+        if parsed_delay is not None:
+            delay = parsed_delay
+        else:
+            backoff = min(self.BACKOFF_BASE * (2 ** attempt), self.BACKOFF_MAX)
+            delay = backoff * random.uniform(0.8, 1.2)
         logger.warning(
-            f"Rate limited. Backing off for {jitter:.2f}s "
+            f"Rate limited. Backing off for {delay:.2f}s "
             f"(attempt {attempt + 1}/{self.max_retries})"
         )
-        await asyncio.sleep(jitter)
+        await asyncio.sleep(delay)
 
     # ── Core Request ─────────────────────────────────────────────────────────
 
@@ -180,6 +212,7 @@ class CTFdAPIClient:
 
         url     = f"{self.base_url}{endpoint}"
         headers = self._get_headers()
+        can_retry = method.upper() in _IDEMPOTENT_METHODS
 
         last_exception: Optional[Exception] = None
 
@@ -193,15 +226,17 @@ class CTFdAPIClient:
                     headers=headers,
                 ) as response:
 
-                    # Rate limiting — backoff and retry
+                    # Rate limiting — backoff and retry only for idempotent requests
                     if response.status == 429:
-                        if attempt < self.max_retries - 1:
-                            await self._handle_rate_limit(attempt)
-                            continue
-                        else:
-                            raise RateLimitError(
-                                f"Rate limited after {self.max_retries} attempts"
+                        if can_retry and attempt < self.max_retries - 1:
+                            await self._handle_rate_limit(
+                                attempt,
+                                retry_after=response.headers.get("Retry-After"),
                             )
+                            continue
+                        raise RateLimitError(
+                            f"Rate limited after {attempt + 1} attempt(s)"
+                        )
 
                     # Parse JSON response
                     try:
@@ -222,9 +257,9 @@ class CTFdAPIClient:
                             f"Resource not found: {endpoint}"
                         )
 
-                    # Server errors — retry with backoff
+                    # Server errors — retry with backoff only for idempotent requests
                     if response.status >= 500:
-                        if attempt < self.max_retries - 1:
+                        if can_retry and attempt < self.max_retries - 1:
                             backoff = min(self.BACKOFF_BASE * (2 ** attempt), self.BACKOFF_MAX)
                             jitter  = backoff * random.uniform(0.8, 1.2)
                             logger.warning(
@@ -248,7 +283,7 @@ class CTFdAPIClient:
 
             except (asyncio.TimeoutError, aiohttp.ClientConnectionError) as e:
                 last_exception = e
-                if attempt < self.max_retries - 1:
+                if can_retry and attempt < self.max_retries - 1:
                     backoff = min(self.BACKOFF_BASE * (2 ** attempt), self.BACKOFF_MAX)
                     jitter  = backoff * random.uniform(0.8, 1.2)
                     logger.warning(
@@ -259,7 +294,7 @@ class CTFdAPIClient:
                     await asyncio.sleep(jitter)
                     continue
                 raise APIError(
-                    f"Connection failed after {self.max_retries} attempts: {e}"
+                    f"Connection failed after {attempt + 1} attempt(s): {e}"
                 ) from e
 
             except (AuthenticationError, NotFoundError, APIError):

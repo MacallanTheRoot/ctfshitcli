@@ -368,9 +368,10 @@ def _enumerate_directory_bounded(
     return names, False
 
 
-def resolve_analysis_root(challenge_dir: Path) -> Path:
+def _resolve_analysis_root_with_identity(challenge_dir: Path) -> Tuple[Path, Tuple[int, int]]:
     """
-    Validate and resolve a safe challenge analysis root before any file discovery.
+    Validate and resolve a safe challenge analysis root before any file discovery,
+    returning `(resolved_path, (st_dev, st_ino))` for open-time identity verification.
 
     Rejects symlinks, non-directories, filesystem root, user home directory,
     CTF workspace roots, category/container directories, and unrelated git repos.
@@ -387,6 +388,13 @@ def resolve_analysis_root(challenge_dir: Path) -> Path:
         raise AIAnalysisError(f"Analysis path is not a directory: {raw}")
 
     resolved = raw.resolve()
+    try:
+        resolved_st = os.lstat(resolved)
+    except OSError as exc:
+        raise AIAnalysisError(f"Analysis directory is not accessible: {resolved}") from exc
+    if stat.S_ISLNK(resolved_st.st_mode) or not stat.S_ISDIR(resolved_st.st_mode):
+        raise AIAnalysisError(f"Analysis path is not a safe directory: {resolved}")
+    root_identity = (resolved_st.st_dev, resolved_st.st_ino)
     if resolved == resolved.parent:
         raise AIAnalysisError("Refusing to analyze the filesystem root.")
 
@@ -402,7 +410,7 @@ def resolve_analysis_root(challenge_dir: Path) -> Path:
         meta_st = os.lstat(challenge_meta)
         if stat.S_ISLNK(meta_st.st_mode) or not stat.S_ISREG(meta_st.st_mode):
             raise AIAnalysisError("Unsafe .challenge.json in analysis directory.")
-        return resolved
+        return resolved, root_identity
 
     if os.path.lexists(resolved / ".ctf_config.json"):
         raise AIAnalysisError(
@@ -462,6 +470,12 @@ def resolve_analysis_root(challenge_dir: Path) -> Path:
         except OSError as exc:
             raise AIAnalysisError(f"Inaccessible directory during root classification: {exc}") from exc
 
+    return resolved, root_identity
+
+
+def resolve_analysis_root(challenge_dir: Path) -> Path:
+    """Validate and resolve a safe challenge analysis root before any file discovery."""
+    resolved, _ = _resolve_analysis_root_with_identity(challenge_dir)
     return resolved
 
 
@@ -525,14 +539,34 @@ def _build_flag_regex(flag_format: str) -> Optional[re.Pattern[str]]:
     return re.compile(rf"(?<![A-Za-z0-9_]){re.escape(prefix)}\{{[^}}\s]{{1,128}}\}}")
 
 
+def _matches_configured_secret(text: str, secret: str, *, for_path: bool) -> bool:
+    """Match a configured credential value using length-appropriate boundary rules."""
+    if len(secret) >= 6:
+        return secret in text
+    escaped = re.escape(secret)
+    if len(secret) >= 3 or for_path:
+        return re.search(rf"(?<![A-Za-z0-9]){escaped}(?![A-Za-z0-9])", text) is not None
+    # For 1-2 char configured secrets in source content, match quoted literals or credential assignments.
+    if re.search(rf"""['"]{escaped}['"]""", text) is not None:
+        return True
+    return (
+        re.search(
+            rf"(?i)\b(?:token|api_?key|secret|password|passwd|auth|webhook|ctf_token|llm_api_key)\b[^\n]{{0,24}}(?<![A-Za-z0-9]){escaped}(?![A-Za-z0-9])",
+            text,
+        )
+        is not None
+    )
+
+
 def _detect_sensitive_content(
     text: str,
     *,
     extra_secrets: Sequence[str],
     flag_regex: Optional[re.Pattern[str]],
+    for_path: bool = False,
 ) -> Optional[str]:
     for secret in extra_secrets:
-        if len(secret) >= 6 and secret in text:
+        if _matches_configured_secret(text, secret, for_path=for_path):
             return "configured credential value detected"
 
     if _PRIVATE_KEY_RE.search(text):
@@ -633,7 +667,7 @@ def prepare_analysis_manifest(
     not bound kernel-level filesystem latency.
     """
     active_limits = limits or AIResourceLimits()
-    root = resolve_analysis_root(challenge_dir)
+    root, expected_root_identity = _resolve_analysis_root_with_identity(challenge_dir)
 
     secrets_list = tuple(
         sorted({s for s in extra_secrets if isinstance(s, str) and s.strip()}, key=len, reverse=True)
@@ -650,9 +684,9 @@ def prepare_analysis_manifest(
 
     def _record_exclusion(rel_path: str, category: str, reason: str) -> None:
         safe_rel = _safe_utf8_display_path(rel_path) or rel_path
-        safe_rel = redact_text(safe_rel, extra_secrets=secrets_list)
         if flag_regex is not None:
             safe_rel = flag_regex.sub("[REDACTED]", safe_rel)
+        safe_rel = redact_text(safe_rel, extra_secrets=secrets_list)
         excluded_counts[category] = excluded_counts.get(category, 0) + 1
         if len(excluded_records) < active_limits.max_manifest_excluded_records:
             excluded_records.append(
@@ -706,6 +740,7 @@ def prepare_analysis_manifest(
             rel_path,
             extra_secrets=secrets_list,
             flag_regex=flag_regex,
+            for_path=True,
         )
         if path_secret_reason is not None:
             _record_exclusion(rel_path, "sensitive_credential", path_secret_reason)
@@ -724,6 +759,7 @@ def prepare_analysis_manifest(
             decoded,
             extra_secrets=secrets_list,
             flag_regex=flag_regex,
+            for_path=False,
         )
         if secret_reason is not None:
             _record_exclusion(rel_path, "sensitive_credential", secret_reason)
@@ -985,6 +1021,8 @@ def prepare_analysis_manifest(
                 root_st = os.fstat(root_fd)
             except OSError as exc:
                 raise AIAnalysisError(f"Analysis directory is not accessible: {root}") from exc
+            if not stat.S_ISDIR(root_st.st_mode) or (root_st.st_dev, root_st.st_ino) != expected_root_identity:
+                raise AIAnalysisError(f"Analysis root changed during validation; aborting safely: {root}")
             visited_dirs.add((root_st.st_dev, root_st.st_ino))
             _walk_posix(root_fd, "", 0)
         finally:
@@ -994,6 +1032,11 @@ def prepare_analysis_manifest(
             root_st = os.lstat(root)
         except OSError as exc:
             raise AIAnalysisError(f"Analysis directory is not accessible: {root}") from exc
+        if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode) or (
+            root_st.st_dev,
+            root_st.st_ino,
+        ) != expected_root_identity:
+            raise AIAnalysisError(f"Analysis root changed during validation; aborting safely: {root}")
         visited_dirs.add((root_st.st_dev, root_st.st_ino))
         _walk_fallback(root, "", 0)
 

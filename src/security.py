@@ -1,8 +1,8 @@
 """
 Shared security helpers for credential redaction, safe JSON config storage,
-and workspace path containment.
+workspace path containment, and HTTP origin/webhook validation.
 
-Python 3.9+ standard-library only.
+Uses Python 3.9+ standard library plus `yarl` for dual-parser HTTP origin validation.
 """
 
 from __future__ import annotations
@@ -562,7 +562,16 @@ def write_text_file_atomic(target_path: Path, content: str, *, mode: int = 0o644
 # ─── HTTP Origin & URL Validation ────────────────────────────────────────────
 
 _DEFAULT_HTTP_PORTS = {"http": 80, "https": 443}
-_IPV4_NON_CANONICAL_RE = re.compile(r"^(?:0\d+|0x[0-9a-f]+)(?:\.|$)|^\d+$", re.IGNORECASE)
+_IPV4_NUMERIC_LABEL_RE = re.compile(r"^(?:\d+|0x[0-9a-f]+)$", re.IGNORECASE)
+_DISCORD_WEBHOOK_HOSTS = frozenset(
+    {
+        "discord.com",
+        "discordapp.com",
+        "canary.discord.com",
+        "ptb.discord.com",
+    }
+)
+_DISCORD_WEBHOOK_STRICT_PATH_RE = re.compile(r"^/api(?:/v\d+)?/webhooks/\d+/[A-Za-z0-9._-]+$")
 _SENSITIVE_METADATA_HOSTS = frozenset({"metadata.google.internal", "metadata.goog"})
 _LINK_LOCAL_V4_NET = ipaddress.ip_network("169.254.0.0/16")
 _LINK_LOCAL_V6_NET = ipaddress.ip_network("fe80::/10")
@@ -585,21 +594,22 @@ def _canonicalize_host(raw_host: str) -> str:
     if "%" in host or "\\" in host or any(ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F for ch in host):
         raise ValueError("URL host contains unsafe characters.")
 
-    # Reject non-canonical IPv4 aliases (e.g. 2130706433 or octal 0177.0.0.1)
-    if _IPV4_NON_CANONICAL_RE.match(host) or (
-        all(part.isdigit() for part in host.split(".")) and len(host.split(".")) != 4
-    ):
-        raise ValueError("Non-canonical numeric IPv4 host is not permitted.")
+    parts = host.split(".")
+    if any(part == "" for part in parts):
+        raise ValueError("URL host contains empty labels.")
 
+    # Validate canonical IPv4/IPv6 literals first (Python 3.9.5+ rejects octal/hex/short IPv4).
     try:
         ip = ipaddress.ip_address(host)
         return ip.compressed
     except ValueError:
         pass
 
-    # If all dot-segments look numeric (like 0177.0.0.1), ip_address already rejected it
-    if all(part.isdigit() for part in host.split(".") if part):
-        raise ValueError("Malformed IPv4 host.")
+    # Reject non-canonical or mixed-radix IPv4 aliases (e.g. 2130706433, 0177.0.0.1, 127.0.0.0x1, 169.254.0xa9fe).
+    if (1 <= len(parts) <= 4 and all(_IPV4_NUMERIC_LABEL_RE.match(part) for part in parts)) or all(
+        part.isdigit() for part in parts
+    ):
+        raise ValueError("Non-canonical numeric IPv4 host is not permitted.")
 
     try:
         ascii_host = host.encode("idna").decode("ascii").lower()
@@ -710,3 +720,32 @@ def is_sensitive_local_host(host: str, *, allow_loopback: bool) -> bool:
         return True
 
     return False
+
+
+def validate_discord_webhook_url(url: str) -> str:
+    """Validate that `url` is a clean HTTPS Discord incoming webhook URL."""
+    if not isinstance(url, str):
+        raise ValueError("discord_webhook_url must be a valid HTTPS Discord webhook URL (value redacted)")
+    cleaned = url.strip().rstrip("/")
+    if not cleaned or any(ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F or ch.isspace() for ch in cleaned):
+        raise ValueError("discord_webhook_url must be a valid HTTPS Discord webhook URL (value redacted)")
+    try:
+        origin = parse_http_origin(cleaned, allow_userinfo=False)
+    except ValueError as exc:
+        raise ValueError(
+            "discord_webhook_url must be a valid HTTPS Discord webhook URL (value redacted)"
+        ) from exc
+
+    parsed = urlsplit(cleaned)
+    if (
+        origin.scheme != "https"
+        or origin.port != 443
+        or origin.host not in _DISCORD_WEBHOOK_HOSTS
+        or parsed.fragment
+        or ".." in (parsed.path or "").split("/")
+        or not _DISCORD_WEBHOOK_STRICT_PATH_RE.match(parsed.path or "")
+    ):
+        raise ValueError(
+            "discord_webhook_url must be a valid HTTPS Discord webhook URL (value redacted)"
+        )
+    return cleaned

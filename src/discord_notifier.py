@@ -16,7 +16,7 @@ from typing import Optional
 
 import aiohttp
 
-from src.security import redact_text
+from src.security import redact_text, strip_control_chars, validate_discord_webhook_url
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +51,12 @@ async def send_flag_notification(
         logger.debug("discord_webhook_url not configured — skipping notification")
         return
 
+    try:
+        validated_url = validate_discord_webhook_url(webhook_url)
+    except ValueError:
+        logger.warning("Discord notification skipped: invalid discord_webhook_url (value redacted)")
+        return
+
     colour  = _COLOUR_CORRECT if source == "submit" else _COLOUR_WATCH
     icon    = "🚩" if source == "submit" else "🤖"
     footer  = "CTFd CLI — ctf submit" if source == "submit" else "CTFd CLI — ctf watch daemon"
@@ -67,32 +73,50 @@ async def send_flag_notification(
         "footer": {"text": footer},
     }
 
-    payload = {"embeds": [embed]}
+    payload = {
+        "embeds": [embed],
+        "allowed_mentions": {"parse": []},
+    }
 
     try:
-        async with aiohttp.ClientSession() as session:
+        async with aiohttp.ClientSession(
+            cookie_jar=aiohttp.DummyCookieJar(),
+            trust_env=False,
+        ) as session:
             async with session.post(
-                webhook_url,
+                validated_url,
                 json=payload,
                 timeout=aiohttp.ClientTimeout(total=10),
+                allow_redirects=False,
             ) as resp:
                 if resp.status == 204:
                     logger.info(
-                        f"Discord notification sent for '{challenge_name}' "
-                        f"(source: {source})"
+                        "Discord notification sent for '%s' (source: %s)",
+                        strip_control_chars(challenge_name),
+                        source,
+                    )
+                elif resp.status in (301, 302, 303, 307, 308):
+                    logger.warning(
+                        "Discord notification aborted: unexpected redirect HTTP %s (value redacted)",
+                        resp.status,
                     )
                 else:
-                    body = await resp.text()
+                    raw_body = await resp.content.read(4096)
+                    body_text = strip_control_chars(
+                        redact_text(raw_body.decode("utf-8", errors="replace"), extra_secrets=(webhook_url, validated_url))
+                    )
                     logger.warning(
-                        f"Discord webhook returned HTTP {resp.status}: {body[:200]}"
+                        "Discord webhook returned HTTP %s: %s",
+                        resp.status,
+                        body_text[:200],
                     )
     except aiohttp.ClientError as e:
         logger.warning(
             "Discord notification failed (network): %s",
-            redact_text(str(e), extra_secrets=(webhook_url,)),
+            redact_text(str(e), extra_secrets=(webhook_url, validated_url)),
         )
     except Exception as e:
         logger.warning(
             "Discord notification failed (unexpected): %s",
-            redact_text(str(e), extra_secrets=(webhook_url,)),
+            redact_text(str(e), extra_secrets=(webhook_url, validated_url)),
         )

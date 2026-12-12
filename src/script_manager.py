@@ -5,8 +5,13 @@ Provides utility scripts for common CTF challenges.
 Generates ready-to-use Python scripts in the local workspace.
 """
 
+import errno
 import logging
+import os
+import stat
 from pathlib import Path
+
+from src.security import write_text_file_atomic
 
 logger = logging.getLogger(__name__)
 
@@ -1638,13 +1643,62 @@ Usage: python nested_extractor.py <archive_file>
 """
 import sys
 import os
-import zipfile
-import tarfile
 import shutil
+import tarfile
+import zipfile
+from pathlib import Path
+
+
+def _safe_dest_path(base_dir: Path, member_name: str) -> Path:
+    if not member_name or member_name.startswith("/") or "\\\\" in member_name:
+        raise ValueError(f"Unsafe archive member path: {member_name!r}")
+    dest = (base_dir / member_name).resolve()
+    dest.relative_to(base_dir.resolve())
+    return dest
+
+
+def _safe_extract_zip(zf: zipfile.ZipFile, base_dir: Path) -> list:
+    extracted = []
+    for info in zf.infolist():
+        mode = info.external_attr >> 16
+        if mode and (mode & 0o170000) == 0o120000:
+            raise ValueError(f"Refusing symlink in archive: {info.filename!r}")
+        dest = _safe_dest_path(base_dir, info.filename)
+        if info.is_dir():
+            dest.mkdir(parents=True, exist_ok=True)
+            continue
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with zf.open(info, "r") as src, open(dest, "wb") as dst:
+            shutil.copyfileobj(src, dst)
+        extracted.append(info.filename)
+    return extracted
+
+
+def _safe_extract_tar(tf: tarfile.TarFile, base_dir: Path) -> list:
+    extracted = []
+    for member in tf.getmembers():
+        if member.issym() or member.islnk() or member.isdev() or member.isfifo():
+            raise ValueError(f"Refusing special member in archive: {member.name!r}")
+        dest = _safe_dest_path(base_dir, member.name)
+        if member.isdir():
+            dest.mkdir(parents=True, exist_ok=True)
+            continue
+        if not member.isreg():
+            continue
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        src = tf.extractfile(member)
+        if src is None:
+            continue
+        with src, open(dest, "wb") as dst:
+            shutil.copyfileobj(src, dst)
+        extracted.append(member.name)
+    return extracted
+
 
 def extract_all(start_file):
     current_file = start_file
     iteration = 0
+    base_dir = Path.cwd()
     
     while True:
         iteration += 1
@@ -1654,12 +1708,10 @@ def extract_all(start_file):
         
         if zipfile.is_zipfile(current_file):
             with zipfile.ZipFile(current_file, 'r') as z:
-                extracted_files = z.namelist()
-                z.extractall()
+                extracted_files = _safe_extract_zip(z, base_dir)
         elif tarfile.is_tarfile(current_file):
             with tarfile.open(current_file, 'r') as t:
-                extracted_files = t.getnames()
-                t.extractall()
+                extracted_files = _safe_extract_tar(t, base_dir)
         else:
             print(f"[+] Extraction complete. Final file: {current_file}")
             break
@@ -1856,19 +1908,21 @@ if __name__ == '__main__':
     }
 }
 
-def generate_script(script_name: str, dest_dir: Path) -> Path:
+def generate_script(script_name: str, dest_dir: Path, *, force: bool = False) -> Path:
     """
     Generate a script by name in the target directory.
     
     Args:
         script_name: The name of the script to generate (e.g. 'rsa_basic').
         dest_dir: The directory where the script will be saved.
+        force: Overwrite an existing regular file when True.
         
     Returns:
         Path to the generated script file.
         
     Raises:
-        ValueError: If the script name is not found.
+        ValueError: If the script name is not found or target is a symlink/non-regular file.
+        FileExistsError: If the target file exists and force is False.
     """
     # Search for the script across all categories
     script_content = None
@@ -1879,11 +1933,31 @@ def generate_script(script_name: str, dest_dir: Path) -> Path:
             
     if script_content is None:
         raise ValueError(f"Script '{script_name}' not found.")
-        
+
+    dest_dir = Path(dest_dir)
     file_path = dest_dir / f"{script_name}.py"
-    
-    with open(file_path, "w", encoding="utf-8") as f:
-        f.write(script_content)
+
+    if os.path.lexists(file_path):
+        st = os.lstat(file_path)
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"Refusing to overwrite symlink target: {file_path}")
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing to overwrite non-regular file: {file_path}")
+        if not force:
+            raise FileExistsError(
+                f"Refusing to overwrite existing file '{file_path}'. Pass force=True / --force to overwrite."
+            )
+        write_text_file_atomic(file_path, script_content, mode=0o755)
+    else:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(file_path, flags, 0o755)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ValueError(f"Refusing to write symlink target: {file_path}") from exc
+            raise
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(script_content)
         
     # Make executable on Unix-like systems
     try:

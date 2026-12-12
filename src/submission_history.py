@@ -30,7 +30,7 @@ from typing import Any, Dict, List, Optional
 
 from rich.table import Table
 
-from src.ui_renderer import console, render_info
+from src.ui_renderer import _safe_markup_text, console, render_info
 
 logger = logging.getLogger(__name__)
 
@@ -190,12 +190,12 @@ def render_submission_history(
         render_info(
             "No Submission History",
             f"No local attempts found for challenge #{challenge_id}.\n"
-            "[dim]Submissions are logged automatically when you run "
-            "'ctf submit' or 'ctf watch'.[/dim]",
+            "Submissions are logged automatically when you run "
+            "'ctf submit' or 'ctf watch'.",
         )
         return
 
-    title_name = f" — {challenge_name}" if challenge_name else ""
+    title_name = f" — {_safe_markup_text(challenge_name)}" if challenge_name else ""
     table = Table(
         title=f"[bold cyan]📋 Submission History  #{challenge_id}{title_name}[/bold cyan]",
         border_style="bright_black",
@@ -224,11 +224,11 @@ def render_submission_history(
 
         table.add_row(
             str(idx),
-            _RESULT_STYLE.get(result, f"[dim]{result}[/dim]"),
-            flag_display,
-            _SOURCE_STYLE.get(source, source),
-            submitted,
-            message[:60],
+            _RESULT_STYLE.get(result, f"[dim]{_safe_markup_text(result)}[/dim]"),
+            _safe_markup_text(flag_display),
+            _SOURCE_STYLE.get(source, _safe_markup_text(source)),
+            _safe_markup_text(submitted),
+            _safe_markup_text(message[:60]),
         )
 
     console.print(table)
