@@ -174,17 +174,7 @@ def test_def006_root_no_args_prints_single_banner(cli_runner: CliRunner) -> None
     assert strip_ansi(res.output).count("CSC - CtfShitCli") == 1
 
 
-@pytest.mark.known_defect
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "DEF-007: add_challenge overwrites .challenge.json unconditionally, resetting solved=True "
-        "and flag on re-scaffold (e.g. during ctf pull --all). "
-        "Intended: preserve existing solved=True and flag when metadata already exists. "
-        "Remediation: Phase 3. Removal: unmark xfail when add_challenge merges existing metadata."
-    ),
-)
+@pytest.mark.unit
 def test_def007_add_challenge_preserves_existing_solved_state(temp_workspace: Path) -> None:
     chal_dir = add_challenge("web/persist", challenge_id=9, points=100, workspace_root=temp_workspace)["root"]
     update_challenge_meta(chal_dir, solved=True, flag="flag{keep_me}")

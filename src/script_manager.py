@@ -5,13 +5,12 @@ Provides utility scripts for common CTF challenges.
 Generates ready-to-use Python scripts in the local workspace.
 """
 
-import errno
 import logging
 import os
 import stat
 from pathlib import Path
 
-from src.security import write_text_file_atomic
+from src.security import write_text_file_atomic, write_text_file_exclusive
 
 logger = logging.getLogger(__name__)
 
@@ -1947,23 +1946,19 @@ def generate_script(script_name: str, dest_dir: Path, *, force: bool = False) ->
             raise FileExistsError(
                 f"Refusing to overwrite existing file '{file_path}'. Pass force=True / --force to overwrite."
             )
-        write_text_file_atomic(file_path, script_content, mode=0o755)
+        write_text_file_atomic(file_path, script_content, mode=0o755, preserve_existing_mode=False)
     else:
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        if not write_text_file_exclusive(file_path, script_content, mode=0o755, preserve_existing_mode=False):
+            raise FileExistsError(
+                f"Refusing to overwrite existing file '{file_path}'. Pass force=True / --force to overwrite."
+            )
+
+    # Ensure executable on Unix-like systems when fchmod was unavailable
+    if not hasattr(os, "fchmod"):
         try:
-            fd = os.open(file_path, flags, 0o755)
-        except OSError as exc:
-            if exc.errno == errno.ELOOP:
-                raise ValueError(f"Refusing to write symlink target: {file_path}") from exc
-            raise
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(script_content)
-        
-    # Make executable on Unix-like systems
-    try:
-        file_path.chmod(0o755)
-    except Exception as e:
-        logger.warning(f"Could not make script executable: {e}")
+            file_path.chmod(0o755)
+        except Exception as e:
+            logger.warning(f"Could not make script executable: {e}")
         
     return file_path
 

@@ -682,11 +682,47 @@ def prepare_analysis_manifest(
     visited_entries = 0
     limit_stop_reason: Optional[str] = None
 
-    def _record_exclusion(rel_path: str, category: str, reason: str) -> None:
+    def _redact_excluded_path(rel_path: str) -> str:
         safe_rel = _safe_utf8_display_path(rel_path) or rel_path
+        spans: List[Tuple[int, int]] = []
+        for secret in secrets_list:
+            start = 0
+            while True:
+                idx = safe_rel.find(secret, start)
+                if idx == -1:
+                    break
+                spans.append((idx, idx + len(secret)))
+                start = idx + 1
         if flag_regex is not None:
-            safe_rel = flag_regex.sub("[REDACTED]", safe_rel)
-        safe_rel = redact_text(safe_rel, extra_secrets=secrets_list)
+            for match in flag_regex.finditer(safe_rel):
+                if match.end() > match.start():
+                    spans.append((match.start(), match.end()))
+
+        if spans:
+            spans.sort(key=lambda item: (item[0], item[1]))
+            merged_spans: List[Tuple[int, int]] = [spans[0]]
+            for s, e in spans[1:]:
+                prev_s, prev_e = merged_spans[-1]
+                if s <= prev_e:
+                    merged_spans[-1] = (prev_s, max(prev_e, e))
+                else:
+                    merged_spans.append((s, e))
+
+            parts_out: List[str] = []
+            cursor = 0
+            for s, e in merged_spans:
+                if s > cursor:
+                    parts_out.append(safe_rel[cursor:s])
+                parts_out.append("[REDACTED]")
+                cursor = e
+            if cursor < len(safe_rel):
+                parts_out.append(safe_rel[cursor:])
+            safe_rel = "".join(parts_out)
+
+        return redact_text(safe_rel, extra_secrets=secrets_list)
+
+    def _record_exclusion(rel_path: str, category: str, reason: str) -> None:
+        safe_rel = _redact_excluded_path(rel_path)
         excluded_counts[category] = excluded_counts.get(category, 0) + 1
         if len(excluded_records) < active_limits.max_manifest_excluded_records:
             excluded_records.append(

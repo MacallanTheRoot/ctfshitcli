@@ -316,9 +316,11 @@ def load_from_workspace(config_path: Path) -> ConfigManager:
         )
 
     try:
-        raw = read_safe_json_file(config_path)
+        raw = read_safe_json_file(config_path, max_bytes=1 * 1024 * 1024)
     except json.JSONDecodeError as e:
         raise ValueError(f"Malformed .ctf_config.json: {e}") from e
+    if not isinstance(raw, dict):
+        raise ValueError("Invalid .ctf_config.json: expected JSON object.")
 
     try:
         config = CTFdConfig(

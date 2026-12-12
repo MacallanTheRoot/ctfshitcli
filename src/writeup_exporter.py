@@ -18,9 +18,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
+from src.security import read_safe_json_file, redact_text, write_text_file_safe_atomic
+
 logger = logging.getLogger(__name__)
 
 CHALLENGE_META_FILENAME = ".challenge.json"
+MAX_META_JSON_BYTES = 1 * 1024 * 1024
 
 
 def _read_file_safe(path: Path) -> str:
@@ -54,9 +57,10 @@ def export_writeups(workspace_root: Path, output_file: Path) -> Tuple[bool, int,
 
     for meta_file in workspace_root.rglob(CHALLENGE_META_FILENAME):
         try:
-            with open(meta_file, "r", encoding="utf-8") as f:
-                meta = json.load(f)
-        except (json.JSONDecodeError, OSError) as e:
+            meta = read_safe_json_file(meta_file, max_bytes=MAX_META_JSON_BYTES)
+            if not isinstance(meta, dict):
+                continue
+        except (json.JSONDecodeError, OSError, ValueError) as e:
             logger.warning(f"Could not read metadata {meta_file}: {e}")
             continue
 
@@ -134,13 +138,13 @@ def export_writeups(workspace_root: Path, output_file: Path) -> Tuple[bool, int,
             lines.append("---\n")
             total_exported += 1
 
-    # 4. Write to output file
+    # 4. Write to output file atomically
+    rendered = "\n".join(lines)
     try:
         output_file.parent.mkdir(parents=True, exist_ok=True)
-        with open(output_file, "w", encoding="utf-8") as f:
-            f.write("\n".join(lines))
+        write_text_file_safe_atomic(output_file, rendered, preserve_existing_mode=True)
         logger.info(f"Successfully exported {total_exported} writeups to {output_file}")
         return True, total_exported, dict(stats)
-    except OSError as e:
-        logger.error(f"Failed to write export file to {output_file}: {e}")
-        return False, total_exported, dict(stats)
+    except (OSError, ValueError) as e:
+        logger.error("Failed to write export file to %s: %s", output_file, redact_text(str(e)))
+        return False, 0, {}

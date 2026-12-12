@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional, Sequence, Union
 from urllib.parse import urlsplit
 
 from rich.columns import Columns
-from rich.console import Console
+from rich.console import Console, Group
 from rich.markup import escape
 from rich.panel import Panel
 from rich.rule import Rule
@@ -413,22 +413,15 @@ def render_workspace_init(
     ch = tree.add("[bright_black]<category>/[/bright_black]")
     ch.add("[bright_black]<challenge>/[/bright_black]")
 
-    # Capture the Tree as a string so it renders inside the Panel
-    _cap_console = Console(highlight=False, width=60)
-    with _cap_console.capture() as cap:
-        _cap_console.print(tree)
-    tree_str = cap.get().rstrip()
-
-    content = (
+    header = Text.from_markup(
         f"[bold]CTF:[/bold]      [cyan]{_safe_markup_text(ctf_name)}[/cyan]\n"
         f"[bold]Platform:[/bold] {_format_safe_url_markup(ctf_url)}\n"
-        f"[bold]Path:[/bold]     {_safe_markup_text(workspace_path)}\n\n"
-        f"{tree_str}"
+        f"[bold]Path:[/bold]     {_safe_markup_text(workspace_path)}\n"
     )
 
     console.print(
         Panel(
-            content,
+            Group(header, tree),
             title="[bold green]✔  Workspace Initialized[/bold green]",
             style="green",
             expand=False,
@@ -464,15 +457,9 @@ def render_challenge_added(
         if key in created_files:
             branch.add(f"{styled}  [dim]← {desc}[/dim]")
 
-    # Capture the Tree as a string so it renders inside the Panel
-    _cap_console = Console(highlight=False, width=60)
-    with _cap_console.capture() as cap:
-        _cap_console.print(tree)
-    tree_str = cap.get().rstrip()
-
     console.print(
         Panel(
-            tree_str,
+            tree,
             title="[bold green]✔  Challenge Directory Created[/bold green]",
             style="green",
             expand=False,

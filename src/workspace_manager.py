@@ -19,9 +19,11 @@ from pathlib import Path
 from typing import Optional
 
 from src.security import (
+    directory_write_lock,
     ensure_contained_path,
     ensure_safe_workspace_subdirs,
     is_sensitive_config_key,
+    read_safe_json_at_fd,
     read_safe_json_file,
     redact_value,
     sanitize_url,
@@ -30,6 +32,7 @@ from src.security import (
     write_regular_file_at_fd,
     write_secure_json_file,
     write_text_file_atomic,
+    write_text_file_exclusive,
 )
 
 logger = logging.getLogger(__name__)
@@ -41,6 +44,8 @@ CHALLENGE_META_FILENAME = ".challenge.json"
 DEFAULT_NOTES_DIR = "notes"
 DEFAULT_FLAGS_CSV = "flags.csv"
 FLAGS_CSV_HEADER = "challenge_id,flag,category,name\n"
+MAX_CONFIG_JSON_BYTES = 1 * 1024 * 1024
+MAX_META_JSON_BYTES = 1 * 1024 * 1024
 
 
 # ─── Templates ────────────────────────────────────────────────────────────────
@@ -339,7 +344,9 @@ def load_workspace_config(workspace_root: Optional[Path] = None) -> dict:
 
     config_path = root / WORKSPACE_CONFIG_FILENAME
     try:
-        data = read_safe_json_file(config_path)
+        data = read_safe_json_file(config_path, max_bytes=MAX_CONFIG_JSON_BYTES)
+        if not isinstance(data, dict):
+            raise ValueError(f"Invalid {WORKSPACE_CONFIG_FILENAME}: expected JSON object.")
         logger.debug(f"Loaded workspace config from {config_path}")
         return data
     except json.JSONDecodeError as e:
@@ -358,7 +365,10 @@ def detect_challenge_context(start: Optional[Path] = None) -> Optional[dict]:
     meta_file = current / CHALLENGE_META_FILENAME
     if os.path.lexists(meta_file):
         try:
-            data = read_safe_json_file(meta_file)
+            data = read_safe_json_file(meta_file, max_bytes=MAX_META_JSON_BYTES)
+            if not isinstance(data, dict):
+                logger.warning(f"Invalid {CHALLENGE_META_FILENAME}: expected JSON object.")
+                return None
             logger.debug(f"Detected challenge context: {data}")
             return data
         except (json.JSONDecodeError, OSError, ValueError) as e:
@@ -477,17 +487,14 @@ def init_workspace(
             finally:
                 os.close(notes_fd)
         else:
-            if not os.path.lexists(flags_csv):
-                with open(flags_csv, "w", encoding="utf-8") as f:
-                    f.write(FLAGS_CSV_HEADER)
+            if write_text_file_exclusive(flags_csv, FLAGS_CSV_HEADER):
                 created_flags = True
                 logger.info(f"Created flags.csv: {flags_csv}")
 
             if not os.path.lexists(notes_dir):
                 notes_dir.mkdir()
                 created_notes_dir = True
-            if not os.path.lexists(gitkeep):
-                gitkeep.touch()
+            if write_text_file_exclusive(gitkeep, ""):
                 created_gitkeep = True
             logger.info(f"Created notes directory: {notes_dir}")
 
@@ -516,6 +523,98 @@ def init_workspace(
 
 # ─── Challenge Scaffolding ───────────────────────────────────────────────────
 
+def _validate_optional_int(value: Optional[int], field_name: str) -> Optional[int]:
+    """Validate an optional integer argument, rejecting booleans."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{field_name} must be an integer, got: {value!r}")
+    return value
+
+
+def _merge_challenge_metadata(
+    existing: Optional[dict],
+    *,
+    challenge_id: Optional[int],
+    name: str,
+    category: str,
+    points: Optional[int],
+    challenge_dir: Path,
+) -> dict:
+    """
+    Merge existing local challenge metadata with incoming scaffold/remote fields.
+
+    Preserves local solved state, stored flag, creation timestamp, and unknown
+    extension fields while failing closed on ID conflicts or invalid existing IDs.
+    """
+    validated_id = _validate_optional_int(challenge_id, "challenge_id")
+    validated_points = _validate_optional_int(points, "points")
+
+    if existing is None:
+        return {
+            "id": validated_id,
+            "name": name,
+            "category": category,
+            "points": validated_points,
+            "solved": False,
+            "flag": None,
+            "created_at": datetime.now().isoformat(),
+        }
+
+    merged = dict(existing)
+
+    existing_id = existing.get("id")
+    if existing_id is not None:
+        if isinstance(existing_id, bool) or not isinstance(existing_id, int):
+            raise ValueError(
+                f"Ambiguous or invalid challenge 'id' in {CHALLENGE_META_FILENAME} at {challenge_dir}; "
+                "refusing to overwrite metadata."
+            )
+        if validated_id is not None and validated_id != existing_id:
+            raise ValueError(
+                f"Challenge ID conflict in {challenge_dir}: existing id={existing_id} "
+                f"does not match requested id={validated_id}. Refusing to overwrite metadata."
+            )
+        merged["id"] = existing_id
+    else:
+        merged["id"] = validated_id
+
+    existing_name = existing.get("name")
+    if isinstance(existing_name, str) and existing_name.strip():
+        merged["name"] = existing_name
+    else:
+        merged["name"] = name
+
+    existing_category = existing.get("category")
+    if isinstance(existing_category, str) and existing_category.strip():
+        merged["category"] = existing_category
+    else:
+        merged["category"] = category
+
+    if validated_points is not None:
+        merged["points"] = validated_points
+    elif "points" not in merged:
+        merged["points"] = None
+
+    if "solved" in existing:
+        merged["solved"] = existing["solved"]
+    else:
+        merged["solved"] = False
+
+    if "flag" in existing:
+        merged["flag"] = existing["flag"]
+    else:
+        merged["flag"] = None
+
+    existing_created = existing.get("created_at")
+    if isinstance(existing_created, str) and existing_created.strip():
+        merged["created_at"] = existing_created
+    else:
+        merged["created_at"] = datetime.now().isoformat()
+
+    return merged
+
+
 def add_challenge(
     challenge_path: str,
     challenge_id: Optional[int] = None,
@@ -538,9 +637,12 @@ def add_challenge(
         Dict with created paths: {root, readme, solve_py, notes_txt, meta}.
 
     Raises:
-        ValueError: If challenge_path format is invalid.
+        ValueError: If challenge_path format or metadata state is invalid.
         FileNotFoundError: If workspace root not found.
     """
+    validated_id = _validate_optional_int(challenge_id, "challenge_id")
+    validated_points = _validate_optional_int(points, "points")
+
     # Parse and validate path before touching the filesystem
     parts = validate_challenge_path_parts(challenge_path)
     category = parts[0]
@@ -577,48 +679,97 @@ def add_challenge(
                     raise ValueError(f"Refusing to write unsafe file target: {fpath}")
 
     challenge_txt_content = description if description else "<!-- Soru açıklaması buraya gelecek -->\n"
-    meta_data = {
-        "id": challenge_id,
-        "name": name_slug,
-        "category": category,
-        "points": points,
-        "solved": False,
-        "flag": None,
-        "created_at": datetime.now().isoformat(),
-    }
-    meta_payload = json.dumps(meta_data, indent=2)
 
     if supports_dir_fd():
         challenge_dir, leaf_fd = ensure_safe_workspace_subdirs(root_resolved, parts)
         try:
-            created = {"root": challenge_dir}
-            challenge_txt_path = challenge_dir / "challenge.txt"
-            if write_regular_file_at_fd(leaf_fd, "challenge.txt", challenge_txt_content, exclusive=True):
-                created["challenge_txt"] = challenge_txt_path
-                logger.info(f"Created challenge.txt: {challenge_txt_path}")
+            with directory_write_lock(challenge_dir, dir_fd=leaf_fd):
+                try:
+                    existing_meta = read_safe_json_at_fd(
+                        leaf_fd,
+                        CHALLENGE_META_FILENAME,
+                        max_bytes=MAX_META_JSON_BYTES,
+                    )
+                except FileNotFoundError:
+                    existing_meta = None
+                except json.JSONDecodeError as exc:
+                    raise ValueError(
+                        f"Malformed {CHALLENGE_META_FILENAME} in {challenge_dir}: "
+                        "refusing to overwrite existing metadata."
+                    ) from exc
 
-            meta_path = challenge_dir / CHALLENGE_META_FILENAME
-            write_regular_file_at_fd(leaf_fd, CHALLENGE_META_FILENAME, meta_payload, exclusive=False)
-            created["meta"] = meta_path
-            logger.info(f"Created .challenge.json: {meta_path}")
+                if existing_meta is not None and not isinstance(existing_meta, dict):
+                    raise ValueError(
+                        f"Invalid {CHALLENGE_META_FILENAME} in {challenge_dir}: expected JSON object."
+                    )
+
+                meta_data = _merge_challenge_metadata(
+                    existing_meta,
+                    challenge_id=validated_id,
+                    name=name_slug,
+                    category=category,
+                    points=validated_points,
+                    challenge_dir=challenge_dir,
+                )
+                meta_payload = json.dumps(meta_data, indent=2)
+
+                created = {"root": challenge_dir}
+                challenge_txt_path = challenge_dir / "challenge.txt"
+                if write_regular_file_at_fd(leaf_fd, "challenge.txt", challenge_txt_content, exclusive=True):
+                    created["challenge_txt"] = challenge_txt_path
+                    logger.info(f"Created challenge.txt: {challenge_txt_path}")
+
+                meta_path = challenge_dir / CHALLENGE_META_FILENAME
+                write_regular_file_at_fd(
+                    leaf_fd,
+                    CHALLENGE_META_FILENAME,
+                    meta_payload,
+                    exclusive=False,
+                    preserve_existing_mode=True,
+                )
+                created["meta"] = meta_path
+                logger.info(f"Saved {CHALLENGE_META_FILENAME}: {meta_path}")
         finally:
             os.close(leaf_fd)
     else:
         intended_dir.mkdir(parents=True, exist_ok=True)
         challenge_dir = ensure_contained_path(root_resolved, intended_dir, allow_equal=False)
-        created = {"root": challenge_dir}
+        with directory_write_lock(challenge_dir):
+            meta_path = challenge_dir / CHALLENGE_META_FILENAME
+            try:
+                existing_meta = read_safe_json_file(meta_path, max_bytes=MAX_META_JSON_BYTES)
+            except FileNotFoundError:
+                existing_meta = None
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    f"Malformed {CHALLENGE_META_FILENAME} in {challenge_dir}: "
+                    "refusing to overwrite existing metadata."
+                ) from exc
 
-        challenge_txt_path = challenge_dir / "challenge.txt"
-        if not os.path.lexists(challenge_txt_path):
-            with open(challenge_txt_path, "w", encoding="utf-8") as f:
-                f.write(challenge_txt_content)
-            created["challenge_txt"] = challenge_txt_path
-            logger.info(f"Created challenge.txt: {challenge_txt_path}")
+            if existing_meta is not None and not isinstance(existing_meta, dict):
+                raise ValueError(
+                    f"Invalid {CHALLENGE_META_FILENAME} in {challenge_dir}: expected JSON object."
+                )
 
-        meta_path = challenge_dir / CHALLENGE_META_FILENAME
-        write_text_file_atomic(meta_path, meta_payload, mode=0o644)
-        created["meta"] = meta_path
-        logger.info(f"Created .challenge.json: {meta_path}")
+            meta_data = _merge_challenge_metadata(
+                existing_meta,
+                challenge_id=validated_id,
+                name=name_slug,
+                category=category,
+                points=validated_points,
+                challenge_dir=challenge_dir,
+            )
+            meta_payload = json.dumps(meta_data, indent=2)
+
+            created = {"root": challenge_dir}
+            challenge_txt_path = challenge_dir / "challenge.txt"
+            if write_text_file_exclusive(challenge_txt_path, challenge_txt_content):
+                created["challenge_txt"] = challenge_txt_path
+                logger.info(f"Created challenge.txt: {challenge_txt_path}")
+
+            write_text_file_atomic(meta_path, meta_payload, preserve_existing_mode=True)
+            created["meta"] = meta_path
+            logger.info(f"Saved {CHALLENGE_META_FILENAME}: {meta_path}")
 
     return created
 
@@ -640,20 +791,47 @@ def update_challenge_meta(
         logger.warning(f"No .challenge.json found at {cdir}")
         return
 
-    data = read_safe_json_file(meta_path)
-    data.update(kwargs)
-
     if supports_dir_fd():
         o_dir = getattr(os, "O_DIRECTORY")
         o_nofollow = getattr(os, "O_NOFOLLOW")
         dir_fd = os.open(cdir, os.O_RDONLY | o_dir | o_nofollow)
         try:
-            write_regular_file_at_fd(dir_fd, CHALLENGE_META_FILENAME, json.dumps(data, indent=2), exclusive=False)
+            with directory_write_lock(cdir, dir_fd=dir_fd):
+                try:
+                    data = read_safe_json_at_fd(dir_fd, CHALLENGE_META_FILENAME, max_bytes=MAX_META_JSON_BYTES)
+                except FileNotFoundError:
+                    logger.warning(f"No .challenge.json found at {cdir}")
+                    return
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"Malformed {CHALLENGE_META_FILENAME}: {exc}") from exc
+                if not isinstance(data, dict):
+                    raise ValueError(f"Invalid {CHALLENGE_META_FILENAME}: expected JSON object.")
+                data.update(kwargs)
+                payload = json.dumps(data, indent=2)
+                write_regular_file_at_fd(
+                    dir_fd,
+                    CHALLENGE_META_FILENAME,
+                    payload,
+                    exclusive=False,
+                    preserve_existing_mode=True,
+                )
         finally:
             os.close(dir_fd)
     else:
-        write_text_file_atomic(meta_path, json.dumps(data, indent=2), mode=0o644)
-    logger.debug(f"Updated .challenge.json: {kwargs}")
+        with directory_write_lock(cdir):
+            try:
+                data = read_safe_json_file(meta_path, max_bytes=MAX_META_JSON_BYTES)
+            except FileNotFoundError:
+                logger.warning(f"No .challenge.json found at {cdir}")
+                return
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Malformed {CHALLENGE_META_FILENAME}: {exc}") from exc
+            if not isinstance(data, dict):
+                raise ValueError(f"Invalid {CHALLENGE_META_FILENAME}: expected JSON object.")
+            data.update(kwargs)
+            payload = json.dumps(data, indent=2)
+            write_text_file_atomic(meta_path, payload, preserve_existing_mode=True)
+    logger.debug(f"Updated .challenge.json fields: {sorted(kwargs.keys())}")
 
 
 # ─── Workspace Config Update ──────────────────────────────────────────────────
@@ -739,12 +917,18 @@ def update_workspace_config(
         raise FileNotFoundError(f"{WORKSPACE_CONFIG_FILENAME} not found at {root}")
 
     # Read → patch → write (rejects symlinks/non-regular files, enforces 0o600)
-    data = read_safe_json_file(config_path)
+    with directory_write_lock(root):
+        try:
+            data = read_safe_json_file(config_path, max_bytes=MAX_CONFIG_JSON_BYTES)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Malformed {WORKSPACE_CONFIG_FILENAME}: {exc}") from exc
+        if not isinstance(data, dict):
+            raise ValueError(f"Invalid {WORKSPACE_CONFIG_FILENAME}: expected JSON object.")
 
-    old_value = data.get(canonical, "<not set>")
-    data[canonical] = coerced
+        old_value = data.get(canonical, "<not set>")
+        data[canonical] = coerced
 
-    write_secure_json_file(config_path, data, mode=0o600)
+        write_secure_json_file(config_path, data, mode=0o600)
 
     if is_sensitive_config_key(canonical):
         logged_new = redact_value(coerced, empty_placeholder="<empty>")

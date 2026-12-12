@@ -24,17 +24,29 @@ Schema per attempt:
 
 import json
 import logging
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from rich.table import Table
 
+from src.security import (
+    directory_write_lock,
+    read_safe_json_at_fd,
+    read_safe_json_file,
+    redact_text,
+    supports_dir_fd,
+    write_regular_file_at_fd,
+    write_text_file_atomic,
+)
 from src.ui_renderer import _safe_markup_text, console, render_info
 
 logger = logging.getLogger(__name__)
 
 ATTEMPTS_FILENAME = "attempts.json"
+MAX_ATTEMPTS_JSON_BYTES = 10 * 1024 * 1024
+MAX_META_JSON_BYTES = 1 * 1024 * 1024
 
 
 # ── Write ─────────────────────────────────────────────────────────────────────
@@ -47,38 +59,22 @@ def log_attempt(
     result: str,
     message: str,
     source: str = "submit",
-) -> None:
+) -> bool:
     """
     Append a submission attempt to <challenge_dir>/attempts.json.
 
-    Creates the file if it doesn't exist.
+    Creates the file if it doesn't exist. Refuses symlinks, special files,
+    hardlink in-place writes, and malformed/non-list JSON without overwriting
+    existing data.
 
-    Args:
-        challenge_dir:   Challenge directory path (contains .challenge.json).
-        challenge_id:    CTFd challenge ID.
-        challenge_name:  Human-readable challenge name.
-        flag:            Flag string that was submitted.
-        result:          CTFd status string: "correct", "incorrect",
-                         "already_solved", or "error".
-        message:         Human-readable result message from CTFd.
-        source:          "submit" (manual) or "watch" (auto-daemon).
+    Returns:
+        True if the attempt was atomically persisted, False otherwise.
     """
-    attempts_path = Path(challenge_dir) / ATTEMPTS_FILENAME
+    chal_dir = Path(challenge_dir)
+    if not chal_dir.is_dir():
+        logger.error("Could not write %s: directory does not exist: %s", ATTEMPTS_FILENAME, chal_dir)
+        return False
 
-    # Load existing attempts (or start fresh)
-    attempts: List[Dict[str, Any]] = []
-    if attempts_path.exists():
-        try:
-            with open(attempts_path, "r", encoding="utf-8") as f:
-                attempts = json.load(f)
-            if not isinstance(attempts, list):
-                logger.warning(f"Unexpected format in {attempts_path}, resetting")
-                attempts = []
-        except (json.JSONDecodeError, OSError) as e:
-            logger.warning(f"Could not read {attempts_path}: {e} — starting fresh")
-            attempts = []
-
-    # Build new entry
     entry: Dict[str, Any] = {
         "challenge_id":   challenge_id,
         "challenge_name": challenge_name,
@@ -88,16 +84,57 @@ def log_attempt(
         "source":         source,
         "submitted_at":   datetime.now(timezone.utc).astimezone().isoformat(),
     }
-    attempts.append(entry)
+
+    attempts_path = chal_dir / ATTEMPTS_FILENAME
 
     try:
-        with open(attempts_path, "w", encoding="utf-8") as f:
-            json.dump(attempts, f, indent=2, ensure_ascii=False)
-        logger.debug(
-            f"Logged attempt for #{challenge_id} ({result}) → {attempts_path}"
-        )
-    except OSError as e:
-        logger.error(f"Could not write {attempts_path}: {e}")
+        if supports_dir_fd():
+            o_dir = getattr(os, "O_DIRECTORY")
+            o_nofollow = getattr(os, "O_NOFOLLOW")
+            dir_fd = os.open(chal_dir.resolve(), os.O_RDONLY | o_dir | o_nofollow)
+            try:
+                with directory_write_lock(chal_dir, dir_fd=dir_fd):
+                    try:
+                        attempts = read_safe_json_at_fd(dir_fd, ATTEMPTS_FILENAME, max_bytes=MAX_ATTEMPTS_JSON_BYTES)
+                    except FileNotFoundError:
+                        attempts = []
+                    if not isinstance(attempts, list):
+                        logger.error("Refusing to overwrite non-list %s in %s", ATTEMPTS_FILENAME, chal_dir)
+                        return False
+                    attempts.append(entry)
+                    payload = json.dumps(attempts, indent=2, ensure_ascii=False)
+                    write_regular_file_at_fd(
+                        dir_fd,
+                        ATTEMPTS_FILENAME,
+                        payload,
+                        exclusive=False,
+                        mode=0o600,
+                        preserve_existing_mode=False,
+                    )
+            finally:
+                os.close(dir_fd)
+        else:
+            with directory_write_lock(chal_dir):
+                try:
+                    attempts = read_safe_json_file(attempts_path, max_bytes=MAX_ATTEMPTS_JSON_BYTES)
+                except FileNotFoundError:
+                    attempts = []
+                if not isinstance(attempts, list):
+                    logger.error("Refusing to overwrite non-list %s in %s", ATTEMPTS_FILENAME, chal_dir)
+                    return False
+                attempts.append(entry)
+                payload = json.dumps(attempts, indent=2, ensure_ascii=False)
+                write_text_file_atomic(
+                    attempts_path,
+                    payload,
+                    mode=0o600,
+                    preserve_existing_mode=False,
+                )
+        logger.debug("Logged attempt for #%s (%s) -> %s", challenge_id, result, attempts_path)
+        return True
+    except (json.JSONDecodeError, OSError, ValueError, TypeError) as exc:
+        logger.error("Could not persist %s: %s", attempts_path, redact_text(str(exc)))
+        return False
 
 
 # ── Read ──────────────────────────────────────────────────────────────────────
@@ -113,18 +150,17 @@ def load_attempts(challenge_dir: Path) -> List[Dict[str, Any]]:
         List of attempt dicts (oldest first). Empty list if no history.
     """
     attempts_path = Path(challenge_dir) / ATTEMPTS_FILENAME
-    if not attempts_path.exists():
+    if not os.path.lexists(attempts_path):
         return []
 
     try:
-        with open(attempts_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        data = read_safe_json_file(attempts_path, max_bytes=MAX_ATTEMPTS_JSON_BYTES)
         if isinstance(data, list):
             return data
         logger.warning(f"Unexpected format in {attempts_path}")
         return []
-    except (json.JSONDecodeError, OSError) as e:
-        logger.error(f"Could not read {attempts_path}: {e}")
+    except (json.JSONDecodeError, OSError, ValueError) as e:
+        logger.error("Could not read %s: %s", attempts_path, redact_text(str(e)))
         return []
 
 
@@ -147,13 +183,17 @@ def find_attempts_for_challenge(
     workspace_root = Path(workspace_root)
     for meta_file in workspace_root.rglob(".challenge.json"):
         try:
-            with open(meta_file, "r", encoding="utf-8") as f:
-                meta = json.load(f)
-            if int(meta.get("id", -1)) == challenge_id:
+            meta = read_safe_json_file(meta_file, max_bytes=MAX_META_JSON_BYTES)
+            if not isinstance(meta, dict):
+                continue
+            raw_id = meta.get("id", -1)
+            if isinstance(raw_id, bool):
+                continue
+            if int(raw_id) == challenge_id:
                 challenge_dir = meta_file.parent
                 attempts      = load_attempts(challenge_dir)
                 return challenge_dir, attempts
-        except (json.JSONDecodeError, OSError, ValueError):
+        except (json.JSONDecodeError, OSError, ValueError, TypeError):
             continue
     return None
 
