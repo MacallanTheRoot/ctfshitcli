@@ -268,11 +268,11 @@ def load_attempts(challenge_dir: Path) -> List[Dict[str, Any]]:
     return res.attempts if res.status == "ok" else []
 
 
-def _iter_bounded_challenge_meta_files(workspace_root: Path) -> List[Path]:
-    """Bounded iterative scandir walk for .challenge.json files, skipping symlinks and hidden dirs."""
+def _iter_bounded_challenge_meta_files(workspace_root: Path) -> Tuple[List[Path], bool]:
+    """Bounded incremental scandir walk for .challenge.json files, skipping symlinks and hidden dirs."""
     found: List[Path] = []
     if not workspace_root.is_dir():
-        return found
+        return found, False
 
     stack: List[Tuple[Path, int]] = [(workspace_root, 0)]
     visited_entries = 0
@@ -283,33 +283,31 @@ def _iter_bounded_challenge_meta_files(workspace_root: Path) -> List[Path]:
             continue
         try:
             with os.scandir(current_dir) as it:
-                entries = sorted(it, key=lambda e: e.name)
+                for entry in it:
+                    visited_entries += 1
+                    if visited_entries > MAX_HISTORY_LOOKUP_ENTRIES:
+                        logger.warning(
+                            "Stopped workspace history lookup after visiting %d entries",
+                            MAX_HISTORY_LOOKUP_ENTRIES,
+                        )
+                        return found, True
+
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.name == ".challenge.json" and entry.is_file(follow_symlinks=False):
+                            found.append(Path(entry.path))
+                        elif entry.is_dir(follow_symlinks=False):
+                            if entry.name.startswith("."):
+                                continue
+                            if depth + 1 <= MAX_HISTORY_LOOKUP_DEPTH:
+                                stack.append((Path(entry.path), depth + 1))
+                    except OSError:
+                        continue
         except OSError:
             continue
 
-        for entry in entries:
-            visited_entries += 1
-            if visited_entries > MAX_HISTORY_LOOKUP_ENTRIES:
-                logger.warning(
-                    "Stopped workspace history lookup after visiting %d entries",
-                    MAX_HISTORY_LOOKUP_ENTRIES,
-                )
-                return found
-
-            try:
-                if entry.is_symlink():
-                    continue
-                if entry.name == ".challenge.json" and entry.is_file(follow_symlinks=False):
-                    found.append(Path(entry.path))
-                elif entry.is_dir(follow_symlinks=False):
-                    if entry.name.startswith("."):
-                        continue
-                    if depth + 1 <= MAX_HISTORY_LOOKUP_DEPTH:
-                        stack.append((Path(entry.path), depth + 1))
-            except OSError:
-                continue
-
-    return found
+    return found, False
 
 
 def find_attempts_result_for_challenge(
@@ -319,7 +317,8 @@ def find_attempts_result_for_challenge(
     Search the workspace tree (bounded) for a challenge's attempts.json and load status.
     """
     root = Path(workspace_root)
-    for meta_file in _iter_bounded_challenge_meta_files(root):
+    meta_files, truncated = _iter_bounded_challenge_meta_files(root)
+    for meta_file in meta_files:
         try:
             meta = read_safe_json_file(meta_file, max_bytes=MAX_META_JSON_BYTES)
             if not isinstance(meta, dict):
@@ -333,6 +332,16 @@ def find_attempts_result_for_challenge(
                 return challenge_dir, load_res
         except (json.JSONDecodeError, OSError, ValueError, TypeError):
             continue
+    if truncated:
+        return root, HistoryLoadResult(
+            attempts=[],
+            status="error",
+            error=(
+                f"Workspace history search exceeded entry limit ({MAX_HISTORY_LOOKUP_ENTRIES} entries) "
+                f"before finding challenge #{challenge_id}. Run 'ctf submissions' inside the challenge directory."
+            ),
+            path=root / ATTEMPTS_FILENAME,
+        )
     return None
 
 

@@ -235,7 +235,15 @@ async def test_connection_refused_and_timeout_raise_api_error(
 
     monkeypatch.setattr("src.api_client.asyncio.sleep", fast_sleep)
 
-    async with CTFdAPIClient(mock_ctfd_server.base_url, "ctfd_synthetic", timeout=0.2, max_retries=1) as client:
+    before_timeout = len(mock_ctfd_server.requests)
+    async with CTFdAPIClient(
+        mock_ctfd_server.base_url,
+        "ctfd_synthetic",
+        timeout=0.2,
+        max_retries=1,
+        operation_timeout=5.0,
+    ) as client:
         with pytest.raises(AmbiguousRequestError, match="Connection failed"):
             await client.get_challenges()
+    assert len(mock_ctfd_server.requests) - before_timeout == 2
     gate.set()

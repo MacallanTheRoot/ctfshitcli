@@ -295,7 +295,7 @@ class CTFdAPIClient:
 
         num_match = _RETRY_AFTER_NUMERIC_RE.match(raw)
         if num_match:
-            int_part = num_match.group(1)
+            int_part = num_match.group(1).lstrip("0") or "0"
             if len(int_part) > 12:
                 return math.inf
             seconds = float(raw)
@@ -318,20 +318,15 @@ class CTFdAPIClient:
             return None
         return max(0.0, seconds)
 
-    async def _handle_rate_limit(
+    def _compute_rate_limit_delay(
         self,
         attempt: int,
         retry_after: Optional[str] = None,
         *,
         remaining_budget: Optional[float] = None,
         max_attempts: Optional[int] = None,
-    ) -> None:
-        """
-        Handle HTTP 429 (Too Many Requests) using Retry-After or exponential backoff + jitter.
-
-        Raises RateLimitError without sleeping if Retry-After or backoff exceeds
-        `BACKOFF_MAX` or the remaining operation deadline.
-        """
+    ) -> float:
+        """Compute bounded 429 retry delay or raise RateLimitError if budget/cap exceeded."""
         total_attempts = max_attempts if max_attempts is not None else (1 + self.max_retries)
         parsed_delay = self._parse_retry_after(retry_after)
         if parsed_delay is not None:
@@ -359,6 +354,28 @@ class CTFdAPIClient:
             delay,
             attempt + 1,
             total_attempts,
+        )
+        return delay
+
+    async def _handle_rate_limit(
+        self,
+        attempt: int,
+        retry_after: Optional[str] = None,
+        *,
+        remaining_budget: Optional[float] = None,
+        max_attempts: Optional[int] = None,
+    ) -> None:
+        """
+        Handle HTTP 429 (Too Many Requests) using Retry-After or exponential backoff + jitter.
+
+        Raises RateLimitError without sleeping if Retry-After or backoff exceeds
+        `BACKOFF_MAX` or the remaining operation deadline.
+        """
+        delay = self._compute_rate_limit_delay(
+            attempt,
+            retry_after=retry_after,
+            remaining_budget=remaining_budget,
+            max_attempts=max_attempts,
         )
         if delay > 0.0:
             await asyncio.sleep(delay)
@@ -488,14 +505,20 @@ class CTFdAPIClient:
             attempt_total = min(self.timeout, remaining)
             attempt_connect = min(self.connect_timeout, attempt_total)
             req_timeout = aiohttp.ClientTimeout(total=attempt_total, connect=attempt_connect)
+            req_headers = dict(headers)
+            if not can_retry or attempt >= max_attempts - 1:
+                # Prevent aiohttp from reusing a stale keepalive socket and issuing a hidden retry
+                req_headers["Connection"] = "close"
 
+            retry_delay: Optional[float] = None
+            parsed_result: Optional[Dict[str, Any]] = None
             try:
                 async with session.request(
                     method_upper,
                     url,
                     json=data,
                     params=params,
-                    headers=headers,
+                    headers=req_headers,
                     allow_redirects=False,
                     timeout=req_timeout,
                 ) as response:
@@ -516,30 +539,30 @@ class CTFdAPIClient:
                     if response.status == 429:
                         retry_after_hdr = response.headers.get("Retry-After")
                         if can_retry and attempt < max_attempts - 1:
-                            await self._handle_rate_limit(
+                            retry_delay = self._compute_rate_limit_delay(
                                 attempt,
                                 retry_after=retry_after_hdr,
                                 remaining_budget=deadline - time.monotonic(),
                                 max_attempts=max_attempts,
                             )
-                            continue
-                        parsed_delay = self._parse_retry_after(retry_after_hdr)
-                        raise RateLimitError(
-                            f"Rate limited after {attempt + 1} attempt(s)",
-                            retry_after=parsed_delay,
-                        )
+                        else:
+                            parsed_delay = self._parse_retry_after(retry_after_hdr)
+                            raise RateLimitError(
+                                f"Rate limited after {attempt + 1} attempt(s)",
+                                retry_after=parsed_delay,
+                            )
 
-                    if response.status == 401:
+                    elif response.status == 401:
                         error_msg = await self._extract_error_message(response, deadline)
                         raise AuthenticationError(
                             "Authentication failed. Invalid or expired token. "
                             f"Response: {error_msg or 'No details'}"
                         )
 
-                    if response.status == 404:
+                    elif response.status == 404:
                         raise NotFoundError(f"Resource not found: {endpoint}")
 
-                    if response.status >= 500:
+                    elif response.status >= 500:
                         if can_retry and attempt < max_attempts - 1:
                             backoff = min(self.BACKOFF_BASE * (2 ** attempt), self.BACKOFF_MAX)
                             jitter = min(backoff * random.uniform(0.8, 1.2), self.BACKOFF_MAX)
@@ -552,58 +575,71 @@ class CTFdAPIClient:
                                     attempt + 1,
                                     max_attempts,
                                 )
-                                await asyncio.sleep(jitter)
-                                continue
-                        raise ServerError(
-                            f"Server error ({response.status}). "
-                            "CTFd platform may be temporarily unavailable.",
-                            status_code=response.status,
-                        )
+                                retry_delay = jitter
+                        if retry_delay is None:
+                            raise ServerError(
+                                f"Server error ({response.status}). "
+                                "CTFd platform may be temporarily unavailable.",
+                                status_code=response.status,
+                            )
 
-                    if response.status >= 400:
+                    elif response.status >= 400:
                         error_msg = await self._extract_error_message(response, deadline)
                         raise APIError(f"API error: {error_msg or f'HTTP {response.status}'}")
 
-                    if response.status < 200:
+                    elif response.status < 200:
                         raise APIError(f"Unexpected HTTP status {response.status} for {endpoint}")
 
-                    content_type = response.headers.get("Content-Type")
-                    if not _is_acceptable_json_content_type(content_type):
-                        response.close()
-                        raise ResponseValidationError(
-                            f"Unexpected Content-Type {content_type!r} for CTFd API response."
+                    else:
+                        content_type = response.headers.get("Content-Type")
+                        if not _is_acceptable_json_content_type(content_type):
+                            response.close()
+                            raise ResponseValidationError(
+                                f"Unexpected Content-Type {content_type!r} for CTFd API response."
+                            )
+
+                        raw_bytes = await self._read_bounded_body(
+                            response, effective_max_bytes, deadline
                         )
+                        if response.status == 204 or not raw_bytes.strip():
+                            raise ResponseValidationError(
+                                "CTFd API returned an empty response body."
+                            )
 
-                    raw_bytes = await self._read_bounded_body(
-                        response, effective_max_bytes, deadline
-                    )
-                    if response.status == 204 or not raw_bytes.strip():
-                        raise ResponseValidationError(
-                            "CTFd API returned an empty response body."
+                        try:
+                            text = raw_bytes.decode("utf-8")
+                        except UnicodeDecodeError as exc:
+                            raise ResponseValidationError(
+                                "CTFd API returned invalid UTF-8 response body."
+                            ) from exc
+
+                        _check_json_depth(text, self.max_json_depth)
+
+                        try:
+                            parsed = json.loads(text)
+                        except (json.JSONDecodeError, ValueError, RecursionError) as exc:
+                            raise ResponseValidationError(
+                                "CTFd API returned malformed JSON response."
+                            ) from exc
+
+                        if not isinstance(parsed, dict):
+                            raise ResponseValidationError(
+                                f"Expected JSON object from CTFd API, got {type(parsed).__name__}."
+                            )
+
+                        parsed_result = parsed
+
+                if parsed_result is not None:
+                    if time.monotonic() > deadline:
+                        raise AmbiguousRequestError(
+                            f"Connection failed after {attempt + 1} attempt(s): operation deadline exceeded."
                         )
+                    return parsed_result
 
-                    try:
-                        text = raw_bytes.decode("utf-8")
-                    except UnicodeDecodeError as exc:
-                        raise ResponseValidationError(
-                            "CTFd API returned invalid UTF-8 response body."
-                        ) from exc
-
-                    _check_json_depth(text, self.max_json_depth)
-
-                    try:
-                        parsed = json.loads(text)
-                    except (json.JSONDecodeError, RecursionError) as exc:
-                        raise ResponseValidationError(
-                            "CTFd API returned malformed JSON response."
-                        ) from exc
-
-                    if not isinstance(parsed, dict):
-                        raise ResponseValidationError(
-                            f"Expected JSON object from CTFd API, got {type(parsed).__name__}."
-                        )
-
-                    return parsed
+                if retry_delay is not None:
+                    if retry_delay > 0.0:
+                        await asyncio.sleep(retry_delay)
+                    continue
 
             except (asyncio.TimeoutError, aiohttp.ClientError) as exc:
                 if can_retry and attempt < max_attempts - 1:

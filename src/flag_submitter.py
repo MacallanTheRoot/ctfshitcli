@@ -220,6 +220,8 @@ def _read_bounded_csv_text(csv_file_path: Path, limits: BulkSubmissionLimits) ->
 
     o_nonblock = getattr(os, "O_NONBLOCK", 0)
     o_nofollow = getattr(os, "O_NOFOLLOW", 0) if not limits.allow_symlinks else 0
+    if not limits.allow_symlinks and o_nofollow == 0 and os.path.islink(csv_file_path):
+        raise ValueError(f"Refusing symlink CSV file: {csv_file_path}")
     flags = os.O_RDONLY | o_nonblock | o_nofollow
 
     try:
@@ -278,51 +280,54 @@ def _load_bulk_csv_records(
     invalid_rows = 0
     visited_rows = 0
 
-    for row_num, row in enumerate(reader, start=1):
-        visited_rows += 1
-        if visited_rows > limits.max_visited_rows:
-            raise ValueError(
-                f"CSV exceeds maximum visited row limit ({limits.max_visited_rows})."
-            )
-
-        for cell in row:
-            if len(cell) > limits.max_field_chars:
+    try:
+        for row_num, row in enumerate(reader, start=1):
+            visited_rows += 1
+            if visited_rows > limits.max_visited_rows:
                 raise ValueError(
-                    f"CSV row {row_num} contains a field exceeding {limits.max_field_chars} characters."
+                    f"CSV exceeds maximum visited row limit ({limits.max_visited_rows})."
                 )
 
-        if not row or all(not cell.strip() for cell in row):
-            continue
+            for cell in row:
+                if len(cell) > limits.max_field_chars:
+                    raise ValueError(
+                        f"CSV row {row_num} contains a field exceeding {limits.max_field_chars} characters."
+                    )
 
-        first_col = row[0].strip()
-        if row_num == 1 and first_col.lower() in ("challenge_id", "id", "challenge"):
-            continue
+            if not row or all(not cell.strip() for cell in row):
+                continue
 
-        try:
-            challenge_id = int(first_col)
-            if challenge_id <= 0:
-                raise ValueError("challenge_id must be positive")
-        except ValueError:
-            invalid_rows += 1
-            logger.warning("CSV row %d: invalid challenge_id, skipping", row_num)
-            continue
+            first_col = row[0].strip()
+            if row_num == 1 and first_col.lower() in ("challenge_id", "id", "challenge"):
+                continue
 
-        flag = row[1].strip() if len(row) > 1 else ""
-        if not flag:
-            invalid_rows += 1
-            logger.warning("CSV row %d: empty flag, skipping", row_num)
-            continue
+            try:
+                challenge_id = int(first_col)
+                if challenge_id <= 0:
+                    raise ValueError("challenge_id must be positive")
+            except ValueError:
+                invalid_rows += 1
+                logger.warning("CSV row %d: invalid challenge_id, skipping", row_num)
+                continue
 
-        if len(flag) > limits.max_flag_chars:
-            raise ValueError(
-                f"CSV row {row_num}: flag exceeds maximum length ({limits.max_flag_chars} chars)."
-            )
+            flag = row[1].strip() if len(row) > 1 else ""
+            if not flag:
+                invalid_rows += 1
+                logger.warning("CSV row %d: empty flag, skipping", row_num)
+                continue
 
-        if len(flaglist) >= limits.max_records:
-            raise ValueError(
-                f"CSV exceeds maximum accepted record limit ({limits.max_records})."
-            )
-        flaglist.append((challenge_id, flag))
+            if len(flag) > limits.max_flag_chars:
+                raise ValueError(
+                    f"CSV row {row_num}: flag exceeds maximum length ({limits.max_flag_chars} chars)."
+                )
+
+            if len(flaglist) >= limits.max_records:
+                raise ValueError(
+                    f"CSV exceeds maximum accepted record limit ({limits.max_records})."
+                )
+            flaglist.append((challenge_id, flag))
+    except csv.Error as exc:
+        raise ValueError(f"Invalid CSV format: {exc}") from exc
 
     if not flaglist:
         raise ValueError("No valid flags found in CSV file")

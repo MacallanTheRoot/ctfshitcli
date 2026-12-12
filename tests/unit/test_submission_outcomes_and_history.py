@@ -219,7 +219,10 @@ def test_history_resource_limits_and_error_vs_missing_distinction(
 
 
 @pytest.mark.unit
-def test_bounded_history_lookup_skips_symlinks_and_respects_depth(temp_workspace: Path) -> None:
+def test_bounded_history_lookup_skips_symlinks_and_respects_depth(
+    temp_workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     created = add_challenge("web/deep", challenge_id=88, workspace_root=temp_workspace)
     submission_history.log_attempt(created["root"], 88, "deep", "flag{ok}", "correct", "OK")
 
@@ -238,3 +241,11 @@ def test_bounded_history_lookup_skips_symlinks_and_respects_depth(temp_workspace
     assert found is not None
     assert found[1].status == "ok"
     assert len(found[1].attempts) == 1
+
+    # Entry-limit truncation returns an explicit error instead of None ("No Submissions")
+    with monkeypatch.context() as mp:
+        mp.setattr(submission_history, "MAX_HISTORY_LOOKUP_ENTRIES", 1)
+        trunc = submission_history.find_attempts_result_for_challenge(temp_workspace, 99999)
+    assert trunc is not None
+    assert trunc[1].status == "error"
+    assert "entry limit" in (trunc[1].error or "")

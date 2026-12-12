@@ -1112,11 +1112,18 @@ def cmd_submissions(ctx, challenge_id):
         render_error("No Workspace", "Run 'ctf init' first.")
         sys.exit(1)
 
+    cwd_meta = detect_challenge_context(Path.cwd())
+    cwd_meta_id = cwd_meta.get("id") if isinstance(cwd_meta, dict) else None
+    valid_cwd_id = (
+        cwd_meta_id
+        if isinstance(cwd_meta_id, int) and not isinstance(cwd_meta_id, bool) and cwd_meta_id > 0
+        else None
+    )
+
     cid = challenge_id
     if cid is None:
-        meta = detect_challenge_context()
-        if meta and isinstance(meta.get("id"), int) and not isinstance(meta.get("id"), bool) and meta["id"] > 0:
-            cid = int(meta["id"])
+        if valid_cwd_id is not None:
+            cid = valid_cwd_id
         else:
             render_error("ID Required", "Provide --id or run inside a challenge directory.")
             sys.exit(1)
@@ -1124,7 +1131,13 @@ def cmd_submissions(ctx, challenge_id):
         render_error("Invalid Challenge ID", f"Challenge ID must be a positive integer, got {cid!r}.")
         sys.exit(1)
 
-    res = find_attempts_result_for_challenge(root, cid)
+    if valid_cwd_id == cid:
+        from src.submission_history import load_attempts_result
+
+        load_res = load_attempts_result(Path.cwd())
+        res = (Path.cwd(), load_res)
+    else:
+        res = find_attempts_result_for_challenge(root, cid)
     if res is None:
         render_info("No Submissions", f"No local submissions found for challenge #{cid}.")
         sys.exit(0)

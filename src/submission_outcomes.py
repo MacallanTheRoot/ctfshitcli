@@ -146,8 +146,9 @@ def normalize_submission_response(response: Any) -> NormalizedSubmissionOutcome:
         )
 
     raw_status = raw_status_val.strip()
+    safe_raw_status = redact_text(raw_status)
     norm_status = raw_status.lower()
-    fallback_msg = f"Submission status: {raw_status}"
+    fallback_msg = f"Submission status: {safe_raw_status}"
     message = _safe_message(data.get("message", response.get("message")), fallback_msg)
 
     if norm_status == "correct":
@@ -243,7 +244,7 @@ def normalize_submission_response(response: Any) -> NormalizedSubmissionOutcome:
 
     return NormalizedSubmissionOutcome(
         outcome=SubmissionOutcome.UNKNOWN,
-        raw_status=raw_status,
+        raw_status=safe_raw_status,
         message=message,
         remote_response_received=True,
         accepted=False,
@@ -251,7 +252,7 @@ def normalize_submission_response(response: Any) -> NormalizedSubmissionOutcome:
         definite_rejection=False,
         indeterminate=True,
         terminal=False,
-        error=f"Unrecognized submission status: {raw_status}",
+        error=f"Unrecognized submission status: {safe_raw_status}",
     )
 
 

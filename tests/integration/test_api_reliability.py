@@ -147,6 +147,7 @@ def test_retry_after_parsing_edge_cases() -> None:
     client = CTFdAPIClient("https://ctf.example.invalid", "ctfd_synthetic")
 
     assert client._parse_retry_after("5") == 5.0
+    assert client._parse_retry_after("0000000000007") == 7.0
     assert client._parse_retry_after("2.5") == 2.5
     assert client._parse_retry_after("0") == 0.0
     assert client._parse_retry_after("999999999999999") == math.inf
@@ -239,9 +240,13 @@ async def test_cancellation_propagates_without_retry(
     gate = asyncio.Event()
     mock_ctfd_server.queue_response("GET", "/api/v1/challenges", 200, {"data": []}, delay_event=gate)
 
+    async def _wait_for_request() -> None:
+        while not mock_ctfd_server.requests:
+            await asyncio.sleep(0.005)
+
     async with CTFdAPIClient(mock_ctfd_server.base_url, "ctfd_synthetic", timeout=5.0, max_retries=3) as client:
         task = asyncio.create_task(client.get_challenges())
-        await asyncio.sleep(0.05)
+        await asyncio.wait_for(_wait_for_request(), timeout=2.0)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task

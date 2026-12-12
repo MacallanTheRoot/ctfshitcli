@@ -125,6 +125,19 @@ async def test_bulk_csv_resource_limits_and_special_file_rejection(
                 flag_csv, jitter=False, limits=BulkSubmissionLimits(max_flag_chars=15)
             )
 
+        # 5b. csv.Error (e.g. parser field_size_limit) raises ValueError (not raw csv.Error)
+        import csv as _csv
+
+        orig_limit = _csv.field_size_limit()
+        _csv.field_size_limit(10)
+        try:
+            err_csv = tmp_path / "csverr.csv"
+            err_csv.write_text("1,flag{longer_than_ten}\n", encoding="utf-8")
+            with pytest.raises(ValueError, match="Invalid CSV format"):
+                await submitter.submit_bulk_flags(err_csv, jitter=False)
+        finally:
+            _csv.field_size_limit(orig_limit)
+
         # 6. Symlink & FIFO special file rejection without blocking
         if os.name == "posix":
             sym_csv = tmp_path / "sym.csv"
