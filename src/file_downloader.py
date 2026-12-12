@@ -15,11 +15,14 @@ Design:
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass, field
 import logging
+import math
 import os
 import re
 import secrets
 import stat
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
@@ -81,6 +84,105 @@ PROTECTED_ATTACHMENT_NAMES: frozenset[str] = frozenset(
 
 class DownloadSecurityError(APIError):
     """Raised when an attachment URL, redirect, or destination violates security policy."""
+
+
+class DownloadResourceLimitError(DownloadSecurityError):
+    """Raised when an attachment download exceeds configured byte, file, or timeout limits."""
+
+
+@dataclass(frozen=True)
+class DownloadLimits:
+    """Finite resource boundaries enforced for single and bulk attachment downloads."""
+
+    max_file_bytes: int = 256 * 1024 * 1024  # 256 MiB
+    max_total_bytes: int = 1024 * 1024 * 1024  # 1 GiB
+    max_files: int = 200
+    max_redirects: int = DEFAULT_MAX_REDIRECTS
+    request_timeout_seconds: float = 300.0
+
+    def __post_init__(self) -> None:
+        for name in ("max_file_bytes", "max_total_bytes", "max_files", "max_redirects"):
+            val = getattr(self, name)
+            if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+                raise ValueError(f"{name} must be a positive integer, got {val!r}")
+        if isinstance(self.request_timeout_seconds, bool) or not isinstance(
+            self.request_timeout_seconds, (int, float)
+        ):
+            raise ValueError(
+                f"request_timeout_seconds must be a positive number, got {self.request_timeout_seconds!r}"
+            )
+        tval = float(self.request_timeout_seconds)
+        if not math.isfinite(tval) or tval <= 0.0:
+            raise ValueError(
+                f"request_timeout_seconds must be finite and positive, got {self.request_timeout_seconds!r}"
+            )
+        if self.max_file_bytes > self.max_total_bytes:
+            raise ValueError("max_file_bytes cannot exceed max_total_bytes")
+
+
+@dataclass
+class DownloadBudget:
+    """Mutable shared resource budget across one or more attachment downloads."""
+
+    limits: DownloadLimits
+    bytes_transferred: int = 0
+    files_downloaded: int = 0
+    files_skipped: int = 0
+    files_rejected_budget: int = 0
+    failed_files: List[str] = field(default_factory=list)
+    exhausted: bool = False
+    exhaustion_reason: Optional[str] = None
+
+    def check_can_start_file(self) -> None:
+        if self.exhausted:
+            raise DownloadResourceLimitError(
+                self.exhaustion_reason or "Download budget exhausted."
+            )
+        if self.files_downloaded >= self.limits.max_files:
+            self.exhausted = True
+            self.exhaustion_reason = (
+                f"Download file-count budget reached ({self.limits.max_files} files)."
+            )
+            self.files_rejected_budget += 1
+            raise DownloadResourceLimitError(self.exhaustion_reason)
+        if self.bytes_transferred >= self.limits.max_total_bytes:
+            self.exhausted = True
+            self.exhaustion_reason = (
+                f"Download aggregate byte budget reached ({self.limits.max_total_bytes} bytes)."
+            )
+            self.files_rejected_budget += 1
+            raise DownloadResourceLimitError(self.exhaustion_reason)
+
+    def check_declared_size(self, declared_bytes: int) -> None:
+        if declared_bytes > self.limits.max_file_bytes:
+            self.files_rejected_budget += 1
+            raise DownloadResourceLimitError(
+                f"Attachment declared size exceeds per-file limit ({declared_bytes} > {self.limits.max_file_bytes} bytes)."
+            )
+        if self.bytes_transferred + declared_bytes > self.limits.max_total_bytes:
+            self.exhausted = True
+            self.exhaustion_reason = (
+                f"Attachment declared size exceeds remaining aggregate budget "
+                f"({self.bytes_transferred + declared_bytes} > {self.limits.max_total_bytes} bytes)."
+            )
+            self.files_rejected_budget += 1
+            raise DownloadResourceLimitError(self.exhaustion_reason)
+
+    def consume_bytes(self, chunk_len: int) -> None:
+        self.bytes_transferred += chunk_len
+        if self.bytes_transferred > self.limits.max_total_bytes:
+            self.exhausted = True
+            self.exhaustion_reason = (
+                f"Download exceeded aggregate byte budget ({self.bytes_transferred} > {self.limits.max_total_bytes} bytes)."
+            )
+            self.files_rejected_budget += 1
+            raise DownloadResourceLimitError(self.exhaustion_reason)
+
+    def record_file_completed(self) -> None:
+        self.files_downloaded += 1
+
+    def record_file_skipped(self) -> None:
+        self.files_skipped += 1
 
 
 def _safe_terminal_text(value: object) -> str:
@@ -237,14 +339,30 @@ def validate_attachment_destination(
     return ensure_contained_path(dest_dir, dest_path)
 
 
+_MAX_CONTENT_LENGTH_DIGITS = 18
+
+
 def _parse_content_length(raw_value: Optional[str]) -> Optional[int]:
     if not raw_value:
         return None
     cleaned = raw_value.strip()
     if not (cleaned.isascii() and cleaned.isdigit()):
         return None
+    if len(cleaned) > _MAX_CONTENT_LENGTH_DIGITS:
+        return None
     val = int(cleaned)
     return val if val > 0 else None
+
+
+def _declared_content_length_exceeds(raw_value: Optional[str], limit: int) -> bool:
+    if not raw_value:
+        return False
+    cleaned = raw_value.strip()
+    if not (cleaned.isascii() and cleaned.isdigit()):
+        return False
+    if len(cleaned) > _MAX_CONTENT_LENGTH_DIGITS:
+        return True
+    return int(cleaned) > limit
 
 
 def _build_external_session(reference_session: aiohttp.ClientSession) -> aiohttp.ClientSession:
@@ -253,6 +371,34 @@ def _build_external_session(reference_session: aiohttp.ClientSession) -> aiohttp
         timeout=reference_session.timeout,
         trust_env=False,
     )
+
+
+def _get_process_umask() -> int:
+    """Return the process creation mask without mutating it on Linux."""
+    if os.name == "posix":
+        status_path = Path("/proc/self/status")
+        try:
+            for line in status_path.read_text(encoding="utf-8").splitlines():
+                if line.startswith("Umask:"):
+                    return int(line.split(":", 1)[1].strip(), 8)
+        except (OSError, ValueError):
+            pass
+    current = os.umask(0o077)
+    os.umask(current)
+    return current
+
+
+def _resolve_existing_regular_mode(dest_path: Path, parent_fd: Optional[int]) -> Optional[int]:
+    try:
+        if parent_fd is not None:
+            st = os.stat(dest_path.name, dir_fd=parent_fd, follow_symlinks=False)
+        else:
+            st = os.lstat(dest_path)
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise DownloadSecurityError(f"Refusing unsafe destination target: {dest_path.name}")
+    return stat.S_IMODE(st.st_mode) & 0o777
 
 
 async def download_file(
@@ -266,13 +412,20 @@ async def download_file(
     *,
     trusted_origin: Optional[HttpOrigin] = None,
     external_session: Optional[aiohttp.ClientSession] = None,
-    max_redirects: int = DEFAULT_MAX_REDIRECTS,
+    max_redirects: Optional[int] = None,
     dest_root: Optional[Path] = None,
+    limits: Optional[DownloadLimits] = None,
+    budget: Optional[DownloadBudget] = None,
 ) -> Path:
     """
     Stream-download a single file from `url` to `dest_path` with trusted-origin
-    authentication isolation, bounded manual redirects, and atomic file commit.
+    authentication isolation, bounded manual redirects, resource limits, and atomic file commit.
     """
+    effective_limits = limits or (budget.limits if budget is not None else DownloadLimits())
+    effective_redirects = (
+        effective_limits.max_redirects if max_redirects is None else max_redirects
+    )
+
     try:
         current_origin = parse_http_origin(url, allow_userinfo=False)
     except ValueError as exc:
@@ -289,6 +442,9 @@ async def download_file(
         raise DownloadSecurityError(f"Refusing symlink destination parent: {dest_path.parent}")
     _assert_safe_regular_destination(dest_path)
 
+    if budget is not None:
+        budget.check_can_start_file()
+
     safe_auth_headers = {
         k: v for k, v in (headers or {}).items() if k.lower() not in ("referer", "content-type")
     }
@@ -298,6 +454,7 @@ async def download_file(
     current_url = url
     visited_urls: Set[str] = {current_url}
     left_trusted_origin = current_origin != effective_trusted
+    deadline = time.monotonic() + effective_limits.request_timeout_seconds
 
     tmp_name = f".{dest_path.name}.{secrets.token_hex(8)}.part"
     tmp_path = dest_path.parent / tmp_name
@@ -305,8 +462,19 @@ async def download_file(
     file_fd: Optional[int] = None
     tmp_created = False
 
+    def _effective_request_timeout() -> aiohttp.ClientTimeout:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise asyncio.TimeoutError("Download request deadline exceeded.")
+        session_total = getattr(getattr(session, "timeout", None), "total", None)
+        if isinstance(session_total, (int, float)) and session_total > 0:
+            cap = min(remaining, float(session_total))
+        else:
+            cap = remaining
+        return aiohttp.ClientTimeout(total=cap, connect=min(10.0, cap))
+
     try:
-        for hop in range(max_redirects + 1):
+        for hop in range(effective_redirects + 1):
             if left_trusted_origin:
                 if ext_sess is None:
                     ext_sess = _build_external_session(session)
@@ -321,11 +489,12 @@ async def download_file(
                 current_url,
                 headers=req_headers,
                 allow_redirects=False,
+                timeout=_effective_request_timeout(),
             ) as resp:
                 if resp.status in _REDIRECT_STATUSES:
-                    if hop >= max_redirects:
+                    if hop >= effective_redirects:
                         raise DownloadSecurityError(
-                            f"Exceeded maximum redirect limit ({max_redirects}) for {sanitize_url(url)}"
+                            f"Exceeded maximum redirect limit ({effective_redirects}) for {sanitize_url(url)}"
                         )
                     location = resp.headers.get("Location")
                     if not location or not location.strip():
@@ -365,7 +534,15 @@ async def download_file(
                         f"Download failed for {sanitize_url(current_url)}: HTTP {resp.status}"
                     )
 
-                total = _parse_content_length(resp.headers.get("Content-Length"))
+                raw_cl = resp.headers.get("Content-Length")
+                if _declared_content_length_exceeds(raw_cl, effective_limits.max_file_bytes):
+                    raise DownloadResourceLimitError(
+                        f"Declared Content-Length exceeds per-file limit ({effective_limits.max_file_bytes} bytes)."
+                    )
+                total = _parse_content_length(raw_cl)
+                if total is not None and budget is not None:
+                    budget.check_declared_size(total)
+
                 if progress and task_id is not None and total:
                     progress.update(task_id, total=total)
 
@@ -376,41 +553,61 @@ async def download_file(
                     file_fd = os.open(
                         tmp_name,
                         os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow,
-                        0o644,
+                        0o600,
                         dir_fd=parent_fd,
                     )
                 else:
                     file_fd = os.open(
                         tmp_path,
                         os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow,
-                        0o644,
+                        0o600,
                     )
+                if hasattr(os, "fchmod"):
+                    os.fchmod(file_fd, 0o600)
                 tmp_created = True
 
+                existing_mode = _resolve_existing_regular_mode(dest_path, parent_fd)
+                final_mode = (
+                    existing_mode
+                    if existing_mode is not None
+                    else (0o644 & ~_get_process_umask())
+                )
+
+                file_bytes_written = 0
                 with os.fdopen(file_fd, "wb") as handle:
                     file_fd = None
                     async for chunk in resp.content.iter_chunked(chunk_size):
+                        chunk_len = len(chunk)
+                        file_bytes_written += chunk_len
+                        if file_bytes_written > effective_limits.max_file_bytes:
+                            raise DownloadResourceLimitError(
+                                f"Streamed download exceeded per-file limit "
+                                f"({file_bytes_written} > {effective_limits.max_file_bytes} bytes)."
+                            )
+                        if budget is not None:
+                            budget.consume_bytes(chunk_len)
                         handle.write(chunk)
                         if progress and task_id is not None:
-                            progress.update(task_id, advance=len(chunk))
+                            progress.update(task_id, advance=chunk_len)
                     handle.flush()
                     os.fsync(handle.fileno())
+                    if hasattr(os, "fchmod"):
+                        os.fchmod(handle.fileno(), final_mode)
 
                 if parent_fd is not None:
-                    try:
-                        st = os.stat(dest_path.name, dir_fd=parent_fd, follow_symlinks=False)
-                        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-                            raise DownloadSecurityError(
-                                f"Refusing unsafe destination target: {dest_path.name}"
-                            )
-                    except FileNotFoundError:
-                        pass
+                    _resolve_existing_regular_mode(dest_path, parent_fd)
+                    if not hasattr(os, "fchmod") and hasattr(os, "chmod"):
+                        os.chmod(tmp_path, final_mode)
                     os.replace(tmp_name, dest_path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
                 else:
                     _assert_safe_regular_destination(dest_path)
+                    if not hasattr(os, "fchmod") and hasattr(os, "chmod"):
+                        os.chmod(tmp_path, final_mode)
                     os.replace(tmp_path, dest_path)
 
                 tmp_created = False
+                if budget is not None:
+                    budget.record_file_completed()
                 logger.info("Downloaded: %s (%d bytes)", dest_path.name, dest_path.stat().st_size)
                 return dest_path
 
@@ -516,6 +713,10 @@ async def download_challenge_files(
     show_progress: bool = True,
     extract: bool = False,
     delete_archive: bool = False,
+    *,
+    limits: Optional[DownloadLimits] = None,
+    budget: Optional[DownloadBudget] = None,
+    archive_limits: Optional[ArchiveLimits] = None,
 ) -> List[Path]:
     """
     Fetch challenge details from CTFd and download all attached files.
@@ -571,6 +772,8 @@ async def download_challenge_files(
     failed: List[str] = []
     seen_names: Set[str] = set()
     external_session: Optional[aiohttp.ClientSession] = None
+    active_budget = budget or DownloadBudget(limits or DownloadLimits())
+    active_limits = limits or active_budget.limits
 
     async def _get_external_session() -> aiohttp.ClientSession:
         nonlocal external_session
@@ -600,7 +803,9 @@ async def download_challenge_files(
                     except (APIError, ValueError) as exc:
                         safe_err = _safe_terminal_text(exc)
                         logger.error("Rejected attachment for challenge #%d: %s", challenge_id, redact_text(str(exc)))
-                        failed.append(sanitize_url(str(raw_url)))
+                        bad_name = redact_text(sanitize_url(str(raw_url)))
+                        failed.append(bad_name)
+                        active_budget.failed_files.append(bad_name)
                         console.print(f"  [red]✗ Rejected:[/red] {safe_err}")
                         continue
 
@@ -611,7 +816,16 @@ async def download_challenge_files(
                             "[dim](already exists)[/dim]"
                         )
                         downloaded.append(dest_path)
+                        active_budget.record_file_skipped()
                         continue
+
+                    if active_budget.exhausted:
+                        failed.append(filename)
+                        active_budget.failed_files.append(filename)
+                        console.print(
+                            f"  [red]✗ Stopped:[/red] {safe_name} — {_safe_terminal_text(active_budget.exhaustion_reason)}"
+                        )
+                        break
 
                     task_id = progress.add_task("download", filename=safe_name, total=None)
                     try:
@@ -627,12 +841,23 @@ async def download_challenge_files(
                             trusted_origin=trusted_origin,
                             external_session=ext_sess,
                             dest_root=dest_root,
+                            limits=active_limits,
+                            budget=active_budget,
                         )
                         downloaded.append(path)
                         progress.update(task_id, description=f"[green]✓[/green] {safe_name}")
+                    except DownloadResourceLimitError as exc:
+                        logger.error("Resource limit reached for %s: %s", filename, redact_text(str(exc)))
+                        failed.append(filename)
+                        active_budget.failed_files.append(filename)
+                        progress.update(task_id, description=f"[red]✗[/red] {safe_name}")
+                        console.print(f"  [red]✗ Limit:[/red] {safe_name} — {_safe_terminal_text(exc)}")
+                        if active_budget.exhausted:
+                            break
                     except APIError as exc:
                         logger.error("Failed to download %s: %s", filename, redact_text(str(exc)))
                         failed.append(filename)
+                        active_budget.failed_files.append(filename)
                         progress.update(task_id, description=f"[red]✗[/red] {safe_name}")
                         console.print(f"  [red]✗ Failed:[/red] {safe_name} — {_safe_terminal_text(exc)}")
 
@@ -654,12 +879,20 @@ async def download_challenge_files(
                     )
                 except (APIError, ValueError) as exc:
                     logger.error("[pull-all] Rejected attachment: %s", redact_text(str(exc)))
-                    failed.append(sanitize_url(str(raw_url)))
+                    bad_name = sanitize_url(str(raw_url))
+                    failed.append(bad_name)
+                    active_budget.failed_files.append(bad_name)
                     continue
 
                 if dest_path.exists() and not overwrite:
                     downloaded.append(dest_path)
+                    active_budget.record_file_skipped()
                     continue
+
+                if active_budget.exhausted:
+                    failed.append(filename)
+                    active_budget.failed_files.append(filename)
+                    break
 
                 try:
                     is_external = parse_http_origin(abs_url, allow_userinfo=False) != trusted_origin
@@ -672,12 +905,21 @@ async def download_challenge_files(
                         trusted_origin=trusted_origin,
                         external_session=ext_sess,
                         dest_root=dest_root,
+                        limits=active_limits,
+                        budget=active_budget,
                     )
                     downloaded.append(path)
                     logger.info("[pull-all] Downloaded: %s", filename)
+                except DownloadResourceLimitError as exc:
+                    logger.error("[pull-all] Resource limit reached for %s: %s", filename, redact_text(str(exc)))
+                    failed.append(filename)
+                    active_budget.failed_files.append(filename)
+                    if active_budget.exhausted:
+                        break
                 except APIError as exc:
                     logger.error("[pull-all] Failed to download %s: %s", filename, redact_text(str(exc)))
                     failed.append(filename)
+                    active_budget.failed_files.append(filename)
     finally:
         if external_session is not None:
             await external_session.close()
@@ -708,6 +950,7 @@ async def download_challenge_files(
                         dest_root,
                         delete_after=delete_archive,
                         password=archive_password,
+                        limits=archive_limits,
                     )
                     final_downloaded.extend(extracted_files)
                     if show_progress:

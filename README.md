@@ -15,7 +15,7 @@ The ultimate CTFd Swiss Army Knife CLI designed for security researchers, CTF co
 ## 🚀 Core Modules & Features
 
 ### 🧠 Autonomous AI Analyzer (`ctf ai`)
-When you are stuck on a challenge, deploy the Red Team AI Assistant. Run `ctf ai analyze` inside a challenge directory, and the agent will automatically read your source codes and `challenge.txt` description. It discovers the best available Gemini model for your API key, bypasses rate-limits via fallback loops, and generates a cyberpunk-themed, professional vulnerability analysis and exploitation strategy report directly in your terminal.
+When you are stuck on a challenge, run `ctf ai analyze` inside a single challenge directory. It validates the analysis root, collects only bounded eligible source/text files (`.c`, `.py`, `.php`, `.txt`, `.js`, `.go`, `.rs`, `.md`, `.json`), excludes protected workspace files, credential files, hidden directories, symlinks, hardlinks, and heuristic secret matches, displays an outbound-data preview, and requires explicit confirmation before sending context to Google Gemini (`x-goog-api-key` header). Use `--dry-run` for an offline preview or `--yes` for non-interactive authorization.
 
 ### 📜 Universal Script Generator (`ctf script`)
 Stop rewriting the same boilerplate code for every competition! The Script Generator provides an arsenal of categorized, ready-to-use scripts:
@@ -61,7 +61,7 @@ pip install -e .
 | `ctf init <url>` | Initialize a new workspace directory for an event. |
 | `ctf add <cat/name>` | Scaffold a challenge directory. |
 | `ctf list [--offline]` | List challenges (grouped or flat), optionally from cache. |
-| `ctf pull [--all] [--extract]` | Download and safely extract challenge file attachments. |
+| `ctf pull [--all] [--extract]` | Download and safely extract challenge file attachments within finite byte/file limits. |
 | `ctf submit <flag>` | Submit a flag (auto-detects challenge ID). |
 | `ctf bulk <csv>` | Bulk-submit flags from a CSV file. |
 | `ctf hint list <id>` | List hints for a specific challenge. |
@@ -70,7 +70,7 @@ pip install -e .
 | `ctf export writeups` | Export all solved challenges to a single Markdown file. |
 | `ctf script list` | List built-in CTF automation and solver scripts. |
 | `ctf script generate <name>` | Generate an automation script in the cwd. |
-| `ctf ai analyze` | Autonomous vulnerability and code analysis using LLM. |
+| `ctf ai analyze [--dry-run] [--yes]` | Privacy-bounded local preview and explicit-consent AI analysis using Google Gemini. |
 | `ctf watch [--all]` | Monitor `flag.txt` files and auto-submit upon changes. |
 | `ctf sync --offline` | Sync the live workspace data to the offline SQLite cache. |
 | `ctf track` | Launch the live scoreboard polling tracker. |
@@ -86,8 +86,9 @@ pip install -e .
 - **Historical Log Notice:** Existing `ctf_client.log` files created with earlier versions may contain previously logged plaintext credentials. If exposure is suspected, inspect or remove old log files and rotate affected tokens or webhook URLs.
 - **Workspace Path Containment:** `ctf add` validates `<category>/<name>` paths against the trusted workspace root and rejects traversal segments (`..`, `.`), unintended absolute paths, backslashes, control characters, and unsafe symlinks.
 - **Trusted-Origin Attachment Downloads:** `ctf pull` sends CTFd authentication headers only to the configured CTFd origin (`scheme`, canonical `host`, effective `port`), strips credentials and cookies on external URLs and cross-origin redirects (up to 5 hops, rejecting HTTPS-to-HTTP downgrades and restricted local/metadata targets), and preserves signed external CDN query parameters.
-- **Attachment Integrity & Cleanup:** Attachment filenames and destinations are validated against traversal, protected workspace files, intra-batch duplicates, and symlinks/non-regular targets. Streams write to private temporary `.part` files and atomically replace targets on completion, cleaning up partial files on failure without clobbering existing files.
-- **Safe Archive Extraction & Resource Limits:** `ctf pull --extract` supports `.zip`, `.tar.gz`, `.tgz`, `.tar.bz2`, and `.tar.xz`, rejecting traversal paths, symlinks, hardlinks, devices, FIFOs, sparse entries, duplicate paths, and collisions with existing or protected workspace files. Default extraction limits cap archives at `1,000` members, `100 MiB` per file, `256 MiB` total, path depth `32`, and `100x` compression ratio above `1 MiB`. Failed or rejected extractions retain the archive and do not commit partial files; these protections do not constitute OS-level sandboxing of extracted file contents.
+- **Attachment Integrity & Cleanup:** Attachment filenames and destinations are validated against traversal, protected workspace files, intra-batch duplicates, and symlinks/non-regular targets. Streams write to private `0600` temporary `.part` files, enforce finite download budgets (default `256 MiB`/file, `1 GiB` total, `200` files, `300s` per-request deadline; customizable via `--max-file-mb`, `--max-total-mb`), and atomically replace targets on completion, preserving existing file permissions on overwrite and cleaning up partial files on failure.
+- **Safe Archive Extraction & Resource Limits:** `ctf pull --extract` supports `.zip`, `.tar.gz`, `.tgz`, `.tar.bz2`, and `.tar.xz`, rejecting traversal paths, symlinks, hardlinks, devices, FIFOs, sparse entries, duplicate paths, and collisions with existing or protected workspace files. Default extraction limits cap archives at `256 MiB` compressed input, `1,000` members, `100 MiB` per file, `256 MiB` total extracted (`--max-extract-mb`), path depth `32`, and `100x` compression ratio above `1 MiB`. TAR metadata is iterated incrementally up to the member cap, whereas Python's `zipfile` parses the ZIP central directory when opening (bounded by the compressed archive size cap). Failed or rejected extractions retain the archive and do not commit partial files; these protections do not constitute OS-level sandboxing of extracted file contents.
+- **External AI Data Privacy & Resource Limits (`ctf ai analyze`):** AI analysis validates a challenge-level root (refusing `$HOME`, `/`, workspace roots, category containers, and unrelated git repos), excludes protected app files (`.ctf_config.json`, `.challenge.json`, `flags.csv`, `flag.txt`, `attempts.json`, `ctf_client.log`, `ctf_cache.db`), credential files/hidden directories (`.env*`, `.git/`, `.ssh/`, keys/certs), symlinks, hardlinks, and files matching heuristic secret patterns (heuristics cannot guarantee detection of every unknown secret). Reads are bounded (`64 KiB`/file, `256 KiB` context, `384 KiB` JSON payload, `50` files, `2,000` entries, depth `16`), and model discovery/generation is capped (`3` fallbacks, `512 KiB` discovery / `1 MiB` generation response, `90s` deadline). Selected data is previewed locally and transmitted to `https://generativelanguage.googleapis.com` (`x-goog-api-key` header, redirects rejected) only after explicit confirmation (default decline; non-interactive runs require `--yes`; `--dry-run` is 100% offline). Model output is untrusted text rendered with terminal control characters stripped and hyperlinks disabled.
 
 ---
 
@@ -104,7 +105,7 @@ Güvenlik araştırmacıları, CTF yarışmacıları ve takım kaptanları için
 ## 🚀 Temel Modüller ve Özellikler
 
 ### 🧠 Otonom AI Analizörü (`ctf ai`)
-Bir soruda tıkandığınızda Red Team AI Ajanınızı sahaya sürün. Bulunduğunuz dizinde `ctf ai analyze` komutunu çalıştırdığınızda ajan, kaynak kodları ve `challenge.txt` açıklamasını otomatik okur. Google Gemini API üzerinden sahip olduğunuz en güçlü modeli "Otomatik Keşif" ile bulur, kota/yük sorunlarını yedekleme (fallback) döngüsüyle atlatır ve size terminalinizde siberpunk temalı, profesyonel bir zafiyet analiz raporu sunar.
+Bir soruda tıkandığınızda tek bir challenge dizini içinde `ctf ai analyze` komutunu çalıştırın. Araç analiz kökünü doğrular, yalnızca sınırlı ve uygun kaynak/metin dosyalarını (`.c`, `.py`, `.php`, `.txt`, `.js`, `.go`, `.rs`, `.md`, `.json`) toplar; korunan çalışma alanı dosyalarını, kimlik bilgisi dosyalarını, gizli dizinleri, sembolik/sabit bağlantıları ve sezgisel (heuristic) gizli anahtar eşleşmelerini hariç tutar, yerel bir önizleme gösterir ve Google Gemini API'ye (`x-goog-api-key` başlığı ile) veri göndermeden önce açık onay ister. Çevrimdışı önizleme için `--dry-run`, etkileşimsiz onay için `--yes` kullanabilirsiniz.
 
 ### 📜 Evrensel Script Üretici (`ctf script`)
 Her yarışmada aynı kodları baştan yazmaya son! Evrensel Script Üretici, size kategorize edilmiş bir cephanelik sunar:
@@ -150,7 +151,7 @@ pip install -e .
 | `ctf init <url>` | Yeni bir etkinlik için çalışma alanı başlatır. |
 | `ctf add <cat/name>` | Temiz bir challenge dizin iskeleti oluşturur. |
 | `ctf list [--offline]` | Challenge'ları listeler (gerekirse çevrimdışı önbellekten). |
-| `ctf pull [--all] [--extract]` | Dosya eklerini indirir ve güvenle klasöre çıkartır. |
+| `ctf pull [--all] [--extract]` | Dosya eklerini sonlu boyut/sayı sınırları içinde indirir ve güvenle klasöre çıkartır. |
 | `ctf submit <flag>` | Flag gönderir (Challenge ID'sini otomatik algılar ve formatlar). |
 | `ctf bulk <csv>` | CSV dosyasından toplu flag gönderimi yapar. |
 | `ctf hint list <id>` | Belirli bir soruya ait ipuçlarını listeler. |
@@ -159,7 +160,7 @@ pip install -e .
 | `ctf export writeups` | Çözülen tüm soruları tek bir Markdown dosyasına dönüştürür. |
 | `ctf script list` | CTF'lerde zaman kazandıran hazır otomasyon betiklerini listeler. |
 | `ctf script generate <name>` | Seçilen otomasyon scriptini bulunduğunuz dizine kaydeder. |
-| `ctf ai analyze` | Otonom zafiyet ve kod analizi yapar (LLM tabanlı). |
+| `ctf ai analyze [--dry-run] [--yes]` | Gizlilik sınırlı yerel önizleme ve açık onaylı Google Gemini analizi yapar. |
 | `ctf watch [--all]` | `flag.txt` dosyalarını izler ve değiştiğinde otomatik gönderir. |
 | `ctf sync --offline` | Çalışma alanı verilerini çevrimdışı önbelleğe eşitler. |
 | `ctf track` | Canlı skor tablosu takip aracını başlatır. |
@@ -175,8 +176,9 @@ pip install -e .
 - **Eski Log Uyarısı:** Önceki sürümlerde oluşturulmuş `ctf_client.log` dosyaları düz metin kimlik bilgileri içerebilir; şüphe durumunda eski logları temizleyip ilgili anahtarları yenileyin.
 - **Çalışma Alanı Yol Doğrulaması:** `ctf add`, yolları güvenilen çalışma alanı kökü içinde doğrular; üst dizin geçişlerini (`..`, `.`), mutlak yolları, ters eğik çizgileri ve güvenli olmayan sembolik bağlantıları reddeder.
 - **Güvenilen Kaynaklı Ek İndirme:** `ctf pull`, CTFd kimlik doğrulama başlıklarını yalnızca yapılandırılmış CTFd kaynağına (`şema`, `sunucu`, `port`) gönderir; harici URL'lerde ve kaynaklar arası yönlendirmelerde (en fazla 5 yönlendirme, HTTPS→HTTP düşüşü ve kısıtlı yerel/metadata hedefleri reddedilir) kimlik bilgilerini ve çerezleri kaldırır, imzalı CDN sorgu parametrelerini korur.
-- **Ek Bütünlüğü ve Temizleme:** Ek dosya adları ve hedefler yol geçişi, korunan çalışma alanı dosyaları, aynı görevdeki yinelenen adlar ve sembolik bağlantılara karşı doğrulanır. İndirmeler geçici `.part` dosyalarına akıtılır ve yalnızca başarıyla tamamlandığında atomik olarak hedefe taşınır; hata durumunda mevcut dosyalar korunur ve yarım kalan dosyalar temizlenir.
-- **Güvenli Arşiv Çıkarma ve Kaynak Sınırları:** `ctf pull --extract` `.zip`, `.tar.gz`, `.tgz`, `.tar.bz2` ve `.tar.xz` biçimlerini destekler; yol geçişlerini, sembolik/sabit bağlantıları, aygıt/FIFO/seyrek (sparse) girdileri, yinelenen yolları ve mevcut ya da korunan dosyalarla çakışmaları reddeder. Varsayılan sınırlar: en fazla `1.000` öğe, dosya başına `100 MiB`, toplam `256 MiB`, derinlik `32` ve `1 MiB` üzerinde `100x` sıkıştırma oranı. Başarısız çıkarmalarda arşiv silinmez; bu kontroller çıkarılan dosya içeriğinin işletim sistemi düzeyinde yalıtıldığı (sandbox) anlamına gelmez.
+- **Ek Bütünlüğü ve Temizleme:** Ek dosya adları ve hedefler yol geçişi, korunan çalışma alanı dosyaları, yinelenen adlar ve sembolik bağlantılara karşı doğrulanır. İndirmeler POSIX sistemlerde `0600` izinli geçici `.part` dosyalarına akıtılır, sonlu indirme bütçeleri uygular (varsayılan dosya başına `256 MiB`, toplam `1 GiB`, `200` dosya, istek başına `300s` süre sınırı; `--max-file-mb`, `--max-total-mb` ile özelleştirilebilir) ve tamamlandığında mevcut dosya izinlerini koruyarak atomik şekilde hedefe taşınır; hata durumunda yarım kalan dosyalar temizlenir.
+- **Güvenli Arşiv Çıkarma ve Kaynak Sınırları:** `ctf pull --extract` `.zip`, `.tar.gz`, `.tgz`, `.tar.bz2` ve `.tar.xz` biçimlerini destekler; yol geçişlerini, sembolik/sabit bağlantıları, aygıt/FIFO/seyrek (sparse) girdileri, yinelenen yolları ve mevcut ya da korunan dosyalarla çakışmaları reddeder. Varsayılan sınırlar: en fazla `256 MiB` sıkıştırılmış arşiv, `1.000` öğe, dosya başına `100 MiB`, toplam `256 MiB` çıkarılan veri (`--max-extract-mb`), derinlik `32` ve `1 MiB` üzerinde `100x` sıkıştırma oranı. TAR üstverileri öğe sınırına kadar artımlı okunur; Python `zipfile` ise açılışta merkezi dizini ayrıştırır (sıkıştırılmış arşiv boyutu sınırı ile sınırlanır). Başarısız çıkarmalarda arşiv silinmez; bu kontroller çıkarılan dosya içeriğinin işletim sistemi düzeyinde yalıtıldığı (sandbox) anlamına gelmez.
+- **Harici AI Veri Gizliliği ve Kaynak Sınırları (`ctf ai analyze`):** AI analizi geçerli bir soru kökünü doğrular (`$HOME`, `/`, çalışma alanı kökü, kategori dizinleri ve ilgisiz git depolarını reddeder); korunan uygulama dosyalarını (`.ctf_config.json`, `.challenge.json`, `flags.csv`, `flag.txt`, `attempts.json`, `ctf_client.log`, `ctf_cache.db`), kimlik bilgisi dosyalarını/gizli dizinleri (`.env*`, `.git/`, `.ssh/`, anahtarlar/sertifikalar), sembolik/sabit bağlantıları ve sezgisel gizli veri eşleşmelerini hariç tutar (sezgisel tarama bilinmeyen her sırrı garanti edemez). Okumalar sınırlıdır (dosya başına `64 KiB`, toplam bağlam `256 KiB`, JSON yükü `384 KiB`, `50` dosya, `2.000` girdi, derinlik `16`); model keşfi ve üretimi sınırlıdır (`3` yedek deneme, `512 KiB` keşif / `1 MiB` yanıt, `90s` süre sınırı). Seçilen veriler yerel olarak önizlenir ve yalnızca açık onay sonrası (`--yes` veya etkileşimli onay; `--dry-run` tamamen çevrimdışıdır) `https://generativelanguage.googleapis.com` adresine (`x-goog-api-key` başlığı, yönlendirmeler reddedilir) gönderilir. Model çıktısı güvenilmeyen metin olarak kontrol karakterleri temizlenerek ve bağlantılar devre dışı bırakılarak gösterilir.
 
 ---
 **Lisans:** MIT  
