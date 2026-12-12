@@ -294,6 +294,9 @@ def cmd_add(ctx, challenge_path, challenge_id, points, desc, lang):
     except ValueError as e:
         render_error("Invalid Path", str(e))
         sys.exit(1)
+    except OSError as e:
+        render_error("Challenge Setup Failed", str(e))
+        sys.exit(1)
 
 
 # ── API COMMANDS ──────────────────────────────────────────────────────────────
@@ -706,7 +709,7 @@ def cmd_submit(ctx, flag, challenge_id):
         # Log to local history if we are inside a challenge dir
         if (Path.cwd() / ".challenge.json").exists():
             from src.submission_history import log_attempt
-            log_attempt(
+            if not log_attempt(
                 challenge_dir=Path.cwd(),
                 challenge_id=cid,
                 challenge_name=result.challenge_name,
@@ -714,12 +717,18 @@ def cmd_submit(ctx, flag, challenge_id):
                 result=result.status,
                 message=result.message,
                 source="submit"
-            )
+            ):
+                render_warning("History Warning", "Could not persist submission attempt to attempts.json.")
 
         if result.correct and challenge_id is None:
             from src.workspace_manager import update_challenge_meta
-            update_challenge_meta(solved=True, flag=flag)
-            console.print("[dim green]  ↳ .challenge.json marked solved[/dim green]")
+            try:
+                if update_challenge_meta(solved=True, flag=flag):
+                    console.print("[dim green]  ↳ .challenge.json marked solved[/dim green]")
+                else:
+                    render_warning("Metadata Warning", "Could not update .challenge.json: file not found.")
+            except (ValueError, OSError) as e:
+                render_warning("Metadata Warning", f"Could not update .challenge.json: {e}")
 
         return 0 if result.correct else 1
 

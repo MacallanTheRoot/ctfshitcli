@@ -7,6 +7,7 @@ Uses Python 3.9+ standard library plus `yarl` for dual-parser HTTP origin valida
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import ipaddress
 import json
@@ -15,13 +16,22 @@ import os
 import re
 import secrets
 import stat
+import threading
 import traceback
+import weakref
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, List, Tuple
+from typing import Any, Iterable, Iterator, List, Optional, Tuple
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    fcntl = None  # type: ignore[assignment]
+
 from yarl import URL
+
+_security_logger = logging.getLogger(__name__)
 
 REDACTED_PLACEHOLDER = "[REDACTED]"
 
@@ -257,70 +267,323 @@ def _assert_safe_regular_target(target_path: Path) -> None:
         raise ValueError(f"Refusing to access non-regular file: {target_path}")
 
 
-def write_secure_json_file(target_path: Path, data: Any, *, mode: int = 0o600) -> None:
+class _RefLock:
+    """Weak-referenceable wrapper around a per-directory threading lock."""
+
+    __slots__ = ("lock", "__weakref__")
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+
+
+_DIR_LOCKS: weakref.WeakValueDictionary[str, _RefLock] = weakref.WeakValueDictionary()
+_DIR_LOCKS_GUARD = threading.Lock()
+
+
+def _get_dir_thread_lock(resolved_dir: Path) -> _RefLock:
+    key = str(resolved_dir)
+    with _DIR_LOCKS_GUARD:
+        ref = _DIR_LOCKS.get(key)
+        if ref is None:
+            ref = _RefLock()
+            _DIR_LOCKS[key] = ref
+        return ref
+
+
+@contextlib.contextmanager
+def directory_write_lock(directory: Path, *, dir_fd: Optional[int] = None) -> Iterator[None]:
+    """
+    Serialize read-modify-write sequences for files inside `directory`.
+
+    Uses an in-process per-directory threading lock plus advisory `fcntl.flock`
+    on the existing directory file descriptor on POSIX platforms when supported.
+    """
+    resolved_dir = Path(directory).resolve()
+    ref = _get_dir_thread_lock(resolved_dir)
+    with ref.lock:
+        lock_fd: Optional[int] = None
+        owns_fd = False
+        flock_acquired = False
+        try:
+            if fcntl is not None:
+                if dir_fd is not None:
+                    lock_fd = dir_fd
+                elif supports_dir_fd():
+                    o_dir = getattr(os, "O_DIRECTORY")
+                    o_nofollow = getattr(os, "O_NOFOLLOW")
+                    try:
+                        lock_fd = os.open(resolved_dir, os.O_RDONLY | o_dir | o_nofollow)
+                        owns_fd = True
+                    except OSError:
+                        lock_fd = None
+                if lock_fd is not None:
+                    try:
+                        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                        flock_acquired = True
+                    except OSError as exc:
+                        if exc.errno not in (errno.ENOSYS, errno.EOPNOTSUPP, errno.ENOTSUP, errno.EINVAL):
+                            raise
+            yield
+        finally:
+            if flock_acquired and lock_fd is not None and fcntl is not None:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            if owns_fd and lock_fd is not None:
+                try:
+                    os.close(lock_fd)
+                except OSError:
+                    pass
+
+
+_UMASK_LOCK = threading.Lock()
+
+
+def _get_process_umask() -> int:
+    """Return the process creation mask without mutating it on Linux."""
+    if os.name == "posix":
+        status_path = Path("/proc/self/status")
+        try:
+            for line in status_path.read_text(encoding="utf-8").splitlines():
+                if line.startswith("Umask:"):
+                    return int(line.split(":", 1)[1].strip(), 8)
+        except (OSError, ValueError):
+            pass
+    with _UMASK_LOCK:
+        current = os.umask(0o077)
+        os.umask(current)
+    return current
+
+
+def _fsync_dir_fd_best_effort(dir_fd: int) -> None:
+    """Post-commit best-effort directory fsync for crash durability."""
+    try:
+        os.fsync(dir_fd)
+    except OSError as exc:
+        _security_logger.debug("Directory fsync skipped or unsupported: %s", exc)
+
+
+def _fsync_parent_dir_best_effort(parent: Path) -> None:
+    """Post-commit best-effort parent directory fsync for crash durability."""
+    if os.name != "posix":
+        return
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        dir_fd = os.open(parent, flags)
+    except OSError as exc:
+        _security_logger.debug("Parent directory open for fsync skipped: %s", exc)
+        return
+    try:
+        _fsync_dir_fd_best_effort(dir_fd)
+    finally:
+        try:
+            os.close(dir_fd)
+        except OSError:
+            pass
+
+
+def _resolve_existing_regular_mode_at_fd(dir_fd: int, filename: str) -> Optional[int]:
+    """Return existing regular file mode inside `dir_fd`, None if absent, or raise ValueError."""
+    try:
+        st = os.stat(filename, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"Refusing to access symlink target '{filename}'")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Refusing to access non-regular file '{filename}'")
+    return stat.S_IMODE(st.st_mode) & 0o777
+
+
+def _resolve_existing_regular_mode_path(target_path: Path) -> Optional[int]:
+    """Return existing regular file mode at `target_path`, None if absent, or raise ValueError."""
+    try:
+        st = os.lstat(target_path)
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"Refusing to access symlink target: {target_path}")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Refusing to access non-regular file: {target_path}")
+    return stat.S_IMODE(st.st_mode) & 0o777
+
+
+def _resolve_final_mode(
+    existing_mode: Optional[int],
+    *,
+    mode: Optional[int],
+    preserve_existing_mode: bool,
+) -> int:
+    """Determine final POSIX file mode without broadening existing restrictive permissions."""
+    if mode is not None and not preserve_existing_mode:
+        return mode & 0o777
+    if existing_mode is not None:
+        return existing_mode
+    base = (mode & 0o777) if mode is not None else 0o644
+    if os.name == "posix":
+        return base & ~_get_process_umask()
+    return base
+
+
+def _open_temp_file_at_fd(dir_fd: int, filename: str) -> Tuple[int, str]:
+    """Exclusively create a `0o600` temporary file inside `dir_fd` with bounded collision retries."""
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_nonblock = getattr(os, "O_NONBLOCK", 0)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow | o_nonblock
+    last_exc: Optional[OSError] = None
+    for _ in range(8):
+        tmp_name = f".ctf-tmp-{secrets.token_hex(8)}.tmp"
+        try:
+            fd = os.open(tmp_name, flags, 0o600, dir_fd=dir_fd)
+        except FileExistsError as exc:
+            last_exc = exc
+            continue
+        try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+            raise
+        return fd, tmp_name
+    assert last_exc is not None
+    raise last_exc
+
+
+def _open_temp_file_path(parent: Path, filename: str) -> Tuple[int, Path]:
+    """Exclusively create a `0o600` temporary file in `parent` with bounded collision retries."""
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_nonblock = getattr(os, "O_NONBLOCK", 0)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow | o_nonblock
+    last_exc: Optional[OSError] = None
+    for _ in range(8):
+        tmp_path = parent / f".ctf-tmp-{secrets.token_hex(8)}.tmp"
+        try:
+            fd = os.open(tmp_path, flags, 0o600)
+        except FileExistsError as exc:
+            last_exc = exc
+            continue
+        try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+        return fd, tmp_path
+    assert last_exc is not None
+    raise last_exc
+
+
+def write_secure_json_file(
+    target_path: Path,
+    data: Any,
+    *,
+    mode: int = 0o600,
+    ensure_ascii: bool = True,
+    max_bytes: Optional[int] = None,
+) -> None:
     """
     Atomically write JSON data to `target_path` with restrictive permissions (`0o600` on POSIX).
 
     Refuses symlinks and non-regular destination files without modifying them.
     """
-    payload = json.dumps(data, indent=2)
-    parent = target_path.parent
-    if not parent.is_dir():
-        raise FileNotFoundError(f"Parent directory does not exist: {parent}")
+    payload = json.dumps(data, indent=2, ensure_ascii=ensure_ascii)
+    if max_bytes is not None and len(payload.encode("utf-8")) > max_bytes:
+        raise ValueError(f"JSON payload exceeds size limit ({max_bytes} bytes): {target_path}")
+    write_text_file_safe_atomic(
+        target_path,
+        payload,
+        mode=mode,
+        preserve_existing_mode=False,
+    )
 
-    _assert_safe_regular_target(target_path)
 
-    tmp_path = parent / f".{target_path.name}.{secrets.token_hex(8)}.tmp"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    fd: int | None = None
+def _read_json_from_fd(fd: int, label: object, max_bytes: Optional[int]) -> Any:
+    """Read and parse JSON from an already-opened regular file descriptor, always closing it."""
+    fd_open = True
     try:
-        fd = os.open(tmp_path, flags, mode)
-        if hasattr(os, "fchmod"):
-            os.fchmod(fd, mode)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            fd = None
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-
-        _assert_safe_regular_target(target_path)
-        os.replace(tmp_path, target_path)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing to read non-regular file: {label}")
+        if max_bytes is not None and st.st_size > max_bytes:
+            raise ValueError(f"JSON file exceeds size limit ({st.st_size} > {max_bytes} bytes): {label}")
+        with os.fdopen(fd, "rb") as handle:
+            fd_open = False
+            raw_bytes = handle.read(max_bytes + 1) if max_bytes is not None else handle.read()
+        if max_bytes is not None and len(raw_bytes) > max_bytes:
+            raise ValueError(f"JSON file exceeds size limit ({len(raw_bytes)} > {max_bytes} bytes): {label}")
+        try:
+            return json.loads(raw_bytes.decode("utf-8"))
+        except RecursionError as exc:
+            raise ValueError(f"JSON nesting too deep: {label}") from exc
     finally:
-        if fd is not None:
+        if fd_open:
             try:
                 os.close(fd)
             except OSError:
                 pass
-        if os.path.lexists(tmp_path):
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
 
 
-def read_safe_json_file(target_path: Path) -> Any:
-    """Read and parse a regular JSON file, rejecting symlinks and special files."""
-    if not os.path.lexists(target_path):
-        raise FileNotFoundError(f"File not found: {target_path}")
-
-    _assert_safe_regular_target(target_path)
-
+def read_safe_json_at_fd(dir_fd: int, filename: str, *, max_bytes: Optional[int] = None) -> Any:
+    """Read and parse a regular JSON file inside `dir_fd`, rejecting symlinks and special files."""
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_nonblock = getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(filename, os.O_RDONLY | o_nofollow | o_nonblock, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"Refusing to read symlink target '{filename}'") from exc
+        if exc.errno in (errno.EISDIR, errno.ENXIO):
+            raise ValueError(f"Refusing to read non-regular file '{filename}'") from exc
+        raise
+    return _read_json_from_fd(fd, filename, max_bytes)
+
+
+def read_safe_json_file(target_path: Path, *, max_bytes: Optional[int] = None) -> Any:
+    """Read and parse a regular JSON file, rejecting symlinks and special files."""
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_nonblock = getattr(os, "O_NONBLOCK", 0)
     if o_nofollow:
         try:
-            fd = os.open(target_path, os.O_RDONLY | o_nofollow)
+            fd = os.open(target_path, os.O_RDONLY | o_nofollow | o_nonblock)
         except OSError as exc:
             if exc.errno == errno.ELOOP:
                 raise ValueError(f"Refusing to read symlink target: {target_path}") from exc
+            if exc.errno in (errno.EISDIR, errno.ENXIO):
+                raise ValueError(f"Refusing to read non-regular file: {target_path}") from exc
             raise
-        with os.fdopen(fd, "r", encoding="utf-8") as handle:
-            st = os.fstat(handle.fileno())
-            if not stat.S_ISREG(st.st_mode):
-                raise ValueError(f"Refusing to read non-regular file: {target_path}")
-            return json.load(handle)
+        return _read_json_from_fd(fd, target_path, max_bytes)
 
-    with open(target_path, "r", encoding="utf-8") as handle:
-        return json.load(handle)
+    if not os.path.lexists(target_path):
+        raise FileNotFoundError(f"File not found: {target_path}")
+    _assert_safe_regular_target(target_path)
+    with open(target_path, "rb") as handle:
+        st = os.fstat(handle.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing to read non-regular file: {target_path}")
+        if max_bytes is not None and st.st_size > max_bytes:
+            raise ValueError(f"JSON file exceeds size limit ({st.st_size} > {max_bytes} bytes): {target_path}")
+        raw_bytes = handle.read(max_bytes + 1) if max_bytes is not None else handle.read()
+        if max_bytes is not None and len(raw_bytes) > max_bytes:
+            raise ValueError(f"JSON file exceeds size limit ({len(raw_bytes)} > {max_bytes} bytes): {target_path}")
+        try:
+            return json.loads(raw_bytes.decode("utf-8"))
+        except RecursionError as exc:
+            raise ValueError(f"JSON nesting too deep: {target_path}") from exc
 
 
 def validate_challenge_path_parts(challenge_path: str) -> List[str]:
@@ -457,6 +720,8 @@ def write_regular_file_at_fd(
     content: str,
     *,
     exclusive: bool = False,
+    mode: Optional[int] = None,
+    preserve_existing_mode: bool = True,
 ) -> bool:
     """
     Safely write UTF-8 text to `filename` inside `dir_fd` without following symlinks
@@ -464,55 +729,120 @@ def write_regular_file_at_fd(
 
     Returns True if written, False if `exclusive=True` and the file already existed.
     """
+    encoded = content.encode("utf-8")
     o_nofollow = getattr(os, "O_NOFOLLOW")
     o_nonblock = getattr(os, "O_NONBLOCK", 0)
 
     if exclusive:
+        if _resolve_existing_regular_mode_at_fd(dir_fd, filename) is not None:
+            return False
+        final_mode = _resolve_final_mode(
+            None,
+            mode=mode,
+            preserve_existing_mode=preserve_existing_mode,
+        )
+
+        if hasattr(os, "link") and os.link in os.supports_dir_fd:
+            fd, tmp_name = _open_temp_file_at_fd(dir_fd, filename)
+            tmp_created = True
+            fd_open = True
+            link_fallback = False
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    fd_open = False
+                    handle.write(encoded)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                    if hasattr(os, "fchmod"):
+                        os.fchmod(handle.fileno(), final_mode)
+                try:
+                    os.link(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                except FileExistsError:
+                    _resolve_existing_regular_mode_at_fd(dir_fd, filename)
+                    return False
+                except OSError as exc:
+                    if exc.errno in (errno.EPERM, errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOSYS, errno.EXDEV):
+                        link_fallback = True
+                    else:
+                        raise
+                if not link_fallback:
+                    _fsync_dir_fd_best_effort(dir_fd)
+                    return True
+            finally:
+                if fd_open:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                if tmp_created:
+                    try:
+                        os.unlink(tmp_name, dir_fd=dir_fd)
+                    except OSError:
+                        pass
+
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow | o_nonblock
         try:
-            fd = os.open(filename, flags, 0o644, dir_fd=dir_fd)
+            fd = os.open(filename, flags, 0o600, dir_fd=dir_fd)
         except FileExistsError:
+            _resolve_existing_regular_mode_at_fd(dir_fd, filename)
             return False
         except OSError as exc:
             if exc.errno in (errno.ELOOP, errno.EISDIR, errno.ENXIO):
                 raise ValueError(f"Refusing to write unsafe target '{filename}'") from exc
             raise
 
+        dest_created = True
+        fd_open = True
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
                 raise ValueError(f"Refusing to write non-regular file '{filename}'")
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                fd = -1
-                handle.write(content)
+            with os.fdopen(fd, "wb") as handle:
+                fd_open = False
+                handle.write(encoded)
                 handle.flush()
+                os.fsync(handle.fileno())
+                if hasattr(os, "fchmod"):
+                    os.fchmod(handle.fileno(), final_mode)
+            dest_created = False
+            _fsync_dir_fd_best_effort(dir_fd)
+            return True
         finally:
-            if fd >= 0:
+            if fd_open:
                 try:
                     os.close(fd)
                 except OSError:
                     pass
-        return True
+            if dest_created:
+                try:
+                    os.unlink(filename, dir_fd=dir_fd)
+                except OSError:
+                    pass
 
-    _assert_safe_regular_at_fd(dir_fd, filename)
-    tmp_name = f".{filename}.{secrets.token_hex(8)}.tmp"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow | o_nonblock
-    fd = -1
-    tmp_created = False
+    existing_mode = _resolve_existing_regular_mode_at_fd(dir_fd, filename)
+    final_mode = _resolve_final_mode(
+        existing_mode,
+        mode=mode,
+        preserve_existing_mode=preserve_existing_mode,
+    )
+    fd, tmp_name = _open_temp_file_at_fd(dir_fd, filename)
+    tmp_created = True
+    fd_open = True
     try:
-        fd = os.open(tmp_name, flags, 0o644, dir_fd=dir_fd)
-        tmp_created = True
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            fd = -1
-            handle.write(content)
+        with os.fdopen(fd, "wb") as handle:
+            fd_open = False
+            handle.write(encoded)
             handle.flush()
             os.fsync(handle.fileno())
+            if hasattr(os, "fchmod"):
+                os.fchmod(handle.fileno(), final_mode)
 
-        _assert_safe_regular_at_fd(dir_fd, filename)
+        _resolve_existing_regular_mode_at_fd(dir_fd, filename)
         os.replace(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         tmp_created = False
+        _fsync_dir_fd_best_effort(dir_fd)
     finally:
-        if fd >= 0:
+        if fd_open:
             try:
                 os.close(fd)
             except OSError:
@@ -526,37 +856,212 @@ def write_regular_file_at_fd(
     return True
 
 
-def write_text_file_atomic(target_path: Path, content: str, *, mode: int = 0o644) -> None:
+def write_text_file_atomic(
+    target_path: Path,
+    content: str,
+    *,
+    mode: Optional[int] = None,
+    preserve_existing_mode: bool = True,
+) -> None:
     """Atomically write UTF-8 text to `target_path`, breaking hardlinks and rejecting symlinks."""
+    encoded = content.encode("utf-8")
     parent = target_path.parent
     if not parent.is_dir():
         raise FileNotFoundError(f"Parent directory does not exist: {parent}")
 
-    _assert_safe_regular_target(target_path)
-    tmp_path = parent / f".{target_path.name}.{secrets.token_hex(8)}.tmp"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    fd: int | None = None
+    existing_mode = _resolve_existing_regular_mode_path(target_path)
+    final_mode = _resolve_final_mode(
+        existing_mode,
+        mode=mode,
+        preserve_existing_mode=preserve_existing_mode,
+    )
+    fd, tmp_path = _open_temp_file_path(parent, target_path.name)
+    tmp_created = True
+    fd_open = True
     try:
-        fd = os.open(tmp_path, flags, mode)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            fd = None
-            handle.write(content)
+        with os.fdopen(fd, "wb") as handle:
+            fd_open = False
+            handle.write(encoded)
             handle.flush()
             os.fsync(handle.fileno())
+            if hasattr(os, "fchmod"):
+                os.fchmod(handle.fileno(), final_mode)
 
-        _assert_safe_regular_target(target_path)
+        _resolve_existing_regular_mode_path(target_path)
+        if not hasattr(os, "fchmod") and hasattr(os, "chmod"):
+            os.chmod(tmp_path, final_mode)
         os.replace(tmp_path, target_path)
+        tmp_created = False
+        _fsync_parent_dir_best_effort(parent)
     finally:
-        if fd is not None:
+        if fd_open:
             try:
                 os.close(fd)
             except OSError:
                 pass
-        if os.path.lexists(tmp_path):
+        if tmp_created:
             try:
                 os.unlink(tmp_path)
             except OSError:
                 pass
+
+
+def write_text_file_exclusive(
+    target_path: Path,
+    content: str,
+    *,
+    mode: Optional[int] = None,
+    preserve_existing_mode: bool = True,
+) -> bool:
+    """
+    Exclusively create `target_path` with UTF-8 content without overwriting.
+
+    Uses atomic hardlink publication (`os.link` from a staged temp file) where
+    supported, falling back to `O_CREAT | O_EXCL` with failure-unlink on
+    filesystems without hardlink support.
+    """
+    encoded = content.encode("utf-8")
+    parent = target_path.parent
+    if not parent.is_dir():
+        raise FileNotFoundError(f"Parent directory does not exist: {parent}")
+
+    if _resolve_existing_regular_mode_path(target_path) is not None:
+        return False
+
+    final_mode = _resolve_final_mode(
+        None,
+        mode=mode,
+        preserve_existing_mode=preserve_existing_mode,
+    )
+
+    if hasattr(os, "link"):
+        fd, tmp_path = _open_temp_file_path(parent, target_path.name)
+        tmp_created = True
+        fd_open = True
+        link_fallback = False
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                fd_open = False
+                handle.write(encoded)
+                handle.flush()
+                os.fsync(handle.fileno())
+                if hasattr(os, "fchmod"):
+                    os.fchmod(handle.fileno(), final_mode)
+            if not hasattr(os, "fchmod") and hasattr(os, "chmod"):
+                os.chmod(tmp_path, final_mode)
+            try:
+                os.link(tmp_path, target_path)
+            except FileExistsError:
+                _resolve_existing_regular_mode_path(target_path)
+                return False
+            except OSError as exc:
+                if exc.errno in (errno.EPERM, errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOSYS, errno.EXDEV):
+                    link_fallback = True
+                else:
+                    raise
+            if not link_fallback:
+                _fsync_parent_dir_best_effort(parent)
+                return True
+        finally:
+            if fd_open:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if tmp_created:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_nonblock = getattr(os, "O_NONBLOCK", 0)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow | o_nonblock
+    try:
+        fd = os.open(target_path, flags, 0o600)
+    except FileExistsError:
+        _resolve_existing_regular_mode_path(target_path)
+        return False
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EISDIR, errno.ENXIO):
+            raise ValueError(f"Refusing to write unsafe target: {target_path}") from exc
+        raise
+
+    dest_created = True
+    fd_open = True
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing to write non-regular file: {target_path}")
+        with os.fdopen(fd, "wb") as handle:
+            fd_open = False
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
+            if hasattr(os, "fchmod"):
+                os.fchmod(handle.fileno(), final_mode)
+        if not hasattr(os, "fchmod") and hasattr(os, "chmod"):
+            os.chmod(target_path, final_mode)
+        dest_created = False
+        _fsync_parent_dir_best_effort(parent)
+        return True
+    finally:
+        if fd_open:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if dest_created:
+            try:
+                os.unlink(target_path)
+            except OSError:
+                pass
+
+
+def write_text_file_safe_atomic(
+    target_path: Path,
+    content: str,
+    *,
+    mode: Optional[int] = None,
+    preserve_existing_mode: bool = True,
+) -> None:
+    """Atomically write UTF-8 text using `dir_fd` + `O_NOFOLLOW` on POSIX when supported."""
+    _ = content.encode("utf-8")
+    parent = target_path.parent
+    if not parent.is_dir():
+        raise FileNotFoundError(f"Parent directory does not exist: {parent}")
+
+    if supports_dir_fd():
+        o_dir = getattr(os, "O_DIRECTORY")
+        o_nofollow = getattr(os, "O_NOFOLLOW")
+        try:
+            dir_fd = os.open(parent.resolve(), os.O_RDONLY | o_dir | o_nofollow)
+        except PermissionError:
+            write_text_file_atomic(
+                target_path,
+                content,
+                mode=mode,
+                preserve_existing_mode=preserve_existing_mode,
+            )
+            return
+        try:
+            write_regular_file_at_fd(
+                dir_fd,
+                target_path.name,
+                content,
+                exclusive=False,
+                mode=mode,
+                preserve_existing_mode=preserve_existing_mode,
+            )
+        finally:
+            os.close(dir_fd)
+    else:
+        write_text_file_atomic(
+            target_path,
+            content,
+            mode=mode,
+            preserve_existing_mode=preserve_existing_mode,
+        )
 
 
 # ─── HTTP Origin & URL Validation ────────────────────────────────────────────

@@ -9,12 +9,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from rich.console import Console
 
 from src import ui_renderer
-from src.ai_assistant import AIAnalysisError, prepare_analysis_manifest
+from src.ai_assistant import AIAnalysisError, prepare_analysis_manifest, render_analysis_preview
 from src.hint_manager import HintManager, render_hint_unlocked, render_hints_table
 from src.script_manager import generate_script
-from src.security import parse_http_origin
+from src.security import parse_http_origin, supports_dir_fd
 from src.submission_history import render_submission_history as render_history_table
 from src.workspace_manager import _solve_web_template
 from tests.fixtures.helpers import strip_ansi
@@ -115,26 +116,106 @@ def test_pr5_res3_root_identity_mismatch_fails_closed(
     real_fstat = os.fstat
     real_lstat = os.lstat
     root_resolved = chal.resolve()
-    calls = {"lstat": 0}
+    orig_stat = real_lstat(root_resolved)
 
+    from src import ai_assistant
+
+    # 1. POSIX dir_fd path when both fd capabilities are supported
+    if supports_dir_fd() and ai_assistant._SUPPORTS_SCANDIR_FD:
+        with monkeypatch.context() as mp:
+            def _fake_fstat(fd: int) -> os.stat_result:
+                st = real_fstat(fd)
+                if (st.st_dev, st.st_ino) == (orig_stat.st_dev, orig_stat.st_ino):
+                    return other_stat
+                return st
+
+            mp.setattr(os, "fstat", _fake_fstat)
+            with pytest.raises(AIAnalysisError, match="changed during validation"):
+                prepare_analysis_manifest(chal)
+
+    # 2. Non-POSIX fallback path: identity changes only after resolver returns
     with monkeypatch.context() as mp:
-        def _fake_fstat(fd: int) -> os.stat_result:
-            st = real_fstat(fd)
-            if st.st_ino == os.lstat(root_resolved).st_ino and st.st_dev == os.lstat(root_resolved).st_dev:
-                return other_stat
-            return st
+        mp.setattr(ai_assistant, "supports_dir_fd", lambda: False)
+        orig_resolver = ai_assistant._resolve_analysis_root_with_identity
+        state = {"resolved_done": False}
+
+        def _wrapped_resolver(path: Path) -> tuple[Path, tuple[int, int]]:
+            res = orig_resolver(path)
+            state["resolved_done"] = True
+            return res
 
         def _fake_lstat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
-            if Path(path) == root_resolved:
-                calls["lstat"] += 1
-                if calls["lstat"] > 1:
-                    return other_stat
+            if state["resolved_done"] and Path(path) == root_resolved:
+                return other_stat
             return real_lstat(path, *args, **kwargs)
 
-        mp.setattr(os, "fstat", _fake_fstat)
+        mp.setattr(ai_assistant, "_resolve_analysis_root_with_identity", _wrapped_resolver)
         mp.setattr(os, "lstat", _fake_lstat)
         with pytest.raises(AIAnalysisError, match="changed during validation"):
             prepare_analysis_manifest(chal)
+
+
+@pytest.mark.unit
+def test_pr6_4898168410_overlapping_configured_secret_and_flag_redaction(tmp_path: Path) -> None:
+    chal = tmp_path / "chal_overlap"
+    chal.mkdir()
+    (chal / ".challenge.json").write_text(json.dumps({"id": 4, "name": "overlap"}), encoding="utf-8")
+    (chal / "CTF{inner}remaining_private_suffix.py").write_text("x = 1\n", encoding="utf-8")
+    (chal / "CTF{inner_tail}.py").write_text("y = 2\n", encoding="utf-8")
+
+    manifest = prepare_analysis_manifest(
+        chal,
+        extra_secrets=("CTF{inner}remaining_private_suffix", "CTF{inner"),
+        flag_format="CTF{}",
+    )
+    assert manifest.included_files == ()
+    assert manifest.prepared_payload_bytes == b""
+    excluded_paths = [
+        e.relative_path for e in manifest.excluded_entries if e.category == "sensitive_credential"
+    ]
+    assert len(excluded_paths) == 2
+    for rel in excluded_paths:
+        assert "remaining_private_suffix" not in rel
+        assert "_tail" not in rel
+        assert "inner" not in rel
+        assert "[REDACTED]" in rel
+
+    with ui_renderer.console.capture() as cap:
+        render_analysis_preview(manifest, dry_run=True)
+    preview = strip_ansi(cap.get())
+    assert "remaining_private_suffix" not in preview
+    assert "_tail" not in preview
+
+
+@pytest.mark.unit
+def test_pr6_4898168420_tree_panel_labels_not_double_interpreted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    evil_dir = tmp_path / "[link=evil]"
+    evil_chal = evil_dir / "[bold red]INJECT"
+    evil_chal.mkdir(parents=True)
+
+    term_console = Console(force_terminal=True, color_system="truecolor", width=120)
+    with monkeypatch.context() as mp:
+        mp.setattr(ui_renderer, "console", term_console)
+        with term_console.capture() as cap_init:
+            ui_renderer.render_workspace_init(evil_dir, "Event", "https://ctf.example.invalid")
+        with term_console.capture() as cap_chal:
+            ui_renderer.render_challenge_added(evil_chal, {"meta": evil_chal / ".challenge.json"})
+
+    init_raw = cap_init.get()
+    init_plain = strip_ansi(init_raw)
+    assert ";evil" not in init_raw
+    assert "evil\x1b\\" not in init_raw
+    assert "[link=evil]/" in init_plain
+
+    chal_raw = cap_chal.get()
+    chal_plain = strip_ansi(chal_raw)
+    assert "\x1b]8;" not in chal_raw
+    panel_part = chal_plain.split("  cd ", 1)[0]
+    assert "[link=evil]/" in panel_part
+    assert "[bold red]INJECT/" in panel_part
 
 
 # ── SEC-08: Rich markup escaping & control-char stripping ─────────────────────

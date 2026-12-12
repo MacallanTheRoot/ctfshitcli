@@ -14,6 +14,7 @@ Design:
 import asyncio
 import json
 import logging
+import os
 import re
 import time
 from pathlib import Path
@@ -25,8 +26,10 @@ from watchdog.observers import Observer
 from src.api_client import APIError, CTFdAPIClient
 from src.config_manager import ConfigManager
 from src.discord_notifier import send_flag_notification
+from src.security import read_safe_json_file, redact_text
 from src.submission_history import log_attempt
 from src.ui_renderer import _safe_markup_text, console
+from src.workspace_manager import MAX_META_JSON_BYTES, update_challenge_meta
 
 logger = logging.getLogger(__name__)
 
@@ -99,7 +102,7 @@ class FlagFileHandler(FileSystemEventHandler):
         meta_path = challenge_dir / ".challenge.json"
 
         # 1. Read metadata to get challenge ID
-        if not meta_path.exists():
+        if not os.path.lexists(meta_path):
             console.print(
                 f"[yellow]⚠ Auto-Submit:[/yellow] Captured '{_safe_markup_text(flag)}' in {_safe_markup_text(challenge_dir.name)}, "
                 f"but no .challenge.json found. Skipping."
@@ -107,11 +110,12 @@ class FlagFileHandler(FileSystemEventHandler):
             return
 
         try:
-            with open(meta_path, "r", encoding="utf-8") as f:
-                meta = json.load(f)
-        except (json.JSONDecodeError, OSError) as e:
+            meta = read_safe_json_file(meta_path, max_bytes=MAX_META_JSON_BYTES)
+            if not isinstance(meta, dict):
+                raise ValueError("Invalid .challenge.json: expected JSON object.")
+        except (json.JSONDecodeError, OSError, ValueError) as e:
             console.print(
-                f"[red]✗ Auto-Submit:[/red] Failed to read metadata in {_safe_markup_text(challenge_dir.name)}: {_safe_markup_text(e)}"
+                f"[red]✗ Auto-Submit:[/red] Failed to read metadata in {_safe_markup_text(challenge_dir.name)}: {_safe_markup_text(redact_text(str(e)))}"
             )
             return
 
@@ -139,16 +143,17 @@ class FlagFileHandler(FileSystemEventHandler):
         else:
             if status == "correct":
                 console.print(f"  [bold green]✔ Correct![/bold green] {_safe_markup_text(message)}")
-                
-                # Update local metadata as solved
-                meta["solved"] = True
-                meta["flag"] = flag
+
+                # Update local metadata atomically without clobbering concurrent fields
                 try:
-                    with open(meta_path, "w", encoding="utf-8") as f:
-                        json.dump(meta, f, indent=2)
-                except OSError:
-                    pass
-                
+                    if not update_challenge_meta(challenge_dir, solved=True, flag=flag):
+                        console.print("  [yellow]⚠ Could not update .challenge.json: file not found.[/yellow]")
+                except (OSError, ValueError) as e:
+                    logger.error("WatchDaemon: Failed to update .challenge.json: %s", redact_text(str(e)))
+                    console.print(
+                        f"  [yellow]⚠ Could not update .challenge.json:[/yellow] {_safe_markup_text(redact_text(str(e)))}"
+                    )
+
                 # Trigger Discord notification if configured
                 webhook_url = self.config.discord_webhook_url
                 if webhook_url:
@@ -167,7 +172,7 @@ class FlagFileHandler(FileSystemEventHandler):
                 console.print(f"  [bold red]✗ Incorrect.[/bold red] {_safe_markup_text(message)}")
 
         # 3. Log attempt locally
-        log_attempt(
+        if not log_attempt(
             challenge_dir=challenge_dir,
             challenge_id=challenge_id,
             challenge_name=challenge_name,
@@ -175,7 +180,8 @@ class FlagFileHandler(FileSystemEventHandler):
             result=status,
             message=message,
             source="watch",
-        )
+        ):
+            console.print("  [yellow]⚠ Could not persist local submission history (attempts.json).[/yellow]")
 
 
 async def start_watch_daemon(

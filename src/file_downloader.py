@@ -58,6 +58,7 @@ from src.security import (
     supports_dir_fd,
     write_regular_file_at_fd,
     write_text_file_atomic,
+    write_text_file_exclusive,
 )
 
 logger = logging.getLogger(__name__)
@@ -689,20 +690,16 @@ def _safe_update_challenge_description(
             raise ValueError("Refusing symlink or non-regular README.md")
         content = readme_path.read_text(encoding="utf-8")
         if placeholder in content:
-            write_text_file_atomic(readme_path, content.replace(placeholder, description), mode=0o644)
+            write_text_file_atomic(
+                readme_path,
+                content.replace(placeholder, description),
+                preserve_existing_mode=True,
+            )
             logger.info("Updated README.md with description for challenge #%d", challenge_id)
     else:
         desc_path = dest_dir / "challenge_description.md"
-        if os.path.lexists(desc_path):
-            st_desc = os.lstat(desc_path)
-            if stat.S_ISLNK(st_desc.st_mode) or not stat.S_ISREG(st_desc.st_mode):
-                raise ValueError("Refusing symlink or non-regular challenge_description.md")
-            return
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(desc_path, flags, 0o644)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(description)
-        logger.info("Created challenge_description.md for challenge #%d", challenge_id)
+        if write_text_file_exclusive(desc_path, description):
+            logger.info("Created challenge_description.md for challenge #%d", challenge_id)
 
 
 async def download_challenge_files(
