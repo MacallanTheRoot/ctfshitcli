@@ -247,10 +247,8 @@ Date: {datetime.now().strftime("%Y-%m-%d")}
 """
 
 import requests
-import urllib3
-
-# Disable insecure request warnings if using proxy/self-signed certs
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+# import urllib3
+# urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 # ─── Configuration ─────────────────────────────────────────────────────────
 
@@ -265,7 +263,7 @@ PROXIES = {{
 def main():
     session = requests.Session()
     session.proxies.update(PROXIES)
-    session.verify = False # Ignore proxy cert errors
+    session.verify = True  # Set to False only for local proxy/self-signed lab targets
     
     print(f"[*] Targeting {{TARGET_URL}}")
 

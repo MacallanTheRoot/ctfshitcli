@@ -22,7 +22,7 @@ from urllib.parse import urlparse
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field, field_validator
 
-from src.security import read_safe_json_file, redact_text, sanitize_url
+from src.security import read_safe_json_file, redact_text, sanitize_url, validate_discord_webhook_url
 
 logger = logging.getLogger(__name__)
 
@@ -92,12 +92,7 @@ class CTFdConfig(BaseModel):
         """Normalize Discord webhook URL; accept None to disable notifications."""
         if v is None or str(v).strip() == "":
             return None
-        url = str(v).strip().rstrip("/")
-        if not (url.startswith("https://") or url.startswith("http://")):
-            raise ValueError(
-                "discord_webhook_url must start with http:// or https:// (value redacted)"
-            )
-        return url
+        return validate_discord_webhook_url(str(v))
 
     @field_validator("ctf_url", mode="before")
     @classmethod

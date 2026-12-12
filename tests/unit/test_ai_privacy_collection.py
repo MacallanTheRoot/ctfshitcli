@@ -431,37 +431,32 @@ def test_bounded_directory_enumeration_posix_and_fallback(
     def _forbid_listdir(*_args: object, **_kwargs: object) -> list[str]:
         raise AssertionError("Unbounded os.listdir() must not be used in AI walkers")
 
-    monkeypatch.setattr(os, "listdir", _forbid_listdir)
-
     for posix_mode in (True, False):
-        if posix_mode:
-            monkeypatch.undo()
-            monkeypatch.setattr(os, "listdir", _forbid_listdir)
-        else:
-            monkeypatch.setattr("src.ai_assistant.supports_dir_fd", lambda: False)
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "listdir", _forbid_listdir)
+            if not posix_mode:
+                mp.setattr("src.ai_assistant.supports_dir_fd", lambda: False)
 
-        # 1. Exact budget boundary: 6 total entries (.challenge.json, a_dir, b.py, c.py, a_dir/x.py, a_dir/y.py)
-        exact_manifest = prepare_analysis_manifest(chal, limits=AIResourceLimits(max_visited_entries=6))
-        assert [f.relative_path for f in exact_manifest.included_files] == [
-            "a_dir/x.py",
-            "a_dir/y.py",
-            "b.py",
-            "c.py",
-        ]
-        assert exact_manifest.limit_stop_reason is None
+            # 1. Exact budget boundary: 6 total entries (.challenge.json, a_dir, b.py, c.py, a_dir/x.py, a_dir/y.py)
+            exact_manifest = prepare_analysis_manifest(chal, limits=AIResourceLimits(max_visited_entries=6))
+            assert [f.relative_path for f in exact_manifest.included_files] == [
+                "a_dir/x.py",
+                "a_dir/y.py",
+                "b.py",
+                "c.py",
+            ]
+            assert exact_manifest.limit_stop_reason is None
 
-        # 2. Overflow by 1: max_visited_entries=5 -> root takes 4, a_dir needs 2 (> remaining 1)
-        overflow_manifest = prepare_analysis_manifest(chal, limits=AIResourceLimits(max_visited_entries=5))
-        assert overflow_manifest.limit_stop_reason is not None
-        assert "visited entries" in overflow_manifest.limit_stop_reason
-        assert any(
-            e.relative_path == "a_dir" and e.category == "resource_limit_excluded"
-            for e in overflow_manifest.excluded_entries
-        )
+            # 2. Overflow by 1: max_visited_entries=5 -> root takes 4, a_dir needs 2 (> remaining 1)
+            overflow_manifest = prepare_analysis_manifest(chal, limits=AIResourceLimits(max_visited_entries=5))
+            assert overflow_manifest.limit_stop_reason is not None
+            assert "visited entries" in overflow_manifest.limit_stop_reason
+            assert any(
+                e.relative_path == "a_dir" and e.category == "resource_limit_excluded"
+                for e in overflow_manifest.excluded_entries
+            )
 
     # 3. Oversized directory with instrumented os.scandir() + mid-iteration OSError cleanup
-    monkeypatch.undo()
-    monkeypatch.setattr(os, "listdir", _forbid_listdir)
     big_chal = tmp_path / "chal_big_enum"
     big_chal.mkdir()
     (big_chal / ".challenge.json").write_text(json.dumps({"id": 15, "name": "big_enum"}), encoding="utf-8")
@@ -503,28 +498,28 @@ def test_bounded_directory_enumeration_posix_and_fallback(
             stats["yielded"] = int(stats["yielded"]) + 1  # type: ignore[arg-type]
             return entry
 
-    monkeypatch.setattr(os, "scandir", lambda p: _InstrumentedScandir(p))
-    big_manifest = prepare_analysis_manifest(big_chal, limits=AIResourceLimits(max_visited_entries=4))
-    assert big_manifest.limit_stop_reason is not None
-    assert "visited entries" in big_manifest.limit_stop_reason
-    assert int(stats["opened"]) >= 1  # type: ignore[arg-type]
-    assert stats["closed"] == stats["opened"]
-    assert int(stats["yielded"]) <= 5  # type: ignore[arg-type]  # remaining (4) + 1 overflow-detection entry
-    from src.security import supports_dir_fd as _real_supports_dir_fd
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "listdir", _forbid_listdir)
+        mp.setattr(os, "scandir", lambda p: _InstrumentedScandir(p))
+        big_manifest = prepare_analysis_manifest(big_chal, limits=AIResourceLimits(max_visited_entries=4))
+        assert big_manifest.limit_stop_reason is not None
+        assert "visited entries" in big_manifest.limit_stop_reason
+        assert int(stats["opened"]) >= 1  # type: ignore[arg-type]
+        assert stats["closed"] == stats["opened"]
+        assert int(stats["yielded"]) <= 5  # type: ignore[arg-type]  # remaining (4) + 1 overflow-detection entry
+        from src.security import supports_dir_fd as _real_supports_dir_fd
 
-    if _real_supports_dir_fd():
-        assert int in stats["target_types"]  # type: ignore[operator]
+        if _real_supports_dir_fd():
+            assert int in stats["target_types"]  # type: ignore[operator]
 
-    # Fallback mode with instrumented scandir receives Path
-    stats = {"opened": 0, "closed": 0, "yielded": 0, "target_types": []}
-    monkeypatch.setattr("src.ai_assistant.supports_dir_fd", lambda: False)
-    big_fallback = prepare_analysis_manifest(big_chal, limits=AIResourceLimits(max_visited_entries=4))
-    assert big_fallback.limit_stop_reason is not None
-    assert Path in stats["target_types"] or any(issubclass(t, Path) for t in stats["target_types"])  # type: ignore[arg-type]
+        # Fallback mode with instrumented scandir receives Path
+        stats = {"opened": 0, "closed": 0, "yielded": 0, "target_types": []}
+        mp.setattr("src.ai_assistant.supports_dir_fd", lambda: False)
+        big_fallback = prepare_analysis_manifest(big_chal, limits=AIResourceLimits(max_visited_entries=4))
+        assert big_fallback.limit_stop_reason is not None
+        assert Path in stats["target_types"] or any(issubclass(t, Path) for t in stats["target_types"])  # type: ignore[arg-type]
 
-    # Mid-iteration OSError must close scandir cleanly AND charge yielded entries against siblings
-    monkeypatch.undo()
-    monkeypatch.setattr(os, "listdir", _forbid_listdir)
+    # Mid-iteration OSError must close scandir cleanly AND charge yielded entries against siblings (POSIX & fallback)
     sibling_chal = tmp_path / "chal_mid_err"
     sibling_chal.mkdir()
     (sibling_chal / ".challenge.json").write_text(json.dumps({"id": 16, "name": "mid_err"}), encoding="utf-8")
@@ -535,23 +530,28 @@ def test_bounded_directory_enumeration_posix_and_fallback(
     (sibling_chal / "b_dir" / "3.py").write_text("b = 3\n", encoding="utf-8")
     (sibling_chal / "b_dir" / "4.py").write_text("b = 4\n", encoding="utf-8")
 
-    stats = {"opened": 0, "closed": 0, "yielded": 0, "target_types": []}
+    for use_fallback in (False, True):
+        stats = {"opened": 0, "closed": 0, "yielded": 0, "target_types": []}
 
-    def _scandir_fail_a_err(p: object) -> object:
-        # Fail after 1 entry when scanning a_err (opened after root's 3 entries)
-        if int(stats["opened"]) == 1:  # type: ignore[arg-type]
-            return _InstrumentedScandir(p, fail_after=1)
-        return _InstrumentedScandir(p)
+        def _scandir_fail_a_err(p: object) -> object:
+            # Fail after 1 entry when scanning a_err (opened after root's 3 entries)
+            if int(stats["opened"]) == 1:  # type: ignore[arg-type]
+                return _InstrumentedScandir(p, fail_after=1)
+            return _InstrumentedScandir(p)
 
-    monkeypatch.setattr(os, "scandir", _scandir_fail_a_err)
-    # Budget 5: root uses 3 (.challenge.json, a_err, b_dir), a_err yields 1 before OSError (4 total),
-    # leaving 1 entry for b_dir which has 2 entries -> b_dir overflows budget!
-    err_manifest = prepare_analysis_manifest(sibling_chal, limits=AIResourceLimits(max_visited_entries=5))
-    assert int(stats["opened"]) >= 2  # type: ignore[arg-type]
-    assert stats["closed"] == stats["opened"]
-    assert err_manifest.limit_stop_reason is not None
-    assert "visited entries" in err_manifest.limit_stop_reason
-    assert err_manifest.included_files == ()
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "listdir", _forbid_listdir)
+            mp.setattr(os, "scandir", _scandir_fail_a_err)
+            if use_fallback:
+                mp.setattr("src.ai_assistant.supports_dir_fd", lambda: False)
+            # Budget 5: root uses 3 (.challenge.json, a_err, b_dir), a_err yields 1 before OSError (4 total),
+            # leaving 1 entry for b_dir which has 2 entries -> b_dir overflows budget!
+            err_manifest = prepare_analysis_manifest(sibling_chal, limits=AIResourceLimits(max_visited_entries=5))
+        assert int(stats["opened"]) >= 2  # type: ignore[arg-type]
+        assert stats["closed"] == stats["opened"]
+        assert err_manifest.limit_stop_reason is not None
+        assert "visited entries" in err_manifest.limit_stop_reason
+        assert err_manifest.included_files == ()
 
 
 @pytest.mark.unit
@@ -591,10 +591,10 @@ async def test_analysis_root_classification_depth_budget_inaccessible_and_zero_n
     budget_dir.mkdir()
     for i in range(8):
         (budget_dir / f"f{i}.py").write_text("x = 1\n", encoding="utf-8")
-    monkeypatch.setattr(ai_assistant, "_ROOT_CLASSIFICATION_MAX_ENTRIES", 5)
-    with pytest.raises(AIAnalysisError, match="too large"):
-        resolve_analysis_root(budget_dir)
-    monkeypatch.undo()
+    with monkeypatch.context() as mp:
+        mp.setattr(ai_assistant, "_ROOT_CLASSIFICATION_MAX_ENTRIES", 5)
+        with pytest.raises(AIAnalysisError, match="too large"):
+            resolve_analysis_root(budget_dir)
 
     # 5. Relevant directory beyond classification depth rejected
     too_deep = tmp_path / "too_deep"
@@ -613,10 +613,10 @@ async def test_analysis_root_classification_depth_budget_inaccessible_and_zero_n
             raise PermissionError("Injected EACCES on locked_child")
         return real_scandir(path_or_fd)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(os, "scandir", _deny_child_scandir)
-    with pytest.raises(AIAnalysisError, match="(?i)inaccessible"):
-        resolve_analysis_root(locked)
-    monkeypatch.undo()
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "scandir", _deny_child_scandir)
+        with pytest.raises(AIAnalysisError, match="(?i)inaccessible"):
+            resolve_analysis_root(locked)
 
     # 7. Zero outbound requests when root classification fails
     http_calls = 0
@@ -626,12 +626,13 @@ async def test_analysis_root_classification_depth_budget_inaccessible_and_zero_n
         http_calls += 1
         raise AssertionError("Outbound network call must not occur on root classification failure")
 
-    monkeypatch.setattr(aiohttp, "ClientSession", _forbid_http)
-    ok = await ai_assistant.analyze_challenge_with_llm(
-        too_deep,
-        "AIzaSySyntheticTestKey0001",
-        auto_approve=True,
-    )
+    with monkeypatch.context() as mp:
+        mp.setattr(aiohttp, "ClientSession", _forbid_http)
+        ok = await ai_assistant.analyze_challenge_with_llm(
+            too_deep,
+            "AIzaSySyntheticTestKey0001",
+            auto_approve=True,
+        )
     assert ok is False
     assert http_calls == 0
 
@@ -645,16 +646,16 @@ async def test_analysis_root_classification_depth_budget_inaccessible_and_zero_n
     )
     (marked_parent / "nested_chal" / "nested_secret.py").write_text("NESTED_CANARY = 1\n", encoding="utf-8")
     for use_fallback in (False, True):
-        if use_fallback:
-            monkeypatch.setattr("src.ai_assistant.supports_dir_fd", lambda: False)
-        m_parent = prepare_analysis_manifest(marked_parent)
+        with monkeypatch.context() as mp:
+            if use_fallback:
+                mp.setattr("src.ai_assistant.supports_dir_fd", lambda: False)
+            m_parent = prepare_analysis_manifest(marked_parent)
         assert [f.relative_path for f in m_parent.included_files] == ["parent.py"]
         assert "NESTED_CANARY" not in m_parent.prepared_payload_bytes.decode("utf-8")
         assert any(
             e.relative_path == "nested_chal" and e.category == "excluded_directory"
             for e in m_parent.excluded_entries
         )
-    monkeypatch.undo()
 
     # 9. Flag-matching filename is redacted in ExcludedAnalysisEntry, and lone surrogates are safe
     flag_dir = tmp_path / "flag_name_chal"
@@ -662,6 +663,12 @@ async def test_analysis_root_classification_depth_budget_inaccessible_and_zero_n
     (flag_dir / ".challenge.json").write_text(json.dumps({"id": 23, "name": "flagname"}), encoding="utf-8")
     (flag_dir / "CTF{secret_flag_in_filename}.py").write_text("x = 1\n", encoding="utf-8")
     m_flag = prepare_analysis_manifest(flag_dir, flag_format="CTF{}")
+    assert m_flag.included_files == ()
+    assert "secret_flag_in_filename" not in m_flag.prepared_payload_bytes.decode("utf-8")
+    assert any(
+        e.category == "sensitive_credential" and "[REDACTED]" in e.relative_path
+        for e in m_flag.excluded_entries
+    )
     assert all("secret_flag_in_filename" not in e.relative_path for e in m_flag.excluded_entries)
     assert ai_assistant._safe_utf8_display_path("bad_\ud800_name.py") is not None
 

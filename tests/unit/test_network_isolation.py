@@ -85,3 +85,21 @@ def test_restore_isolated_env_removes_originally_absent_and_restores_present() -
 
     assert "POLL_INTERVAL" not in os.environ
     assert os.environ["CTF_URL"] == "https://original.example.invalid"
+
+
+@pytest.mark.unit
+def test_monkeypatch_undo_in_test_does_not_disable_autouse_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    initial_home = os.environ["HOME"]
+    initial_cwd = os.getcwd()
+
+    monkeypatch.setenv("CTF_TOKEN", "temporary_dummy")
+    monkeypatch.undo()
+
+    assert os.environ["HOME"] == initial_home
+    assert os.getcwd() == initial_cwd
+    with pytest.raises(RuntimeError, match="Blocked outbound network access"):
+        socket.getaddrinfo("example.com", 443)
+    with pytest.raises(RuntimeError, match="Blocked outbound network access"):
+        socket.create_connection(("93.184.216.34", 80), timeout=1)

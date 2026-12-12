@@ -18,7 +18,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from src.api_client import CTFdAPIClient, APIError, NotFoundError
-from src.ui_renderer import console, render_error, render_success, render_warning
+from src.ui_renderer import _safe_markup_text, console, render_error, render_success, render_warning
 
 logger = logging.getLogger(__name__)
 
@@ -39,7 +39,7 @@ def render_hints_table(hints: List[Dict[str, Any]], challenge_name: str) -> None
         return
 
     table = Table(
-        title=f"[bold cyan]💡 Hints — {challenge_name}[/bold cyan]",
+        title=f"[bold cyan]💡 Hints — {_safe_markup_text(challenge_name)}[/bold cyan]",
         border_style="bright_black",
         header_style="bold cyan",
         show_lines=False,
@@ -51,13 +51,14 @@ def render_hints_table(hints: List[Dict[str, Any]], challenge_name: str) -> None
     table.add_column("Content",  style="white",       width=50, no_wrap=False)
 
     for hint in hints:
-        hint_id  = str(hint.get("id", "?"))
-        cost     = str(hint.get("cost", 0))
+        hint_id  = _safe_markup_text(hint.get("id", "?"))
+        cost     = _safe_markup_text(hint.get("cost", 0))
         content  = hint.get("content")
 
         if content:
             status  = "[bold green]🔓 Unlocked[/bold green]"
-            preview = content[:120] + ("…" if len(content) > 120 else "")
+            raw_preview = content[:120] + ("…" if len(content) > 120 else "")
+            preview = _safe_markup_text(raw_preview)
         else:
             status  = "[dim red]🔒 Locked[/dim red]"
             preview = "[dim]—[/dim]"
@@ -69,9 +70,10 @@ def render_hints_table(hints: List[Dict[str, Any]], challenge_name: str) -> None
 
 def render_hint_unlocked(hint: Dict[str, Any]) -> None:
     """Render a single unlocked hint's content in a panel."""
-    content_text = hint.get("content") or "[dim]No content returned.[/dim]"
-    cost         = hint.get("cost", 0)
-    hint_id      = hint.get("id", "?")
+    raw_content  = hint.get("content")
+    content_text = _safe_markup_text(raw_content) if raw_content else "[dim]No content returned.[/dim]"
+    cost         = _safe_markup_text(hint.get("cost", 0))
+    hint_id      = _safe_markup_text(hint.get("id", "?"))
 
     body = (
         f"[bold]Hint #{hint_id}[/bold]  "
@@ -173,7 +175,7 @@ class HintManager:
             return hint
 
         # 3. Show cost and request confirmation (unless --yes was passed)
-        cost = hint.get("cost", 0)
+        cost = _safe_markup_text(hint.get("cost", 0))
         if not confirmed:
             console.print(
                 f"\n[bold yellow]⚠  This hint costs [white]{cost}[/white] points.[/bold yellow]"
