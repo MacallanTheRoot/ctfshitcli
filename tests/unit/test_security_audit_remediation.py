@@ -9,12 +9,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from rich.console import Console
 
-from src import ai_assistant, ui_renderer
+from src import ui_renderer
 from src.ai_assistant import AIAnalysisError, prepare_analysis_manifest, render_analysis_preview
 from src.hint_manager import HintManager, render_hint_unlocked, render_hints_table
 from src.script_manager import generate_script
-from src.security import parse_http_origin
+from src.security import parse_http_origin, supports_dir_fd
 from src.submission_history import render_submission_history as render_history_table
 from src.workspace_manager import _solve_web_template
 from tests.fixtures.helpers import strip_ansi
@@ -117,19 +118,20 @@ def test_pr5_res3_root_identity_mismatch_fails_closed(
     root_resolved = chal.resolve()
     orig_stat = real_lstat(root_resolved)
 
-    # 1. POSIX dir_fd path: identity changes after resolver records orig_stat
-    with monkeypatch.context() as mp:
-        mp.setattr(ai_assistant, "supports_dir_fd", lambda: True)
+    from src import ai_assistant
 
-        def _fake_fstat(fd: int) -> os.stat_result:
-            st = real_fstat(fd)
-            if (st.st_dev, st.st_ino) == (orig_stat.st_dev, orig_stat.st_ino):
-                return other_stat
-            return st
+    # 1. POSIX dir_fd path when both fd capabilities are supported
+    if supports_dir_fd() and ai_assistant._SUPPORTS_SCANDIR_FD:
+        with monkeypatch.context() as mp:
+            def _fake_fstat(fd: int) -> os.stat_result:
+                st = real_fstat(fd)
+                if (st.st_dev, st.st_ino) == (orig_stat.st_dev, orig_stat.st_ino):
+                    return other_stat
+                return st
 
-        mp.setattr(os, "fstat", _fake_fstat)
-        with pytest.raises(AIAnalysisError, match="changed during validation"):
-            prepare_analysis_manifest(chal)
+            mp.setattr(os, "fstat", _fake_fstat)
+            with pytest.raises(AIAnalysisError, match="changed during validation"):
+                prepare_analysis_manifest(chal)
 
     # 2. Non-POSIX fallback path: identity changes only after resolver returns
     with monkeypatch.context() as mp:
@@ -186,20 +188,34 @@ def test_pr6_4898168410_overlapping_configured_secret_and_flag_redaction(tmp_pat
 
 
 @pytest.mark.unit
-def test_pr6_4898168420_tree_panel_labels_not_double_interpreted(tmp_path: Path) -> None:
+def test_pr6_4898168420_tree_panel_labels_not_double_interpreted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     evil_dir = tmp_path / "[link=evil]"
-    evil_chal = evil_dir / "[bold red]INJECT[/bold red]"
+    evil_chal = evil_dir / "[bold red]INJECT"
     evil_chal.mkdir(parents=True)
 
-    with ui_renderer.console.capture() as cap:
-        ui_renderer.render_workspace_init(evil_dir, "Event", "https://ctf.example.invalid")
-        ui_renderer.render_challenge_added(evil_chal, {"meta": evil_chal / ".challenge.json"})
+    term_console = Console(force_terminal=True, color_system="truecolor", width=120)
+    with monkeypatch.context() as mp:
+        mp.setattr(ui_renderer, "console", term_console)
+        with term_console.capture() as cap_init:
+            ui_renderer.render_workspace_init(evil_dir, "Event", "https://ctf.example.invalid")
+        with term_console.capture() as cap_chal:
+            ui_renderer.render_challenge_added(evil_chal, {"meta": evil_chal / ".challenge.json"})
 
-    raw = cap.get()
-    plain = strip_ansi(raw)
-    assert "\x1b]8;" not in raw
-    assert "[link=evil]" in plain
-    assert "[bold red]INJECT[/bold red]" in plain
+    init_raw = cap_init.get()
+    init_plain = strip_ansi(init_raw)
+    assert ";evil" not in init_raw
+    assert "evil\x1b\\" not in init_raw
+    assert "[link=evil]/" in init_plain
+
+    chal_raw = cap_chal.get()
+    chal_plain = strip_ansi(chal_raw)
+    assert "\x1b]8;" not in chal_raw
+    panel_part = chal_plain.split("  cd ", 1)[0]
+    assert "[link=evil]/" in panel_part
+    assert "[bold red]INJECT/" in panel_part
 
 
 # ── SEC-08: Rich markup escaping & control-char stripping ─────────────────────

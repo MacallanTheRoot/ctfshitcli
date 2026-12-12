@@ -103,6 +103,13 @@ def log_attempt(
                         return False
                     attempts.append(entry)
                     payload = json.dumps(attempts, indent=2, ensure_ascii=False)
+                    if len(payload.encode("utf-8")) > MAX_ATTEMPTS_JSON_BYTES:
+                        logger.error(
+                            "Refusing to overwrite %s: serialized size exceeds %d bytes",
+                            ATTEMPTS_FILENAME,
+                            MAX_ATTEMPTS_JSON_BYTES,
+                        )
+                        return False
                     write_regular_file_at_fd(
                         dir_fd,
                         ATTEMPTS_FILENAME,
@@ -124,6 +131,13 @@ def log_attempt(
                     return False
                 attempts.append(entry)
                 payload = json.dumps(attempts, indent=2, ensure_ascii=False)
+                if len(payload.encode("utf-8")) > MAX_ATTEMPTS_JSON_BYTES:
+                    logger.error(
+                        "Refusing to overwrite %s: serialized size exceeds %d bytes",
+                        ATTEMPTS_FILENAME,
+                        MAX_ATTEMPTS_JSON_BYTES,
+                    )
+                    return False
                 write_text_file_atomic(
                     attempts_path,
                     payload,

@@ -498,7 +498,7 @@ def init_workspace(
                 created_gitkeep = True
             logger.info(f"Created notes directory: {notes_dir}")
 
-        write_secure_json_file(config_file, config_data, mode=0o600)
+        write_secure_json_file(config_file, config_data, mode=0o600, max_bytes=MAX_CONFIG_JSON_BYTES)
         logger.info(f"Created workspace config: {config_file}")
     except Exception:
         if created_gitkeep:
@@ -684,6 +684,7 @@ def add_challenge(
         challenge_dir, leaf_fd = ensure_safe_workspace_subdirs(root_resolved, parts)
         try:
             with directory_write_lock(challenge_dir, dir_fd=leaf_fd):
+                has_existing = True
                 try:
                     existing_meta = read_safe_json_at_fd(
                         leaf_fd,
@@ -691,6 +692,7 @@ def add_challenge(
                         max_bytes=MAX_META_JSON_BYTES,
                     )
                 except FileNotFoundError:
+                    has_existing = False
                     existing_meta = None
                 except json.JSONDecodeError as exc:
                     raise ValueError(
@@ -698,7 +700,7 @@ def add_challenge(
                         "refusing to overwrite existing metadata."
                     ) from exc
 
-                if existing_meta is not None and not isinstance(existing_meta, dict):
+                if has_existing and not isinstance(existing_meta, dict):
                     raise ValueError(
                         f"Invalid {CHALLENGE_META_FILENAME} in {challenge_dir}: expected JSON object."
                     )
@@ -712,6 +714,10 @@ def add_challenge(
                     challenge_dir=challenge_dir,
                 )
                 meta_payload = json.dumps(meta_data, indent=2)
+                if len(meta_payload.encode("utf-8")) > MAX_META_JSON_BYTES:
+                    raise ValueError(
+                        f"{CHALLENGE_META_FILENAME} exceeds size limit ({MAX_META_JSON_BYTES} bytes) in {challenge_dir}."
+                    )
 
                 created = {"root": challenge_dir}
                 challenge_txt_path = challenge_dir / "challenge.txt"
@@ -736,9 +742,11 @@ def add_challenge(
         challenge_dir = ensure_contained_path(root_resolved, intended_dir, allow_equal=False)
         with directory_write_lock(challenge_dir):
             meta_path = challenge_dir / CHALLENGE_META_FILENAME
+            has_existing = True
             try:
                 existing_meta = read_safe_json_file(meta_path, max_bytes=MAX_META_JSON_BYTES)
             except FileNotFoundError:
+                has_existing = False
                 existing_meta = None
             except json.JSONDecodeError as exc:
                 raise ValueError(
@@ -746,7 +754,7 @@ def add_challenge(
                     "refusing to overwrite existing metadata."
                 ) from exc
 
-            if existing_meta is not None and not isinstance(existing_meta, dict):
+            if has_existing and not isinstance(existing_meta, dict):
                 raise ValueError(
                     f"Invalid {CHALLENGE_META_FILENAME} in {challenge_dir}: expected JSON object."
                 )
@@ -760,6 +768,10 @@ def add_challenge(
                 challenge_dir=challenge_dir,
             )
             meta_payload = json.dumps(meta_data, indent=2)
+            if len(meta_payload.encode("utf-8")) > MAX_META_JSON_BYTES:
+                raise ValueError(
+                    f"{CHALLENGE_META_FILENAME} exceeds size limit ({MAX_META_JSON_BYTES} bytes) in {challenge_dir}."
+                )
 
             created = {"root": challenge_dir}
             challenge_txt_path = challenge_dir / "challenge.txt"
@@ -777,19 +789,22 @@ def add_challenge(
 def update_challenge_meta(
     challenge_dir: Optional[Path] = None,
     **kwargs,
-) -> None:
+) -> bool:
     """
     Update fields in a challenge's .challenge.json.
 
     Args:
         challenge_dir: Path to challenge directory. Defaults to cwd.
         **kwargs:      Fields to update (e.g. solved=True, flag='flag{...}').
+
+    Returns:
+        True if .challenge.json was updated, False if it was absent.
     """
     cdir = Path(challenge_dir or Path.cwd()).resolve()
     meta_path = cdir / CHALLENGE_META_FILENAME
     if not os.path.lexists(meta_path):
         logger.warning(f"No .challenge.json found at {cdir}")
-        return
+        return False
 
     if supports_dir_fd():
         o_dir = getattr(os, "O_DIRECTORY")
@@ -801,13 +816,17 @@ def update_challenge_meta(
                     data = read_safe_json_at_fd(dir_fd, CHALLENGE_META_FILENAME, max_bytes=MAX_META_JSON_BYTES)
                 except FileNotFoundError:
                     logger.warning(f"No .challenge.json found at {cdir}")
-                    return
+                    return False
                 except json.JSONDecodeError as exc:
                     raise ValueError(f"Malformed {CHALLENGE_META_FILENAME}: {exc}") from exc
                 if not isinstance(data, dict):
                     raise ValueError(f"Invalid {CHALLENGE_META_FILENAME}: expected JSON object.")
                 data.update(kwargs)
                 payload = json.dumps(data, indent=2)
+                if len(payload.encode("utf-8")) > MAX_META_JSON_BYTES:
+                    raise ValueError(
+                        f"{CHALLENGE_META_FILENAME} exceeds size limit ({MAX_META_JSON_BYTES} bytes) at {cdir}."
+                    )
                 write_regular_file_at_fd(
                     dir_fd,
                     CHALLENGE_META_FILENAME,
@@ -823,15 +842,20 @@ def update_challenge_meta(
                 data = read_safe_json_file(meta_path, max_bytes=MAX_META_JSON_BYTES)
             except FileNotFoundError:
                 logger.warning(f"No .challenge.json found at {cdir}")
-                return
+                return False
             except json.JSONDecodeError as exc:
                 raise ValueError(f"Malformed {CHALLENGE_META_FILENAME}: {exc}") from exc
             if not isinstance(data, dict):
                 raise ValueError(f"Invalid {CHALLENGE_META_FILENAME}: expected JSON object.")
             data.update(kwargs)
             payload = json.dumps(data, indent=2)
+            if len(payload.encode("utf-8")) > MAX_META_JSON_BYTES:
+                raise ValueError(
+                    f"{CHALLENGE_META_FILENAME} exceeds size limit ({MAX_META_JSON_BYTES} bytes) at {cdir}."
+                )
             write_text_file_atomic(meta_path, payload, preserve_existing_mode=True)
     logger.debug(f"Updated .challenge.json fields: {sorted(kwargs.keys())}")
+    return True
 
 
 # ─── Workspace Config Update ──────────────────────────────────────────────────
@@ -928,7 +952,7 @@ def update_workspace_config(
         old_value = data.get(canonical, "<not set>")
         data[canonical] = coerced
 
-        write_secure_json_file(config_path, data, mode=0o600)
+        write_secure_json_file(config_path, data, mode=0o600, max_bytes=MAX_CONFIG_JSON_BYTES)
 
     if is_sensitive_config_key(canonical):
         logged_new = redact_value(coerced, empty_placeholder="<empty>")

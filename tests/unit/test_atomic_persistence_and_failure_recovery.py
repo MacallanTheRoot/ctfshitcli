@@ -15,6 +15,7 @@ import pytest
 
 from src.config_manager import resolve_config
 from src.security import (
+    directory_write_lock,
     read_safe_json_at_fd,
     read_safe_json_file,
     supports_dir_fd,
@@ -37,7 +38,7 @@ from src.writeup_exporter import export_writeups
 def test_failed_temp_open_does_not_unlink_unowned_existing_temp_file(tmp_path: Path) -> None:
     target = tmp_path / "config.json"
     target.write_text('{"keep": 1}', encoding="utf-8")
-    unowned_tmp = tmp_path / ".config.json.deadbeefdeadbeef.tmp"
+    unowned_tmp = tmp_path / ".ctf-tmp-deadbeefdeadbeef.tmp"
     unowned_tmp.write_text("UNOWNED_DO_NOT_DELETE", encoding="utf-8")
 
     with patch("src.security.secrets.token_hex", return_value="deadbeefdeadbeef"):
@@ -307,7 +308,10 @@ def test_concurrent_rmw_with_directory_write_lock_preserves_all_updates(tmp_path
 
 @pytest.mark.unit
 def test_exclusive_write_link_eopnotsupp_fallback_and_partial_cleanup(tmp_path: Path) -> None:
+    link_calls = {"count": 0}
+
     def _eopnotsupp(*args: object, **kwargs: object) -> None:
+        link_calls["count"] += 1
         raise OSError(errno.EOPNOTSUPP, "hardlinks unsupported")
 
     # 1. Path-based exclusive fallback succeeds when os.link raises EOPNOTSUPP
@@ -315,20 +319,37 @@ def test_exclusive_write_link_eopnotsupp_fallback_and_partial_cleanup(tmp_path: 
     with patch("src.security.os.link", side_effect=_eopnotsupp):
         assert write_text_file_exclusive(path_target, "complete content") is True
         assert write_text_file_exclusive(path_target, "should not overwrite") is False
+    assert link_calls["count"] >= 1
     assert path_target.read_text(encoding="utf-8") == "complete content"
     assert list(tmp_path.glob("*.tmp")) == []
 
-    # 2. If os.fsync fails after O_CREAT|O_EXCL in fallback, partial destination is unlinked
+    # 2. fd-based exclusive fallback reaches os.link(EOPNOTSUPP), falls back to O_CREAT|O_EXCL,
+    #    and unlinks partial destination if fsync fails after destination creation.
     if supports_dir_fd():
+        link_calls["count"] = 0
         dir_fd = os.open(tmp_path, os.O_RDONLY | getattr(os, "O_DIRECTORY"))
+        real_fsync = os.fsync
+        fsync_calls = {"count": 0}
+
+        def _fail_dest_fsync(fd: int) -> None:
+            fsync_calls["count"] += 1
+            # Call 1 is staged temp file; call 2 is O_CREAT|O_EXCL fallback destination
+            if fsync_calls["count"] >= 2:
+                raise OSError("fsync failed on fallback dest")
+            real_fsync(fd)
+
+        fake_supports = set(os.supports_dir_fd)
+        fake_supports.add(_eopnotsupp)
         try:
-            with patch("src.security.os.link", side_effect=_eopnotsupp), patch(
-                "src.security.os.fsync", side_effect=OSError("fsync failed")
-            ):
-                with pytest.raises(OSError, match="fsync failed"):
+            with patch("src.security.os.link", _eopnotsupp), patch(
+                "src.security.os.supports_dir_fd", fake_supports
+            ), patch("src.security.os.fsync", side_effect=_fail_dest_fsync):
+                with pytest.raises(OSError, match="fsync failed on fallback dest"):
                     write_regular_file_at_fd(dir_fd, "partial_fd.txt", "partial", exclusive=True)
         finally:
             os.close(dir_fd)
+        assert link_calls["count"] == 1
+        assert fsync_calls["count"] >= 2
         assert not os.path.lexists(tmp_path / "partial_fd.txt")
         assert list(tmp_path.glob("*.tmp")) == []
 
@@ -339,28 +360,35 @@ def test_post_commit_dir_fsync_einval_does_not_fail_or_rollback(tmp_path: Path) 
     target.write_text('{"step": 1}', encoding="utf-8")
 
     real_fsync = os.fsync
-    calls = {"count": 0}
+    dir_fsync_injected = {"called": False}
 
-    def _fail_second_fsync(fd: int) -> None:
-        calls["count"] += 1
-        # First fsync is on the temp file; second is post-commit dir_fd fsync
-        if calls["count"] >= 2:
+    def _fail_dir_fsync(fd: int) -> None:
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            dir_fsync_injected["called"] = True
             raise OSError(errno.EINVAL, "directory fsync unsupported")
         real_fsync(fd)
 
-    with patch("src.security.os.fsync", side_effect=_fail_second_fsync):
+    with patch("src.security.os.fsync", side_effect=_fail_dir_fsync):
         write_text_file_atomic(target, '{"step": 2}')
 
+    if os.name == "posix":
+        assert dir_fsync_injected["called"] is True
     assert target.read_text(encoding="utf-8") == '{"step": 2}'
     assert list(tmp_path.glob("*.tmp")) == []
 
 
 @pytest.mark.unit
-def test_read_safe_json_rejects_fifo_oversize_and_supports_fallback(tmp_path: Path) -> None:
+def test_read_safe_json_rejects_fifo_oversize_recursion_and_supports_fallback(tmp_path: Path) -> None:
     big = tmp_path / "big.json"
     big.write_text(json.dumps({"data": "x" * 200}), encoding="utf-8")
     with pytest.raises(ValueError, match="size limit"):
         read_safe_json_file(big, max_bytes=64)
+
+    deep = tmp_path / "deep.json"
+    deep.write_text('{"ok": true}', encoding="utf-8")
+    with patch("src.security.json.loads", side_effect=RecursionError("max recursion")):
+        with pytest.raises(ValueError, match="nesting too deep"):
+            read_safe_json_file(deep)
 
     if hasattr(os, "mkfifo"):
         fifo = tmp_path / "pipe.json"
@@ -381,3 +409,46 @@ def test_read_safe_json_rejects_fifo_oversize_and_supports_fallback(tmp_path: Pa
         assert read_safe_json_file(small, max_bytes=1024) == {"ok": 1}
 
 
+@pytest.mark.unit
+def test_long_filename_export_write_size_limits_and_enolck_propagation(
+    temp_workspace: Path,
+    tmp_path: Path,
+) -> None:
+    # 1. Long 234-byte basename succeeds with short staging temp filename
+    c1 = add_challenge("web/long-export", challenge_id=1, workspace_root=temp_workspace)["root"]
+    (c1 / "README.md").write_text("Long export test.", encoding="utf-8")
+    update_challenge_meta(c1, solved=True, flag="flag{long}")
+    long_out = tmp_path / ("w" * 231 + ".md")
+    ok, count, _ = export_writeups(temp_workspace, long_out)
+    assert ok is True and count == 1
+    assert long_out.is_file()
+
+    # 2. Write-side size limit rejects oversized attempts.json without wiping readable history
+    chal_dir = tmp_path / "size_chal"
+    chal_dir.mkdir()
+    assert log_attempt(chal_dir, 1, "c", "flag{1}", "incorrect", "No") is True
+    attempts_path = chal_dir / ATTEMPTS_FILENAME
+    before_attempts = attempts_path.read_bytes()
+    with patch("src.submission_history.MAX_ATTEMPTS_JSON_BYTES", len(before_attempts) + 5):
+        assert log_attempt(chal_dir, 1, "c", "flag{2}", "correct", "Yes") is False
+    assert attempts_path.read_bytes() == before_attempts
+
+    # 3. Write-side size limit rejects oversized .ctf_config.json without wiping readable config
+    cfg_path = temp_workspace / ".ctf_config.json"
+    before_cfg = cfg_path.read_bytes()
+    with pytest.raises(ValueError, match="size limit"):
+        write_secure_json_file(cfg_path, {"ctf_url": "https://ctf.example.invalid", "ctf_token": "x" * 100}, max_bytes=64)
+    assert cfg_path.read_bytes() == before_cfg
+
+    # 4. update_challenge_meta returns False when .challenge.json is absent
+    missing_dir = tmp_path / "missing_meta_dir"
+    missing_dir.mkdir()
+    assert update_challenge_meta(missing_dir, solved=True) is False
+
+    # 5. ENOLCK from fcntl.flock must propagate rather than silently proceeding unlocked
+    if os.name == "posix":
+        with patch("src.security.fcntl.flock", side_effect=OSError(errno.ENOLCK, "no locks available")):
+            with pytest.raises(OSError) as exc_info:
+                with directory_write_lock(tmp_path):
+                    pass
+            assert exc_info.value.errno == errno.ENOLCK

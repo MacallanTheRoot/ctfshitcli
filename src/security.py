@@ -321,7 +321,7 @@ def directory_write_lock(directory: Path, *, dir_fd: Optional[int] = None) -> It
                         fcntl.flock(lock_fd, fcntl.LOCK_EX)
                         flock_acquired = True
                     except OSError as exc:
-                        if exc.errno not in (errno.ENOSYS, errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOLCK, errno.EINVAL):
+                        if exc.errno not in (errno.ENOSYS, errno.EOPNOTSUPP, errno.ENOTSUP, errno.EINVAL):
                             raise
             yield
         finally:
@@ -337,6 +337,9 @@ def directory_write_lock(directory: Path, *, dir_fd: Optional[int] = None) -> It
                     pass
 
 
+_UMASK_LOCK = threading.Lock()
+
+
 def _get_process_umask() -> int:
     """Return the process creation mask without mutating it on Linux."""
     if os.name == "posix":
@@ -347,8 +350,9 @@ def _get_process_umask() -> int:
                     return int(line.split(":", 1)[1].strip(), 8)
         except (OSError, ValueError):
             pass
-    current = os.umask(0o077)
-    os.umask(current)
+    with _UMASK_LOCK:
+        current = os.umask(0o077)
+        os.umask(current)
     return current
 
 
@@ -429,7 +433,7 @@ def _open_temp_file_at_fd(dir_fd: int, filename: str) -> Tuple[int, str]:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow | o_nonblock
     last_exc: Optional[OSError] = None
     for _ in range(8):
-        tmp_name = f".{filename}.{secrets.token_hex(8)}.tmp"
+        tmp_name = f".ctf-tmp-{secrets.token_hex(8)}.tmp"
         try:
             fd = os.open(tmp_name, flags, 0o600, dir_fd=dir_fd)
         except FileExistsError as exc:
@@ -460,7 +464,7 @@ def _open_temp_file_path(parent: Path, filename: str) -> Tuple[int, Path]:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow | o_nonblock
     last_exc: Optional[OSError] = None
     for _ in range(8):
-        tmp_path = parent / f".{filename}.{secrets.token_hex(8)}.tmp"
+        tmp_path = parent / f".ctf-tmp-{secrets.token_hex(8)}.tmp"
         try:
             fd = os.open(tmp_path, flags, 0o600)
         except FileExistsError as exc:
@@ -490,6 +494,7 @@ def write_secure_json_file(
     *,
     mode: int = 0o600,
     ensure_ascii: bool = True,
+    max_bytes: Optional[int] = None,
 ) -> None:
     """
     Atomically write JSON data to `target_path` with restrictive permissions (`0o600` on POSIX).
@@ -497,6 +502,8 @@ def write_secure_json_file(
     Refuses symlinks and non-regular destination files without modifying them.
     """
     payload = json.dumps(data, indent=2, ensure_ascii=ensure_ascii)
+    if max_bytes is not None and len(payload.encode("utf-8")) > max_bytes:
+        raise ValueError(f"JSON payload exceeds size limit ({max_bytes} bytes): {target_path}")
     write_text_file_safe_atomic(
         target_path,
         payload,
@@ -519,7 +526,10 @@ def _read_json_from_fd(fd: int, label: object, max_bytes: Optional[int]) -> Any:
             raw_bytes = handle.read(max_bytes + 1) if max_bytes is not None else handle.read()
         if max_bytes is not None and len(raw_bytes) > max_bytes:
             raise ValueError(f"JSON file exceeds size limit ({len(raw_bytes)} > {max_bytes} bytes): {label}")
-        return json.loads(raw_bytes.decode("utf-8"))
+        try:
+            return json.loads(raw_bytes.decode("utf-8"))
+        except RecursionError as exc:
+            raise ValueError(f"JSON nesting too deep: {label}") from exc
     finally:
         if fd_open:
             try:
@@ -570,7 +580,10 @@ def read_safe_json_file(target_path: Path, *, max_bytes: Optional[int] = None) -
         raw_bytes = handle.read(max_bytes + 1) if max_bytes is not None else handle.read()
         if max_bytes is not None and len(raw_bytes) > max_bytes:
             raise ValueError(f"JSON file exceeds size limit ({len(raw_bytes)} > {max_bytes} bytes): {target_path}")
-        return json.loads(raw_bytes.decode("utf-8"))
+        try:
+            return json.loads(raw_bytes.decode("utf-8"))
+        except RecursionError as exc:
+            raise ValueError(f"JSON nesting too deep: {target_path}") from exc
 
 
 def validate_challenge_path_parts(challenge_path: str) -> List[str]:
@@ -900,7 +913,13 @@ def write_text_file_exclusive(
     mode: Optional[int] = None,
     preserve_existing_mode: bool = True,
 ) -> bool:
-    """Exclusively create `target_path` with complete UTF-8 content without overwriting."""
+    """
+    Exclusively create `target_path` with UTF-8 content without overwriting.
+
+    Uses atomic hardlink publication (`os.link` from a staged temp file) where
+    supported, falling back to `O_CREAT | O_EXCL` with failure-unlink on
+    filesystems without hardlink support.
+    """
     encoded = content.encode("utf-8")
     parent = target_path.parent
     if not parent.is_dir():
@@ -1015,7 +1034,16 @@ def write_text_file_safe_atomic(
     if supports_dir_fd():
         o_dir = getattr(os, "O_DIRECTORY")
         o_nofollow = getattr(os, "O_NOFOLLOW")
-        dir_fd = os.open(parent.resolve(), os.O_RDONLY | o_dir | o_nofollow)
+        try:
+            dir_fd = os.open(parent.resolve(), os.O_RDONLY | o_dir | o_nofollow)
+        except PermissionError:
+            write_text_file_atomic(
+                target_path,
+                content,
+                mode=mode,
+                preserve_existing_mode=preserve_existing_mode,
+            )
+            return
         try:
             write_regular_file_at_fd(
                 dir_fd,

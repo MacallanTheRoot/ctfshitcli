@@ -146,7 +146,8 @@ class FlagFileHandler(FileSystemEventHandler):
 
                 # Update local metadata atomically without clobbering concurrent fields
                 try:
-                    update_challenge_meta(challenge_dir, solved=True, flag=flag)
+                    if not update_challenge_meta(challenge_dir, solved=True, flag=flag):
+                        console.print("  [yellow]⚠ Could not update .challenge.json: file not found.[/yellow]")
                 except (OSError, ValueError) as e:
                     logger.error("WatchDaemon: Failed to update .challenge.json: %s", redact_text(str(e)))
                     console.print(

@@ -723,8 +723,10 @@ def cmd_submit(ctx, flag, challenge_id):
         if result.correct and challenge_id is None:
             from src.workspace_manager import update_challenge_meta
             try:
-                update_challenge_meta(solved=True, flag=flag)
-                console.print("[dim green]  ↳ .challenge.json marked solved[/dim green]")
+                if update_challenge_meta(solved=True, flag=flag):
+                    console.print("[dim green]  ↳ .challenge.json marked solved[/dim green]")
+                else:
+                    render_warning("Metadata Warning", "Could not update .challenge.json: file not found.")
             except (ValueError, OSError) as e:
                 render_warning("Metadata Warning", f"Could not update .challenge.json: {e}")
 

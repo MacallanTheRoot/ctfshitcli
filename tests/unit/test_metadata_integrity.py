@@ -79,8 +79,10 @@ def test_add_challenge_preserves_zero_points_and_missing_optional_fields(temp_wo
     assert meta2["id"] == 20
     assert meta2["points"] == 0
 
-    # Explicit remote update to 0 from non-zero must set 0
+    # Explicit remote update to 100 then back to 0 must persist both transitions
     add_challenge("misc/zero-pts", challenge_id=20, points=100, workspace_root=temp_workspace)
+    meta_mid = json.loads((chal_dir / CHALLENGE_META_FILENAME).read_text(encoding="utf-8"))
+    assert meta_mid["points"] == 100
     add_challenge("misc/zero-pts", challenge_id=20, points=0, workspace_root=temp_workspace)
     meta3 = json.loads((chal_dir / CHALLENGE_META_FILENAME).read_text(encoding="utf-8"))
     assert meta3["points"] == 0
@@ -113,11 +115,24 @@ def test_add_challenge_fails_closed_on_conflicting_id_malformed_and_non_object_j
         add_challenge("crypto/rsa", challenge_id=30, workspace_root=temp_workspace)
     assert meta_path.read_text(encoding="utf-8") == "{corrupt_json"
 
-    # Non-object JSON must fail closed and preserve exact bytes
+    # Non-object JSON (array and null) must fail closed and preserve exact bytes
     meta_path.write_text('["not", "an", "object"]', encoding="utf-8")
     with pytest.raises(ValueError, match="expected JSON object"):
         add_challenge("crypto/rsa", challenge_id=30, workspace_root=temp_workspace)
     assert meta_path.read_text(encoding="utf-8") == '["not", "an", "object"]'
+
+    meta_path.write_text("null", encoding="utf-8")
+    with pytest.raises(ValueError, match="expected JSON object"):
+        add_challenge("crypto/rsa", challenge_id=30, workspace_root=temp_workspace)
+    assert meta_path.read_text(encoding="utf-8") == "null"
+
+    # Write-side size limit check rejects oversized metadata before replacing
+    meta_path.write_text(json.dumps({"id": 30, "solved": True, "flag": "flag{rsa}"}), encoding="utf-8")
+    before_limit = meta_path.read_bytes()
+    with patch("src.workspace_manager.MAX_META_JSON_BYTES", len(before_limit) + 5):
+        with pytest.raises(ValueError, match="size limit"):
+            add_challenge("crypto/rsa", challenge_id=30, points=999, workspace_root=temp_workspace)
+    assert meta_path.read_bytes() == before_limit
 
 
 @pytest.mark.unit
