@@ -1,0 +1,210 @@
+"""CLI integration tests for ctf submit, ctf bulk, and ctf submissions."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+from main import cli
+from src.submission_history import ATTEMPTS_FILENAME, load_attempts
+from src.submission_outcomes import (
+    EXIT_AMBIGUOUS,
+    EXIT_API_ERROR,
+    EXIT_NOT_ACCEPTED,
+    EXIT_OK,
+    EXIT_RATE_LIMITED_OR_PAUSED,
+)
+from src.workspace_manager import add_challenge, init_workspace
+from tests.fixtures.helpers import strip_ansi
+from tests.fixtures.mock_ctfd_server import MockCTFdServer
+
+
+@pytest.fixture
+def threaded_mock_ctfd() -> Iterator[MockCTFdServer]:
+    """Run MockCTFdServer on a background thread loop so synchronous CliRunner can call it."""
+    server = MockCTFdServer()
+    loop = asyncio.new_event_loop()
+    ready = threading.Event()
+
+    def _run() -> None:
+        asyncio.set_event_loop(loop)
+        loop.run_until_complete(server.start())
+        ready.set()
+        loop.run_forever()
+
+    thread = threading.Thread(target=_run, daemon=True)
+    thread.start()
+    ready.wait(timeout=5)
+    try:
+        yield server
+    finally:
+        stop_fut = asyncio.run_coroutine_threadsafe(server.stop(), loop)
+        stop_fut.result(timeout=5)
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(timeout=5)
+        loop.close()
+
+
+def _init_mock_workspace(ws_dir: Path, mock_server: MockCTFdServer) -> Path:
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    init_workspace(ws_dir, mock_server.base_url, "ctfd_synthetic_token", "Mock CTF")
+    return ws_dir
+
+
+@pytest.mark.cli
+@pytest.mark.integration
+def test_cli_submit_exit_codes_and_metadata_isolation(
+    cli_runner: CliRunner,
+    threaded_mock_ctfd: MockCTFdServer,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mock_ctfd_server = threaded_mock_ctfd
+    ws = _init_mock_workspace(tmp_path / "ws", mock_ctfd_server)
+    chal1_dir = add_challenge("web/chal1", challenge_id=1, points=100, workspace_root=ws)["root"]
+    chal2_dir = add_challenge("crypto/chal2", challenge_id=2, points=200, workspace_root=ws)["root"]
+
+    monkeypatch.chdir(chal1_dir)
+
+    # 1. Incorrect flag -> exit 1, does NOT mark solved, logs 'incorrect'
+    r_inc = cli_runner.invoke(cli, ["submit", "flag{wrong}"])
+    assert r_inc.exit_code == EXIT_NOT_ACCEPTED
+    meta1 = json.loads((chal1_dir / ".challenge.json").read_text(encoding="utf-8"))
+    assert meta1["solved"] is False
+    assert load_attempts(chal1_dir)[-1]["result"] == "incorrect"
+
+    # 2. Paused -> exit 3
+    mock_ctfd_server.queue_response("POST", "/api/v1/challenges/attempt", 200, {"success": True, "data": {"status": "paused", "message": "Paused"}})
+    r_paused = cli_runner.invoke(cli, ["submit", "flag{any}"])
+    assert r_paused.exit_code == EXIT_RATE_LIMITED_OR_PAUSED
+
+    # 3. 401 API error -> exit 4
+    mock_ctfd_server.queue_response("POST", "/api/v1/challenges/attempt", 401, {"message": "Bad token"})
+    r_err = cli_runner.invoke(cli, ["submit", "flag{any}"])
+    assert r_err.exit_code == EXIT_API_ERROR
+
+    # 4. Ambiguous 500 -> exit 5, does NOT mark solved
+    mock_ctfd_server.queue_response("POST", "/api/v1/challenges/attempt", 500, {"message": "Server err"})
+    r_amb = cli_runner.invoke(cli, ["submit", "flag{any}"])
+    assert r_amb.exit_code == EXIT_AMBIGUOUS
+    meta1 = json.loads((chal1_dir / ".challenge.json").read_text(encoding="utf-8"))
+    assert meta1["solved"] is False
+
+    # 5. Explicit --id 2 inside chal1_dir MUST NOT write to chal1's attempts.json or .challenge.json
+    before_attempts = len(load_attempts(chal1_dir))
+    r_mismatch = cli_runner.invoke(cli, ["submit", "flag{correct}", "--id", "2"])
+    assert r_mismatch.exit_code == EXIT_OK
+    assert "mismatch" in strip_ansi(r_mismatch.output).lower()
+    assert len(load_attempts(chal1_dir)) == before_attempts
+    meta1 = json.loads((chal1_dir / ".challenge.json").read_text(encoding="utf-8"))
+    assert meta1["solved"] is False
+
+    # 6. already_solved inside chal2_dir marks solved=True without overwriting flag=None
+    monkeypatch.chdir(chal2_dir)
+    r_already = cli_runner.invoke(cli, ["submit", "flag{already}"])
+    assert r_already.exit_code == EXIT_OK
+    meta2 = json.loads((chal2_dir / ".challenge.json").read_text(encoding="utf-8"))
+    assert meta2["solved"] is True
+    assert meta2["flag"] is None
+
+    # 7. Confirmed correct inside chal1_dir marks solved=True and stores flag
+    monkeypatch.chdir(chal1_dir)
+    r_ok = cli_runner.invoke(cli, ["submit", "flag{correct}"])
+    assert r_ok.exit_code == EXIT_OK
+    meta1 = json.loads((chal1_dir / ".challenge.json").read_text(encoding="utf-8"))
+    assert meta1["solved"] is True
+    assert meta1["flag"] == "flag{correct}"
+
+
+@pytest.mark.cli
+@pytest.mark.integration
+def test_cli_submit_local_persistence_failure_after_remote_success(
+    cli_runner: CliRunner,
+    threaded_mock_ctfd: MockCTFdServer,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mock_ctfd_server = threaded_mock_ctfd
+    ws = _init_mock_workspace(tmp_path / "ws", mock_ctfd_server)
+    chal_dir = add_challenge("web/persist-warn", challenge_id=1, points=100, workspace_root=ws)["root"]
+    monkeypatch.chdir(chal_dir)
+
+    # Corrupt attempts.json so log_attempt returns False after remote success
+    (chal_dir / ATTEMPTS_FILENAME).write_text("{corrupt", encoding="utf-8")
+    res = cli_runner.invoke(cli, ["submit", "flag{correct}"])
+    assert res.exit_code == EXIT_OK
+    out = strip_ansi(res.output)
+    assert "History Warning" in out
+    assert "Correct Flag" in out
+
+    # Oversized/corrupt attempts.json in `ctf submissions` reports error (exit 1) instead of empty
+    res_sub = cli_runner.invoke(cli, ["submissions", "--id", "1"])
+    assert res_sub.exit_code == 1
+    assert "Submission History Error" in strip_ansi(res_sub.output)
+
+
+@pytest.mark.cli
+@pytest.mark.integration
+def test_cli_bulk_exit_codes_and_invalid_csv(
+    cli_runner: CliRunner,
+    threaded_mock_ctfd: MockCTFdServer,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mock_ctfd_server = threaded_mock_ctfd
+    ws = _init_mock_workspace(tmp_path / "ws", mock_ctfd_server)
+    monkeypatch.chdir(ws)
+
+    # Empty CSV -> exit 1 with 0 HTTP requests
+    empty_csv = ws / "empty.csv"
+    empty_csv.write_text("challenge_id,flag\n", encoding="utf-8")
+    r_empty = cli_runner.invoke(cli, ["bulk", str(empty_csv), "--no-jitter"])
+    assert r_empty.exit_code == EXIT_NOT_ACCEPTED
+    assert mock_ctfd_server.requests == []
+
+    # Valid CSV with correct + incorrect -> exit 0
+    ok_csv = ws / "ok.csv"
+    ok_csv.write_text("challenge_id,flag\n1,flag{correct}\n2,flag{wrong}\n", encoding="utf-8")
+    r_ok = cli_runner.invoke(cli, ["bulk", str(ok_csv), "--no-jitter", "--details"])
+    assert r_ok.exit_code == EXIT_OK
+    assert "Bulk Submission Summary" in strip_ansi(r_ok.output)
+
+    # Bulk hitting ambiguous 500 -> exit 5
+    mock_ctfd_server.queue_response("POST", "/api/v1/challenges/attempt", 500, {"message": "boom"})
+    r_amb = cli_runner.invoke(cli, ["bulk", str(ok_csv), "--no-jitter"])
+    assert r_amb.exit_code == EXIT_AMBIGUOUS
+
+
+@pytest.mark.cli
+def test_ai_dry_run_stops_on_invalid_workspace_config(
+    cli_runner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ws = tmp_path / "ws_bad_ai"
+    ws.mkdir()
+    secret = "tok_live_ai_preview_canary_9988"
+    (ws / ".ctf_config.json").write_text(
+        json.dumps(
+            {
+                "ctf_url": "https://ctf.example.invalid",
+                "ctf_token": secret,
+                "max_retries": 11,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (ws / f"notes_{secret}.txt").write_text("hello", encoding="utf-8")
+    monkeypatch.chdir(ws)
+
+    res = cli_runner.invoke(cli, ["ai", "analyze", "--dry-run"])
+    out = strip_ansi(res.output)
+    assert res.exit_code == 1
+    assert "Configuration Invalid" in out
+    assert secret not in out

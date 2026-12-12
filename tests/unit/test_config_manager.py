@@ -10,6 +10,7 @@ import pytest
 from src.config_manager import (
     ConfigManager,
     CTFdConfig,
+    WorkspaceConfigError,
     load_from_env,
     load_from_workspace,
     resolve_config,
@@ -148,3 +149,65 @@ def test_resolve_config_falls_back_to_env_when_no_workspace(tmp_path: Path, monk
     monkeypatch.chdir(standalone)
     mgr = resolve_config()
     assert mgr.ctf_url == "https://env-only.example.invalid"
+
+
+@pytest.mark.unit
+def test_resolve_config_legacy_false_max_retries_stays_in_workspace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ws = tmp_path / "event_a"
+    ws.mkdir()
+    (ws / ".ctf_config.json").write_text(
+        json.dumps(
+            {
+                "ctf_url": "https://event-a.example.invalid",
+                "ctf_token": "ctfd_event_a_token",
+                "max_retries": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (ws / ".env").write_text(
+        "CTF_URL=https://event-b.example.invalid\nCTF_TOKEN=ctfd_event_b_token\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(ws)
+    with caplog.at_level("WARNING"):
+        mgr = resolve_config()
+    assert mgr.ctf_url == "https://event-a.example.invalid"
+    assert mgr.max_retries == 0
+    assert "legacy boolean" in caplog.text
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("bad_val", [True, None, "abc", -1, 11, 2.5])
+def test_resolve_config_invalid_workspace_int_does_not_fall_back_to_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bad_val: object,
+) -> None:
+    ws = tmp_path / "event_a"
+    ws.mkdir()
+    (ws / ".ctf_config.json").write_text(
+        json.dumps(
+            {
+                "ctf_url": "https://event-a.example.invalid",
+                "ctf_token": "ctfd_event_a_token",
+                "max_retries": bad_val,
+            }
+        ),
+        encoding="utf-8",
+    )
+    env_file = ws / ".env"
+    env_file.write_text(
+        "CTF_URL=https://event-b.example.invalid\nCTF_TOKEN=ctfd_event_b_token\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(ws)
+    with pytest.raises(WorkspaceConfigError, match="max_retries"):
+        resolve_config()
+    # Explicit --env selection still works
+    explicit = load_from_env(env_file)
+    assert explicit.ctf_url == "https://event-b.example.invalid"

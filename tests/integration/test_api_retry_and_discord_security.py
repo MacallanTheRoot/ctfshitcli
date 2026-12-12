@@ -198,7 +198,7 @@ async def test_sec09_post_requests_do_not_retry_on_5xx_429_or_connection_error(
 
 
 @pytest.mark.integration
-async def test_sec09_get_429_honors_and_caps_retry_after(
+async def test_sec09_get_429_honors_and_rejects_excessive_retry_after(
     mock_ctfd_server: MockCTFdServer,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -214,7 +214,8 @@ async def test_sec09_get_429_honors_and_caps_retry_after(
         mock_ctfd_server.queue_response("GET", "/api/v1/challenges", 429, {"message": "WaitLong"}, headers={"Retry-After": "9999"})
 
         async with CTFdAPIClient(mock_ctfd_server.base_url, "ctfd_synthetic", max_retries=3) as client:
-            chs = await client.get_challenges()
-            assert len(chs) == 3
+            with pytest.raises(RateLimitError):
+                await client.get_challenges()
 
-    assert sleeps == [7.0, 60.0]
+    assert sleeps == [7.0]
+    assert len(mock_ctfd_server.requests) == 2

@@ -200,14 +200,21 @@ def render_flag_result(
         challenge_name: Challenge name.
         success:        Whether submission request succeeded.
         message:        Response message from CTFd.
-        correct:        Whether flag was correct.
-        status:         Raw status string from CTFd (e.g. 'already_solved').
+        correct:        Whether flag was correct (None if unknown).
+        status:         Normalized or raw status string.
     """
-    if status == "already_solved":
+    norm_status = (status or "").strip().lower()
+    if norm_status == "already_solved":
         icon, title, style = "★", "[yellow]Already Solved[/yellow]", "yellow"
-    elif success and correct:
+    elif norm_status == "correct" or (success and correct is True and not norm_status):
         icon, title, style = "✔", "[bold green]Correct Flag![/bold green]", "green"
-    elif success and not correct:
+    elif norm_status == "paused":
+        icon, title, style = "⏸", "[yellow]Competition Paused[/yellow]", "yellow"
+    elif norm_status in ("ratelimited", "rate_limited"):
+        icon, title, style = "⏳", "[yellow]Rate Limited[/yellow]", "yellow"
+    elif norm_status == "unknown" or (correct is None and norm_status not in ("incorrect", "error")):
+        icon, title, style = "?", "[yellow]Outcome Unknown[/yellow]", "yellow"
+    elif norm_status == "incorrect" or (success and correct is False):
         icon, title, style = "✗", "[bold red]Wrong Flag[/bold red]", "red"
     else:
         icon, title, style = "⚠", "[yellow]Submission Error[/yellow]", "yellow"
@@ -340,21 +347,43 @@ def render_bulk_submission_summary(
     successful: int,
     failed: int,
     skipped: int,
+    *,
+    already_solved: int = 0,
+    paused: int = 0,
+    ratelimited: int = 0,
+    errors: int = 0,
+    ambiguous: int = 0,
+    invalid_rows: int = 0,
+    submitted: Optional[int] = None,
 ) -> None:
     """Render summary of bulk flag submissions."""
-    attempted     = total - skipped
-    success_rate  = (successful / attempted * 100) if attempted > 0 else 0.0
+    attempted = submitted if submitted is not None else max(0, total - skipped)
+    success_rate = (successful / attempted * 100) if attempted > 0 else 0.0
 
-    content = (
-        f"[bold]Total Submissions:[/bold] {total}\n"
-        f"[bold green]✔ Correct:[/bold green]   {successful}\n"
-        f"[bold red]✗ Incorrect:[/bold red] {failed}\n"
-        f"[bold yellow]⊘ Skipped:[/bold yellow]  {skipped}\n"
-        f"[bold]Success Rate:[/bold]  {success_rate:.1f}%"
-    )
+    lines = [
+        f"[bold]Total Records:[/bold]  {total} (Submitted: {attempted})",
+        f"[bold green]✔ Correct:[/bold green]       {successful}",
+        f"[bold red]✗ Incorrect:[/bold red]     {failed}",
+    ]
+    if already_solved:
+        lines.append(f"[bold yellow]★ Already Solved:[/bold yellow] {already_solved}")
+    if paused:
+        lines.append(f"[yellow]⏸ Paused:[/yellow]         {paused}")
+    if ratelimited:
+        lines.append(f"[yellow]⏳ Rate Limited:[/yellow]   {ratelimited}")
+    if errors:
+        lines.append(f"[red]⚠ Errors:[/red]         {errors}")
+    if ambiguous:
+        lines.append(f"[yellow]? Ambiguous:[/yellow]      {ambiguous}")
+    if skipped:
+        lines.append(f"[bold yellow]⊘ Unprocessed:[/bold yellow]    {skipped}")
+    if invalid_rows:
+        lines.append(f"[dim]Invalid CSV rows skipped: {invalid_rows}[/dim]")
+    lines.append(f"[bold]Success Rate:[/bold]   {success_rate:.1f}%")
+
     console.print(
         Panel(
-            content,
+            "\n".join(lines),
             title="[bold cyan]Bulk Submission Summary[/bold cyan]",
             style="cyan",
             expand=False,
@@ -560,43 +589,15 @@ def render_hints_table(hints: List[Dict[str, Any]]) -> None:
     console.print(table)
 
 
-def render_submission_history(attempts: List[Dict[str, Any]], challenge_id: Optional[int] = None) -> None:
-    """Render submission history table (Time, Flag, Status)."""
-    title = "[bold cyan]📜 Submission History[/bold cyan]"
-    if challenge_id is not None:
-        title = f"[bold cyan]📜 Submission History (Challenge #{challenge_id})[/bold cyan]"
+def render_submission_history(
+    attempts: List[Dict[str, Any]],
+    challenge_id: Optional[int] = None,
+    challenge_name: str = "",
+) -> None:
+    """Delegate submission history rendering to the authoritative history module."""
+    from src.submission_history import render_submission_history as _render_history
 
-    if not attempts:
-        render_info("No local submissions found.")
-        return
-
-    table = Table(
-        title=title,
-        border_style="bright_black",
-        header_style="bold cyan",
-        show_lines=False,
-        expand=False,
-    )
-    table.add_column("Time", style="dim", width=22)
-    table.add_column("Flag", style="white", width=35)
-    table.add_column("Status", style="white", width=15)
-
-    for att in attempts:
-        time_str = _safe_markup_text(att.get("time", att.get("timestamp", "Unknown")))
-        flag = _safe_markup_text(att.get("flag", "Unknown"))
-        status_val = att.get("status", "")
-        correct = att.get("correct", False)
-        
-        if correct or status_val == "correct":
-            status = "[bold green]✔ Correct[/bold green]"
-        elif status_val == "already_solved":
-            status = "[yellow]★ Already Solved[/yellow]"
-        else:
-            status = "[bold red]✗ Incorrect[/bold red]"
-
-        table.add_row(time_str, flag, status)
-
-    console.print(table)
+    _render_history(attempts, challenge_id=challenge_id, challenge_name=challenge_name)
 
 
 

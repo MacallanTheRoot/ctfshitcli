@@ -180,11 +180,16 @@ def test_pr6_4898168410_overlapping_configured_secret_and_flag_redaction(tmp_pat
         assert "inner" not in rel
         assert "[REDACTED]" in rel
 
-    with ui_renderer.console.capture() as cap:
+    from src import ai_assistant
+
+    with ai_assistant.console.capture() as cap:
         render_analysis_preview(manifest, dry_run=True)
     preview = strip_ansi(cap.get())
+    assert "Dry-Run Preview (No External Request)" in preview
+    assert "sensitive_credential=2" in preview
     assert "remaining_private_suffix" not in preview
     assert "_tail" not in preview
+    assert "inner" not in preview
 
 
 @pytest.mark.unit

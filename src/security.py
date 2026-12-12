@@ -488,6 +488,38 @@ def _open_temp_file_path(parent: Path, filename: str) -> Tuple[int, Path]:
     raise last_exc
 
 
+def encode_bounded_json(
+    data: Any,
+    *,
+    max_bytes: int,
+    indent: Optional[int] = 2,
+    ensure_ascii: bool = True,
+    label: object = "JSON payload",
+) -> str:
+    """
+    Incrementally encode `data` as JSON, stopping as soon as UTF-8 output exceeds `max_bytes`.
+
+    Avoids allocating a complete oversized JSON string before checking the byte budget
+    and translates excessive nesting (`RecursionError`) into `ValueError`.
+    """
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
+        raise ValueError(f"max_bytes must be a positive integer, got {max_bytes!r}")
+
+    encoder = json.JSONEncoder(indent=indent, ensure_ascii=ensure_ascii)
+    chunks: List[str] = []
+    total_bytes = 0
+    try:
+        for chunk in encoder.iterencode(data):
+            total_bytes += len(chunk.encode("utf-8"))
+            if total_bytes > max_bytes:
+                raise ValueError(f"JSON payload exceeds size limit ({max_bytes} bytes): {label}")
+            chunks.append(chunk)
+    except RecursionError as exc:
+        raise ValueError(f"JSON nesting too deep to serialize: {label}") from exc
+
+    return "".join(chunks)
+
+
 def write_secure_json_file(
     target_path: Path,
     data: Any,
@@ -501,9 +533,16 @@ def write_secure_json_file(
 
     Refuses symlinks and non-regular destination files without modifying them.
     """
-    payload = json.dumps(data, indent=2, ensure_ascii=ensure_ascii)
-    if max_bytes is not None and len(payload.encode("utf-8")) > max_bytes:
-        raise ValueError(f"JSON payload exceeds size limit ({max_bytes} bytes): {target_path}")
+    if max_bytes is not None:
+        payload = encode_bounded_json(
+            data,
+            max_bytes=max_bytes,
+            indent=2,
+            ensure_ascii=ensure_ascii,
+            label=target_path,
+        )
+    else:
+        payload = json.dumps(data, indent=2, ensure_ascii=ensure_ascii)
     write_text_file_safe_atomic(
         target_path,
         payload,

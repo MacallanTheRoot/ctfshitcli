@@ -20,6 +20,7 @@ from typing import Optional
 
 from src.security import (
     directory_write_lock,
+    encode_bounded_json,
     ensure_contained_path,
     ensure_safe_workspace_subdirs,
     is_sensitive_config_key,
@@ -713,11 +714,13 @@ def add_challenge(
                     points=validated_points,
                     challenge_dir=challenge_dir,
                 )
-                meta_payload = json.dumps(meta_data, indent=2)
-                if len(meta_payload.encode("utf-8")) > MAX_META_JSON_BYTES:
-                    raise ValueError(
-                        f"{CHALLENGE_META_FILENAME} exceeds size limit ({MAX_META_JSON_BYTES} bytes) in {challenge_dir}."
-                    )
+                meta_payload = encode_bounded_json(
+                    meta_data,
+                    max_bytes=MAX_META_JSON_BYTES,
+                    indent=2,
+                    ensure_ascii=True,
+                    label=challenge_dir / CHALLENGE_META_FILENAME,
+                )
 
                 created = {"root": challenge_dir}
                 challenge_txt_path = challenge_dir / "challenge.txt"
@@ -767,11 +770,13 @@ def add_challenge(
                 points=validated_points,
                 challenge_dir=challenge_dir,
             )
-            meta_payload = json.dumps(meta_data, indent=2)
-            if len(meta_payload.encode("utf-8")) > MAX_META_JSON_BYTES:
-                raise ValueError(
-                    f"{CHALLENGE_META_FILENAME} exceeds size limit ({MAX_META_JSON_BYTES} bytes) in {challenge_dir}."
-                )
+            meta_payload = encode_bounded_json(
+                meta_data,
+                max_bytes=MAX_META_JSON_BYTES,
+                indent=2,
+                ensure_ascii=True,
+                label=meta_path,
+            )
 
             created = {"root": challenge_dir}
             challenge_txt_path = challenge_dir / "challenge.txt"
@@ -822,11 +827,13 @@ def update_challenge_meta(
                 if not isinstance(data, dict):
                     raise ValueError(f"Invalid {CHALLENGE_META_FILENAME}: expected JSON object.")
                 data.update(kwargs)
-                payload = json.dumps(data, indent=2)
-                if len(payload.encode("utf-8")) > MAX_META_JSON_BYTES:
-                    raise ValueError(
-                        f"{CHALLENGE_META_FILENAME} exceeds size limit ({MAX_META_JSON_BYTES} bytes) at {cdir}."
-                    )
+                payload = encode_bounded_json(
+                    data,
+                    max_bytes=MAX_META_JSON_BYTES,
+                    indent=2,
+                    ensure_ascii=True,
+                    label=meta_path,
+                )
                 write_regular_file_at_fd(
                     dir_fd,
                     CHALLENGE_META_FILENAME,
@@ -848,11 +855,13 @@ def update_challenge_meta(
             if not isinstance(data, dict):
                 raise ValueError(f"Invalid {CHALLENGE_META_FILENAME}: expected JSON object.")
             data.update(kwargs)
-            payload = json.dumps(data, indent=2)
-            if len(payload.encode("utf-8")) > MAX_META_JSON_BYTES:
-                raise ValueError(
-                    f"{CHALLENGE_META_FILENAME} exceeds size limit ({MAX_META_JSON_BYTES} bytes) at {cdir}."
-                )
+            payload = encode_bounded_json(
+                data,
+                max_bytes=MAX_META_JSON_BYTES,
+                indent=2,
+                ensure_ascii=True,
+                label=meta_path,
+            )
             write_text_file_atomic(meta_path, payload, preserve_existing_mode=True)
     logger.debug(f"Updated .challenge.json fields: {sorted(kwargs.keys())}")
     return True
