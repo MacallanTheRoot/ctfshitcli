@@ -182,7 +182,7 @@ def test_resolve_config_legacy_false_max_retries_stays_in_workspace(
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("bad_val", [True, None, "abc"])
+@pytest.mark.parametrize("bad_val", [True, None, "abc", -1, 11, 2.5])
 def test_resolve_config_invalid_workspace_int_does_not_fall_back_to_env(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

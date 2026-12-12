@@ -299,8 +299,15 @@ class WorkspaceConfigError(ValueError):
     """Raised when a workspace .ctf_config.json integer/setting is invalid and must not silently fall back."""
 
 
-def _parse_config_int(raw: Dict[str, Any], field_name: str, default: int) -> int:
-    """Parse an integer config value while rejecting booleans and explicit null."""
+def _parse_config_int(
+    raw: Dict[str, Any],
+    field_name: str,
+    default: int,
+    *,
+    min_value: int,
+    max_value: int,
+) -> int:
+    """Parse and range-check an integer config value, rejecting bool/float/null."""
     if field_name not in raw:
         return default
     raw_val = raw[field_name]
@@ -311,16 +318,21 @@ def _parse_config_int(raw: Dict[str, Any], field_name: str, default: int) -> int
             field_name,
         )
         return 0
-    if raw_val is None or isinstance(raw_val, bool):
+    if raw_val is None or isinstance(raw_val, (bool, float)):
         raise WorkspaceConfigError(
             f"Invalid workspace setting '{field_name}': expected integer, got {raw_val!r}"
         )
     try:
-        return int(raw_val)
+        val = int(raw_val)
     except (ValueError, TypeError) as e:
         raise WorkspaceConfigError(
             f"Invalid workspace setting '{field_name}': expected integer"
         ) from e
+    if val < min_value or val > max_value:
+        raise WorkspaceConfigError(
+            f"Invalid workspace setting '{field_name}': expected integer between {min_value} and {max_value}, got {val}"
+        )
+    return val
 
 
 def load_from_workspace(config_path: Path) -> ConfigManager:
@@ -355,9 +367,9 @@ def load_from_workspace(config_path: Path) -> ConfigManager:
             ctf_url=raw.get("ctf_url", ""),
             ctf_token=raw.get("ctf_token", ""),
             ctf_name=raw.get("ctf_name", ""),
-            poll_interval=_parse_config_int(raw, "poll_interval", 30),
-            api_timeout=_parse_config_int(raw, "api_timeout", 15),
-            max_retries=_parse_config_int(raw, "max_retries", 3),
+            poll_interval=_parse_config_int(raw, "poll_interval", 30, min_value=5, max_value=3600),
+            api_timeout=_parse_config_int(raw, "api_timeout", 15, min_value=1, max_value=120),
+            max_retries=_parse_config_int(raw, "max_retries", 3, min_value=0, max_value=10),
             log_level=raw.get("log_level", "INFO"),
             discord_webhook_url=raw.get("discord_webhook_url") or None,
             llm_api_key=raw.get("llm_api_key", ""),

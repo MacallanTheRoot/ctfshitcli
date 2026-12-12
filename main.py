@@ -53,7 +53,7 @@ import click
 
 from src.api_client import APIError, CTFdAPIClient
 from src.challenge_scraper import ChallengeScraper
-from src.config_manager import ConfigManager, load_from_env, resolve_config
+from src.config_manager import ConfigManager, WorkspaceConfigError, load_from_env, resolve_config
 from src.flag_submitter import FlagSubmitter
 from src.hint_manager import HintManager
 from src.offline_cache import OfflineCache, cache_exists
@@ -1328,6 +1328,9 @@ def cmd_ai_analyze(ctx, dry_run, yes):
         env_path = ctx.obj.get("env")
         try:
             config = load_from_env(env_path) if env_path else resolve_config()
+        except WorkspaceConfigError as e:
+            render_error("Configuration Invalid", str(e))
+            sys.exit(1)
         except (FileNotFoundError, ValueError):
             config = None
     else:
