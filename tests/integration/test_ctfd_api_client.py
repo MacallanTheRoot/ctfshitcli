@@ -9,11 +9,13 @@ from typing import List
 import pytest
 
 from src.api_client import (
+    AmbiguousRequestError,
     APIError,
     AuthenticationError,
     CTFdAPIClient,
     NotFoundError,
     RateLimitError,
+    ResponseValidationError,
     ServerError,
 )
 from tests.fixtures.mock_ctfd_server import MockCTFdServer
@@ -177,29 +179,34 @@ async def test_retryable_429_and_500_sequences(
         sb = await client.get_scoreboard()
         assert len(sb) == 3
 
-        # Exhaust 429 retries -> RateLimitError
-        for _ in range(3):
+        # Exhaust 429 retries (1 initial + 3 retries = 4 attempts, 3 sleeps) -> RateLimitError
+        before_429 = len(mock_ctfd_server.requests)
+        for _ in range(4):
             mock_ctfd_server.queue_response("GET", "/api/v1/challenges", 429, {"message": "Still limited"})
         with pytest.raises(RateLimitError):
             await client.get_challenges()
+        assert len(mock_ctfd_server.requests) - before_429 == 4
 
-        # Exhaust 502 retries -> ServerError
-        for _ in range(3):
+        # Exhaust 502 retries (1 initial + 3 retries = 4 attempts, 3 sleeps) -> ServerError
+        before_502 = len(mock_ctfd_server.requests)
+        for _ in range(4):
             mock_ctfd_server.queue_response("GET", "/api/v1/scoreboard", 502, {"message": "Bad gateway"})
         with pytest.raises(ServerError):
             await client.get_scoreboard()
+        assert len(mock_ctfd_server.requests) - before_502 == 4
 
-    assert len(sleeps) >= 4
+    assert len(sleeps) == 8
 
 
 @pytest.mark.integration
-async def test_malformed_non_json_html_returns_empty_list(mock_ctfd_server: MockCTFdServer) -> None:
+async def test_malformed_non_json_html_raises_validation_error(mock_ctfd_server: MockCTFdServer) -> None:
     mock_ctfd_server.queue_response(
         "GET", "/api/v1/challenges", 200, body="<html>not json</html>", content_type="text/html"
     )
 
     async with CTFdAPIClient(mock_ctfd_server.base_url, "ctfd_synthetic", max_retries=1) as client:
-        assert await client.get_challenges() == []
+        with pytest.raises(ResponseValidationError):
+            await client.get_challenges()
 
 
 @pytest.mark.integration
@@ -216,8 +223,9 @@ async def test_connection_refused_and_timeout_raise_api_error(
         with pytest.raises(APIError, match="Connection failed"):
             await bad_client.get_challenges()
 
-    # Timeout via asyncio.Event
+    # Timeout via asyncio.Event (1 initial + 1 retry = 2 attempts)
     gate = asyncio.Event()
+    mock_ctfd_server.queue_response("GET", "/api/v1/challenges", 200, {"data": []}, delay_event=gate)
     mock_ctfd_server.queue_response("GET", "/api/v1/challenges", 200, {"data": []}, delay_event=gate)
 
     real_sleep = asyncio.sleep
@@ -227,7 +235,7 @@ async def test_connection_refused_and_timeout_raise_api_error(
 
     monkeypatch.setattr("src.api_client.asyncio.sleep", fast_sleep)
 
-    async with CTFdAPIClient(mock_ctfd_server.base_url, "ctfd_synthetic", timeout=1, max_retries=1) as client:
-        with pytest.raises(APIError, match="Connection failed"):
+    async with CTFdAPIClient(mock_ctfd_server.base_url, "ctfd_synthetic", timeout=0.2, max_retries=1) as client:
+        with pytest.raises(AmbiguousRequestError, match="Connection failed"):
             await client.get_challenges()
     gate.set()

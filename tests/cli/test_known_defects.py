@@ -22,7 +22,7 @@ import pytest
 from click.testing import CliRunner
 
 from main import cli
-from src.api_client import APIError, CTFdAPIClient
+from src.api_client import CTFdAPIClient, ResponseValidationError
 from src.config_manager import resolve_config
 from src.offline_cache import OfflineCache
 from src.submission_history import log_attempt
@@ -96,17 +96,7 @@ def test_def002_grouped_list_distinguishes_unsolved_challenges(
     assert "Çözülmedi" in out
 
 
-@pytest.mark.known_defect
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "DEF-003: ui_renderer.render_submission_history expects time/status/correct keys while "
-        "submission_history.log_attempt writes submitted_at/result. "
-        "Intended: display timestamp and 'Correct' status without 'Unknown'. "
-        "Remediation: Phase 3. Removal: unmark xfail when schema/renderer are unified."
-    ),
-)
+@pytest.mark.cli
 def test_def003_submissions_cli_renders_logged_attempt_fields(
     cli_runner: CliRunner,
     temp_workspace: Path,
@@ -123,22 +113,14 @@ def test_def003_submissions_cli_renders_logged_attempt_fields(
     assert "Correct" in out
 
 
-@pytest.mark.known_defect
-@pytest.mark.xfail(
-    strict=True,
-    raises=AttributeError,
-    reason=(
-        "DEF-004: CTFdAPIClient(..., max_retries=0)._request runs range(0) and returns None. "
-        "Intended: execute 1 initial attempt even when max_retries=0. "
-        "Remediation: Phase 3. Removal: unmark xfail when retry loop executes 1 + max_retries attempts."
-    ),
-)
+@pytest.mark.integration
 async def test_def004_api_client_max_retries_zero_executes_initial_request(
     mock_ctfd_server: MockCTFdServer,
 ) -> None:
     async with CTFdAPIClient(mock_ctfd_server.base_url, "ctfd_dummy", max_retries=0) as client:
         challenges = await client.get_challenges()
     assert isinstance(challenges, list)
+    assert len(mock_ctfd_server.requests) == 1
 
 
 @pytest.mark.known_defect
@@ -185,25 +167,11 @@ def test_def007_add_challenge_preserves_existing_solved_state(temp_workspace: Pa
     assert meta["flag"] == "flag{keep_me}"
 
 
-@pytest.mark.known_defect
 @pytest.mark.integration
-@pytest.mark.xfail(
-    strict=True,
-    raises=AttributeError,
-    reason=(
-        "DEF-008: CTFdAPIClient._request returns None when HTTP 200 has an empty JSON body, "
-        "causing get_challenges() to raise unhandled AttributeError on None.get(). "
-        "Intended: handle empty/non-dict JSON responses safely (return [] or raise APIError). "
-        "Remediation: Phase 3 (T3.5). Removal: unmark xfail once empty/non-dict JSON is handled."
-    ),
-)
 async def test_def008_empty_body_response_is_handled_safely(
     mock_ctfd_server: MockCTFdServer,
 ) -> None:
     mock_ctfd_server.queue_response("GET", "/api/v1/challenges", 200, body="", content_type="application/json")
     async with CTFdAPIClient(mock_ctfd_server.base_url, "ctfd_synthetic", max_retries=1) as client:
-        try:
-            result = await client.get_challenges()
-            assert isinstance(result, list)
-        except APIError:
-            pass
+        with pytest.raises(ResponseValidationError):
+            await client.get_challenges()

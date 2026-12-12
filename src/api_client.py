@@ -15,44 +15,144 @@ Changes in v3.0:
   - Added get_team_solves() → GET /api/v1/teams/me   (None on 404 = user-mode CTFd)
 """
 
+from __future__ import annotations
+
 import asyncio
+import json
 import logging
+import math
 import random
+import re
+import time
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Type, Union
 
 import aiohttp
 
+from src.security import redact_text, sanitize_url
+
 logger = logging.getLogger(__name__)
 _IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MiB
+DEFAULT_MAX_COLLECTION_RESPONSE_BYTES = 10 * 1024 * 1024  # 10 MiB
+DEFAULT_MAX_ERROR_RESPONSE_BYTES = 64 * 1024  # 64 KiB
+DEFAULT_MAX_JSON_DEPTH = 64
+DEFAULT_MAX_OPERATION_TIMEOUT = 120.0
+
+_RESPONSE_CHUNK_SIZE = 16384
+_MAX_RETRY_AFTER_HEADER_LEN = 128
+_MAX_CONTENT_LENGTH_DIGITS = 18
+_JSON_DEPTH_TOKEN_RE = re.compile(r'\\.|["{}\[\]]')
+_RETRY_AFTER_NUMERIC_RE = re.compile(r"^(\d+)(?:\.(\d{1,6}))?$")
 
 
 # ─── Exceptions ──────────────────────────────────────────────────────────────
 
 class APIError(Exception):
     """Base exception for API errors."""
-    pass
 
 
 class AuthenticationError(APIError):
     """Raised when authentication fails (HTTP 401)."""
-    pass
 
 
 class NotFoundError(APIError):
     """Raised when resource not found (HTTP 404)."""
-    pass
 
 
 class RateLimitError(APIError):
     """Raised when rate limited (HTTP 429)."""
-    pass
+
+    def __init__(self, message: str, *, retry_after: Optional[float] = None):
+        super().__init__(message)
+        self.retry_after = retry_after
 
 
 class ServerError(APIError):
     """Raised when server error occurs (HTTP 5xx)."""
-    pass
+
+    def __init__(self, message: str, *, status_code: Optional[int] = None):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class ResponseValidationError(APIError):
+    """Raised when an API response is empty, malformed, oversized, or has an invalid schema."""
+
+
+class ResponseSizeError(ResponseValidationError):
+    """Raised when an API response exceeds its configured byte budget."""
+
+
+class AmbiguousRequestError(APIError):
+    """Raised when a transport, timeout, or deadline failure leaves remote state uncertain."""
+
+
+# ─── Helpers ─────────────────────────────────────────────────────────────────
+
+def _validate_positive_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    return value
+
+
+def _validate_non_negative_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be a non-negative integer, got {value!r}")
+    return value
+
+
+def _validate_positive_number(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a positive number, got {value!r}")
+    num = float(value)
+    if not math.isfinite(num) or num <= 0.0:
+        raise ValueError(f"{name} must be a finite positive number, got {value!r}")
+    return num
+
+
+def _is_acceptable_json_content_type(content_type: Optional[str]) -> bool:
+    if not content_type:
+        return True
+    mime = content_type.split(";", 1)[0].strip().lower()
+    if not mime:
+        return True
+    if mime in ("application/json", "text/json", "text/plain"):
+        return True
+    return mime.startswith("application/") and mime.endswith("+json")
+
+
+def _declared_content_length_exceeds(raw_value: Optional[str], max_bytes: int) -> bool:
+    if not raw_value:
+        return False
+    cleaned = raw_value.strip()
+    if not (cleaned.isascii() and cleaned.isdigit()):
+        return False
+    if len(cleaned) > _MAX_CONTENT_LENGTH_DIGITS:
+        return True
+    return int(cleaned) > max_bytes
+
+
+def _check_json_depth(text: str, max_depth: int) -> None:
+    """Verify JSON nesting depth does not exceed `max_depth` using a linear token scan."""
+    depth = 0
+    in_string = False
+    for match in _JSON_DEPTH_TOKEN_RE.finditer(text):
+        tok = match.group(0)
+        if tok == '"':
+            in_string = not in_string
+        elif not in_string:
+            if tok in ("{", "["):
+                depth += 1
+                if depth > max_depth:
+                    raise ResponseValidationError(
+                        f"CTFd API JSON response exceeds maximum nesting depth ({max_depth})."
+                    )
+            elif tok in ("}", "]"):
+                if depth > 0:
+                    depth -= 1
 
 
 # ─── Client ──────────────────────────────────────────────────────────────────
@@ -65,28 +165,69 @@ class CTFdAPIClient:
 
     # Backoff base and max for exponential backoff with jitter
     BACKOFF_BASE = 1.0   # Start with 1 second
-    BACKOFF_MAX  = 60.0  # Cap at 60 seconds
+    BACKOFF_MAX = 60.0   # Cap at 60 seconds
 
     def __init__(
         self,
         base_url: str,
         api_token: str,
-        timeout: int = 15,
+        timeout: float = 15,
         max_retries: int = 3,
+        *,
+        connect_timeout: Optional[float] = None,
+        operation_timeout: Optional[float] = None,
+        max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
+        max_error_response_bytes: int = DEFAULT_MAX_ERROR_RESPONSE_BYTES,
+        max_collection_response_bytes: int = DEFAULT_MAX_COLLECTION_RESPONSE_BYTES,
+        max_json_depth: int = DEFAULT_MAX_JSON_DEPTH,
     ):
         """
         Initialize CTFd API client.
 
         Args:
-            base_url:    CTFd platform URL (e.g., https://ctf.example.com)
-            api_token:   API token for authentication
-            timeout:     Request timeout in seconds
-            max_retries: Maximum retry attempts for failed requests
+            base_url:                      CTFd platform URL (e.g., https://ctf.example.com)
+            api_token:                     API token for authentication
+            timeout:                       Per-attempt request timeout in seconds
+            max_retries:                   Maximum additional automatic retry attempts after the initial request
+            connect_timeout:               Connection timeout in seconds
+            operation_timeout:             Total deadline across initial request, retries, and backoff
+            max_response_bytes:            Default maximum decoded response body size in bytes
+            max_error_response_bytes:      Maximum decoded error response body size in bytes
+            max_collection_response_bytes: Maximum decoded response size for collection endpoints
+            max_json_depth:                Maximum allowed JSON nesting depth
         """
-        self.base_url    = base_url.rstrip("/")
-        self.api_token   = api_token
-        self.timeout     = timeout
-        self.max_retries = max_retries
+        validated_timeout = _validate_positive_number(timeout, "timeout")
+        validated_retries = _validate_non_negative_int(max_retries, "max_retries")
+        validated_connect = (
+            min(10.0, validated_timeout)
+            if connect_timeout is None
+            else _validate_positive_number(connect_timeout, "connect_timeout")
+        )
+        if operation_timeout is None:
+            if validated_retries == 0:
+                validated_op_timeout = validated_timeout
+            else:
+                validated_op_timeout = min(
+                    validated_timeout * (1 + validated_retries) + min(validated_timeout, 30.0),
+                    DEFAULT_MAX_OPERATION_TIMEOUT,
+                )
+        else:
+            validated_op_timeout = _validate_positive_number(operation_timeout, "operation_timeout")
+
+        self.base_url = base_url.rstrip("/")
+        self.api_token = api_token
+        self.timeout = validated_timeout
+        self.connect_timeout = validated_connect
+        self.operation_timeout = validated_op_timeout
+        self.max_retries = validated_retries
+        self.max_response_bytes = _validate_positive_int(max_response_bytes, "max_response_bytes")
+        self.max_error_response_bytes = _validate_positive_int(
+            max_error_response_bytes, "max_error_response_bytes"
+        )
+        self.max_collection_response_bytes = _validate_positive_int(
+            max_collection_response_bytes, "max_collection_response_bytes"
+        )
+        self.max_json_depth = _validate_positive_int(max_json_depth, "max_json_depth")
         self.session: Optional[aiohttp.ClientSession] = None
 
     # ── Context Manager ──────────────────────────────────────────────────────
@@ -103,7 +244,7 @@ class CTFdAPIClient:
     async def connect(self) -> None:
         """Initialize aiohttp session with connector pooling."""
         if self.session is None:
-            timeout = aiohttp.ClientTimeout(total=self.timeout, connect=10)
+            timeout = aiohttp.ClientTimeout(total=self.timeout, connect=self.connect_timeout)
             connector = aiohttp.TCPConnector(limit=20, ttl_dns_cache=300)
             self.session = aiohttp.ClientSession(
                 timeout=timeout,
@@ -113,7 +254,7 @@ class CTFdAPIClient:
 
     async def disconnect(self) -> None:
         """Close aiohttp session."""
-        if self.session:
+        if self.session is not None:
             await self.session.close()
             self.session = None
             logger.debug("API client disconnected")
@@ -129,55 +270,164 @@ class CTFdAPIClient:
         """
         return {
             "Authorization": f"Token {self.api_token}",
-            "Content-Type":  "application/json",
+            "Content-Type": "application/json",
         }
 
     # ── Retry / Backoff ──────────────────────────────────────────────────────
 
     def _parse_retry_after(self, header_value: Optional[str]) -> Optional[float]:
-        """Parse Retry-After header (seconds or HTTP-date), clamped to [0.0, BACKOFF_MAX]."""
-        if not header_value:
+        """
+        Parse Retry-After header (delay-seconds or HTTP-date) without shrinking huge delays.
+
+        Returns:
+            Delay in seconds (>= 0.0, or math.inf for valid huge numeric delays),
+            or None if absent/malformed.
+        """
+        if header_value is None:
             return None
         raw = str(header_value).strip()
-        if not raw:
+        if not raw or len(raw) > _MAX_RETRY_AFTER_HEADER_LEN:
             return None
-        try:
+
+        lowered = raw.lower()
+        if lowered in ("nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"):
+            return None
+
+        num_match = _RETRY_AFTER_NUMERIC_RE.match(raw)
+        if num_match:
+            int_part = num_match.group(1)
+            if len(int_part) > 12:
+                return math.inf
             seconds = float(raw)
-        except ValueError:
-            try:
-                target_dt = parsedate_to_datetime(raw)
-            except (TypeError, ValueError):
-                return None
-            if target_dt.tzinfo is None:
-                target_dt = target_dt.replace(tzinfo=timezone.utc)
-            seconds = (target_dt - datetime.now(timezone.utc)).total_seconds()
-        if seconds != seconds:  # NaN guard
+            return seconds if math.isfinite(seconds) and seconds >= 0.0 else None
+
+        if raw[0] in ("+", "-"):
             return None
-        return max(0.0, min(seconds, self.BACKOFF_MAX))
+
+        try:
+            target_dt = parsedate_to_datetime(raw)
+        except (TypeError, ValueError, OverflowError, IndexError):
+            return None
+
+        if target_dt is None:
+            return None
+        if target_dt.tzinfo is None:
+            target_dt = target_dt.replace(tzinfo=timezone.utc)
+        seconds = (target_dt - datetime.now(timezone.utc)).total_seconds()
+        if not math.isfinite(seconds):
+            return None
+        return max(0.0, seconds)
 
     async def _handle_rate_limit(
         self,
         attempt: int,
         retry_after: Optional[str] = None,
+        *,
+        remaining_budget: Optional[float] = None,
+        max_attempts: Optional[int] = None,
     ) -> None:
         """
         Handle HTTP 429 (Too Many Requests) using Retry-After or exponential backoff + jitter.
 
-        Args:
-            attempt:     Current retry attempt number (0-indexed).
-            retry_after: Optional Retry-After HTTP header value.
+        Raises RateLimitError without sleeping if Retry-After or backoff exceeds
+        `BACKOFF_MAX` or the remaining operation deadline.
         """
+        total_attempts = max_attempts if max_attempts is not None else (1 + self.max_retries)
         parsed_delay = self._parse_retry_after(retry_after)
         if parsed_delay is not None:
+            if parsed_delay > self.BACKOFF_MAX:
+                raise RateLimitError(
+                    f"Rate limited: Retry-After ({parsed_delay:.1f}s) exceeds maximum retry delay ({self.BACKOFF_MAX:.0f}s).",
+                    retry_after=parsed_delay,
+                )
+            if remaining_budget is not None and parsed_delay >= remaining_budget:
+                raise RateLimitError(
+                    f"Rate limited: Retry-After ({parsed_delay:.1f}s) exceeds remaining operation budget.",
+                    retry_after=parsed_delay,
+                )
             delay = parsed_delay
         else:
             backoff = min(self.BACKOFF_BASE * (2 ** attempt), self.BACKOFF_MAX)
-            delay = backoff * random.uniform(0.8, 1.2)
+            delay = min(backoff * random.uniform(0.8, 1.2), self.BACKOFF_MAX)
+            if remaining_budget is not None and delay >= remaining_budget:
+                raise RateLimitError(
+                    f"Rate limited after {attempt + 1} attempt(s): retry backoff exceeds remaining operation budget."
+                )
+
         logger.warning(
-            f"Rate limited. Backing off for {delay:.2f}s "
-            f"(attempt {attempt + 1}/{self.max_retries})"
+            "Rate limited. Backing off for %.2fs (attempt %d/%d)",
+            delay,
+            attempt + 1,
+            total_attempts,
         )
-        await asyncio.sleep(delay)
+        if delay > 0.0:
+            await asyncio.sleep(delay)
+
+    # ── Bounded Body Reading ─────────────────────────────────────────────────
+
+    async def _read_bounded_body(
+        self,
+        response: aiohttp.ClientResponse,
+        max_bytes: int,
+        deadline: float,
+    ) -> bytes:
+        content_encoding = (response.headers.get("Content-Encoding") or "").strip().lower()
+        if not content_encoding or content_encoding == "identity":
+            if _declared_content_length_exceeds(response.headers.get("Content-Length"), max_bytes):
+                response.close()
+                raise ResponseSizeError(
+                    f"CTFd API response declared Content-Length exceeds limit ({max_bytes} bytes)."
+                )
+
+        chunks: List[bytes] = []
+        total = 0
+        async for chunk in response.content.iter_chunked(_RESPONSE_CHUNK_SIZE):
+            if time.monotonic() > deadline:
+                response.close()
+                raise asyncio.TimeoutError("Operation deadline exceeded while reading API response.")
+            total += len(chunk)
+            if total > max_bytes:
+                response.close()
+                raise ResponseSizeError(
+                    f"CTFd API response body exceeded limit ({max_bytes} bytes)."
+                )
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+    async def _extract_error_message(
+        self,
+        response: aiohttp.ClientResponse,
+        deadline: float,
+    ) -> Optional[str]:
+        try:
+            raw_bytes = await self._read_bounded_body(
+                response, self.max_error_response_bytes, deadline
+            )
+            if not raw_bytes.strip():
+                return None
+            text = raw_bytes.decode("utf-8")
+            _check_json_depth(text, min(self.max_json_depth, 16))
+            parsed = json.loads(text)
+        except (
+            asyncio.TimeoutError,
+            aiohttp.ClientError,
+            ResponseValidationError,
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+            RecursionError,
+            ValueError,
+        ):
+            return None
+
+        if not isinstance(parsed, dict):
+            return None
+        msg = parsed.get("message")
+        if isinstance(msg, str) and msg.strip():
+            return redact_text(msg.strip())[:300]
+        errors = parsed.get("errors")
+        if isinstance(errors, str) and errors.strip():
+            return redact_text(errors.strip())[:300]
+        return None
 
     # ── Core Request ─────────────────────────────────────────────────────────
 
@@ -187,122 +437,240 @@ class CTFdAPIClient:
         endpoint: str,
         data: Optional[Dict[str, Any]] = None,
         params: Optional[Dict[str, Any]] = None,
+        *,
+        max_bytes: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
-        Execute HTTP request with retry logic and error handling.
+        Execute HTTP request with retry logic, bounded response reading, and error handling.
 
         Args:
-            method:   HTTP method (GET, POST, etc.)
-            endpoint: API endpoint path (e.g., /api/v1/challenges)
-            data:     JSON payload for POST/PUT requests
-            params:   Query parameters
+            method:    HTTP method (GET, POST, etc.)
+            endpoint:  API endpoint path (e.g., /api/v1/challenges)
+            data:      JSON payload for POST/PUT requests
+            params:    Query parameters
+            max_bytes: Optional response byte budget override
 
         Returns:
-            Parsed JSON response.
+            Parsed JSON dict response.
 
         Raises:
-            AuthenticationError: If token is invalid (401).
-            NotFoundError:       If resource not found (404).
-            RateLimitError:      If rate limited (429) after all retries.
-            ServerError:         If server error (5xx) after all retries.
-            APIError:            For other API errors.
+            AuthenticationError:     If token is invalid (401).
+            NotFoundError:           If resource not found (404).
+            RateLimitError:          If rate limited (429) after retries or Retry-After exceeds budget.
+            ServerError:             If server error (5xx) after retries.
+            ResponseSizeError:       If response exceeds byte budget.
+            ResponseValidationError: If 2xx body is empty, non-UTF-8, malformed, or non-dict.
+            AmbiguousRequestError:   If network, timeout, or deadline failure occurs.
+            APIError:                For other API errors.
         """
-        if not self.session:
+        session = self.session
+        if session is None:
             await self.connect()
+            session = self.session
+        if session is None:
+            raise APIError("API client session failed to initialize.")
 
-        url     = f"{self.base_url}{endpoint}"
+        method_upper = method.upper()
+        url = f"{self.base_url}{endpoint}"
         headers = self._get_headers()
-        can_retry = method.upper() in _IDEMPOTENT_METHODS
+        can_retry = method_upper in _IDEMPOTENT_METHODS
+        max_attempts = (1 + self.max_retries) if can_retry else 1
+        deadline = time.monotonic() + self.operation_timeout
+        effective_max_bytes = max_bytes if max_bytes is not None else self.max_response_bytes
 
-        last_exception: Optional[Exception] = None
+        for attempt in range(max_attempts):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise AmbiguousRequestError(
+                    f"Connection failed after {attempt} attempt(s): operation deadline exceeded."
+                )
 
-        for attempt in range(self.max_retries):
+            attempt_total = min(self.timeout, remaining)
+            attempt_connect = min(self.connect_timeout, attempt_total)
+            req_timeout = aiohttp.ClientTimeout(total=attempt_total, connect=attempt_connect)
+
             try:
-                async with self.session.request(
-                    method,
+                async with session.request(
+                    method_upper,
                     url,
                     json=data,
                     params=params,
                     headers=headers,
+                    allow_redirects=False,
+                    timeout=req_timeout,
                 ) as response:
+                    if 300 <= response.status < 400:
+                        location = sanitize_url(response.headers.get("Location", ""))
+                        logger.warning(
+                            "Rejected HTTP redirect (%d) on %s %s -> %s",
+                            response.status,
+                            method_upper,
+                            endpoint,
+                            location or "<no location>",
+                        )
+                        raise APIError(
+                            f"Unexpected HTTP redirect ({response.status}) for {method_upper} {endpoint}; "
+                            "redirects are disabled for API requests."
+                        )
 
-                    # Rate limiting — backoff and retry only for idempotent requests
                     if response.status == 429:
-                        if can_retry and attempt < self.max_retries - 1:
+                        retry_after_hdr = response.headers.get("Retry-After")
+                        if can_retry and attempt < max_attempts - 1:
                             await self._handle_rate_limit(
                                 attempt,
-                                retry_after=response.headers.get("Retry-After"),
+                                retry_after=retry_after_hdr,
+                                remaining_budget=deadline - time.monotonic(),
+                                max_attempts=max_attempts,
                             )
                             continue
+                        parsed_delay = self._parse_retry_after(retry_after_hdr)
                         raise RateLimitError(
-                            f"Rate limited after {attempt + 1} attempt(s)"
+                            f"Rate limited after {attempt + 1} attempt(s)",
+                            retry_after=parsed_delay,
                         )
 
-                    # Parse JSON response
-                    try:
-                        json_data = await response.json(content_type=None)
-                    except (aiohttp.ContentTypeError, Exception):
-                        json_data = {"status": response.status}
-
-                    # Handle auth errors — do NOT retry
                     if response.status == 401:
+                        error_msg = await self._extract_error_message(response, deadline)
                         raise AuthenticationError(
                             "Authentication failed. Invalid or expired token. "
-                            f"Response: {json_data.get('message', 'No details')}"
+                            f"Response: {error_msg or 'No details'}"
                         )
 
-                    # Handle not found — do NOT retry
                     if response.status == 404:
-                        raise NotFoundError(
-                            f"Resource not found: {endpoint}"
-                        )
+                        raise NotFoundError(f"Resource not found: {endpoint}")
 
-                    # Server errors — retry with backoff only for idempotent requests
                     if response.status >= 500:
-                        if can_retry and attempt < self.max_retries - 1:
+                        if can_retry and attempt < max_attempts - 1:
                             backoff = min(self.BACKOFF_BASE * (2 ** attempt), self.BACKOFF_MAX)
-                            jitter  = backoff * random.uniform(0.8, 1.2)
-                            logger.warning(
-                                f"Server error {response.status}. Retrying in {jitter:.2f}s "
-                                f"(attempt {attempt + 1}/{self.max_retries})"
-                            )
-                            await asyncio.sleep(jitter)
-                            continue
+                            jitter = min(backoff * random.uniform(0.8, 1.2), self.BACKOFF_MAX)
+                            rem_after_resp = deadline - time.monotonic()
+                            if jitter < rem_after_resp:
+                                logger.warning(
+                                    "Server error %d. Retrying in %.2fs (attempt %d/%d)",
+                                    response.status,
+                                    jitter,
+                                    attempt + 1,
+                                    max_attempts,
+                                )
+                                await asyncio.sleep(jitter)
+                                continue
                         raise ServerError(
                             f"Server error ({response.status}). "
-                            "CTFd platform may be temporarily unavailable."
+                            "CTFd platform may be temporarily unavailable.",
+                            status_code=response.status,
                         )
 
-                    # Other 4xx errors
                     if response.status >= 400:
-                        error_msg = json_data.get("message", f"HTTP {response.status}")
-                        raise APIError(f"API error: {error_msg}")
+                        error_msg = await self._extract_error_message(response, deadline)
+                        raise APIError(f"API error: {error_msg or f'HTTP {response.status}'}")
 
-                    # Success (2xx)
-                    return json_data
+                    if response.status < 200:
+                        raise APIError(f"Unexpected HTTP status {response.status} for {endpoint}")
 
-            except (asyncio.TimeoutError, aiohttp.ClientConnectionError) as e:
-                last_exception = e
-                if can_retry and attempt < self.max_retries - 1:
-                    backoff = min(self.BACKOFF_BASE * (2 ** attempt), self.BACKOFF_MAX)
-                    jitter  = backoff * random.uniform(0.8, 1.2)
-                    logger.warning(
-                        f"Network error: {type(e).__name__}: {e}. "
-                        f"Retrying in {jitter:.2f}s "
-                        f"(attempt {attempt + 1}/{self.max_retries})"
+                    content_type = response.headers.get("Content-Type")
+                    if not _is_acceptable_json_content_type(content_type):
+                        response.close()
+                        raise ResponseValidationError(
+                            f"Unexpected Content-Type {content_type!r} for CTFd API response."
+                        )
+
+                    raw_bytes = await self._read_bounded_body(
+                        response, effective_max_bytes, deadline
                     )
-                    await asyncio.sleep(jitter)
-                    continue
-                raise APIError(
-                    f"Connection failed after {attempt + 1} attempt(s): {e}"
-                ) from e
+                    if response.status == 204 or not raw_bytes.strip():
+                        raise ResponseValidationError(
+                            "CTFd API returned an empty response body."
+                        )
 
-            except (AuthenticationError, NotFoundError, APIError):
-                # Non-retryable — propagate immediately
+                    try:
+                        text = raw_bytes.decode("utf-8")
+                    except UnicodeDecodeError as exc:
+                        raise ResponseValidationError(
+                            "CTFd API returned invalid UTF-8 response body."
+                        ) from exc
+
+                    _check_json_depth(text, self.max_json_depth)
+
+                    try:
+                        parsed = json.loads(text)
+                    except (json.JSONDecodeError, RecursionError) as exc:
+                        raise ResponseValidationError(
+                            "CTFd API returned malformed JSON response."
+                        ) from exc
+
+                    if not isinstance(parsed, dict):
+                        raise ResponseValidationError(
+                            f"Expected JSON object from CTFd API, got {type(parsed).__name__}."
+                        )
+
+                    return parsed
+
+            except (asyncio.TimeoutError, aiohttp.ClientError) as exc:
+                if can_retry and attempt < max_attempts - 1:
+                    backoff = min(self.BACKOFF_BASE * (2 ** attempt), self.BACKOFF_MAX)
+                    jitter = min(backoff * random.uniform(0.8, 1.2), self.BACKOFF_MAX)
+                    rem_after_err = deadline - time.monotonic()
+                    if jitter < rem_after_err:
+                        logger.warning(
+                            "Network error: %s: %s. Retrying in %.2fs (attempt %d/%d)",
+                            type(exc).__name__,
+                            redact_text(str(exc)),
+                            jitter,
+                            attempt + 1,
+                            max_attempts,
+                        )
+                        await asyncio.sleep(jitter)
+                        continue
+                raise AmbiguousRequestError(
+                    f"Connection failed after {attempt + 1} attempt(s): {redact_text(str(exc))}"
+                ) from exc
+
+            except APIError:
                 raise
 
-        if last_exception:
-            raise APIError(f"Request failed: {last_exception}")
+        raise APIError("Request failed: retry budget exhausted")
+
+    # ── Envelope Validation ──────────────────────────────────────────────────
+
+    def _extract_envelope_data(
+        self,
+        response: Dict[str, Any],
+        *,
+        expected_type: Union[Type[dict], Type[list]],
+        endpoint: str,
+        allow_none: bool = False,
+    ) -> Any:
+        success = response.get("success")
+        if success is False:
+            msg = response.get("message")
+            detail = redact_text(str(msg)) if msg else "unknown error"
+            raise APIError(f"CTFd API reported failure for {endpoint}: {detail}")
+        if success is not None and not isinstance(success, bool):
+            raise ResponseValidationError(
+                f"Invalid 'success' field type in response from {endpoint}."
+            )
+
+        if "data" not in response:
+            raise ResponseValidationError(
+                f"Missing 'data' field in response from {endpoint}."
+            )
+        payload = response["data"]
+        if payload is None and allow_none:
+            return None
+        if not isinstance(payload, expected_type):
+            raise ResponseValidationError(
+                f"Unexpected 'data' type in response from {endpoint}: "
+                f"expected {expected_type.__name__}, got {type(payload).__name__}."
+            )
+        return payload
+
+    def _validate_dict_list(self, items: List[Any], endpoint: str) -> List[Dict[str, Any]]:
+        for item in items:
+            if not isinstance(item, dict):
+                raise ResponseValidationError(
+                    f"Unexpected item type in '{endpoint}' list: expected dict, got {type(item).__name__}."
+                )
+        return items
 
     # ── Challenge Endpoints ───────────────────────────────────────────────────
 
@@ -314,8 +682,15 @@ class CTFdAPIClient:
             List of challenge objects with ID, name, category, points, files, etc.
         """
         logger.debug("Fetching challenges from CTFd")
-        response = await self._request("GET", "/api/v1/challenges")
-        return response.get("data", [])
+        response = await self._request(
+            "GET",
+            "/api/v1/challenges",
+            max_bytes=self.max_collection_response_bytes,
+        )
+        data = self._extract_envelope_data(
+            response, expected_type=list, endpoint="/api/v1/challenges"
+        )
+        return self._validate_dict_list(data, "/api/v1/challenges")
 
     async def get_challenge(self, challenge_id: int) -> Dict[str, Any]:
         """
@@ -327,9 +702,12 @@ class CTFdAPIClient:
         Returns:
             Challenge object with full details (description, files, hints, etc.)
         """
-        logger.debug(f"Fetching challenge {challenge_id}")
-        response = await self._request("GET", f"/api/v1/challenges/{challenge_id}")
-        return response.get("data", {})
+        logger.debug("Fetching challenge %s", challenge_id)
+        endpoint = f"/api/v1/challenges/{challenge_id}"
+        response = await self._request("GET", endpoint)
+        return self._extract_envelope_data(
+            response, expected_type=dict, endpoint=endpoint
+        )
 
     async def get_challenge_files(self, challenge_id: int) -> List[str]:
         """
@@ -342,7 +720,14 @@ class CTFdAPIClient:
             List of file URL strings (relative paths from CTFd).
         """
         challenge = await self.get_challenge(challenge_id)
-        return challenge.get("files", [])
+        files = challenge.get("files")
+        if files is None:
+            return []
+        if not isinstance(files, list) or any(not isinstance(f, str) for f in files):
+            raise ResponseValidationError(
+                f"Invalid 'files' field in challenge #{challenge_id} response."
+            )
+        return files
 
     # ── Flag Submission ───────────────────────────────────────────────────────
 
@@ -369,13 +754,13 @@ class CTFdAPIClient:
             NotFoundError: If challenge doesn't exist.
             APIError:      If request fails.
         """
-        logger.info(f"Submitting flag for challenge {challenge_id}")
+        logger.info("Submitting flag for challenge %s", challenge_id)
         response = await self._request(
             "POST",
             "/api/v1/challenges/attempt",
             data={
                 "challenge_id": challenge_id,
-                "submission":   flag,
+                "submission": flag,
             },
         )
         return response
@@ -390,8 +775,15 @@ class CTFdAPIClient:
             List of team scores sorted by ranking.
         """
         logger.debug("Fetching scoreboard")
-        response = await self._request("GET", "/api/v1/scoreboard")
-        return response.get("data", [])
+        response = await self._request(
+            "GET",
+            "/api/v1/scoreboard",
+            max_bytes=self.max_collection_response_bytes,
+        )
+        data = self._extract_envelope_data(
+            response, expected_type=list, endpoint="/api/v1/scoreboard"
+        )
+        return self._validate_dict_list(data, "/api/v1/scoreboard")
 
     # ── User ─────────────────────────────────────────────────────────────────
 
@@ -404,7 +796,9 @@ class CTFdAPIClient:
         """
         logger.debug("Fetching user info")
         response = await self._request("GET", "/api/v1/users/me")
-        return response.get("data", {})
+        return self._extract_envelope_data(
+            response, expected_type=dict, endpoint="/api/v1/users/me"
+        )
 
     async def check_token_validity(self) -> bool:
         """
@@ -421,7 +815,7 @@ class CTFdAPIClient:
             logger.error("API token is invalid or expired")
             return False
         except APIError as e:
-            logger.warning(f"Could not validate token: {e}")
+            logger.warning("Could not validate token: %s", redact_text(str(e)))
             return False
 
     # ── Hints ─────────────────────────────────────────────────────────────────
@@ -441,11 +835,14 @@ class CTFdAPIClient:
         Returns:
             List of hint dicts with fields: id, challenge_id, cost, content.
         """
-        logger.debug(f"Fetching hints for challenge {challenge_id}")
+        logger.debug("Fetching hints for challenge %s", challenge_id)
         response = await self._request(
             "GET", "/api/v1/hints", params={"challenge_id": challenge_id}
         )
-        return response.get("data", [])
+        data = self._extract_envelope_data(
+            response, expected_type=list, endpoint="/api/v1/hints"
+        )
+        return self._validate_dict_list(data, "/api/v1/hints")
 
     async def get_hint(self, hint_id: int) -> Dict[str, Any]:
         """
@@ -462,9 +859,12 @@ class CTFdAPIClient:
         Returns:
             Hint dict with fields: id, challenge_id, cost, content.
         """
-        logger.debug(f"Fetching hint {hint_id}")
-        response = await self._request("GET", f"/api/v1/hints/{hint_id}")
-        return response.get("data", {})
+        logger.debug("Fetching hint %s", hint_id)
+        endpoint = f"/api/v1/hints/{hint_id}"
+        response = await self._request("GET", endpoint)
+        return self._extract_envelope_data(
+            response, expected_type=dict, endpoint=endpoint
+        )
 
     async def unlock_hint(self, hint_id: int) -> Dict[str, Any]:
         """
@@ -485,7 +885,7 @@ class CTFdAPIClient:
         Raises:
             APIError: If unlock fails (e.g. insufficient points).
         """
-        logger.info(f"Unlocking hint {hint_id}")
+        logger.info("Unlocking hint %s", hint_id)
         response = await self._request(
             "POST",
             "/api/v1/unlocks",
@@ -510,7 +910,12 @@ class CTFdAPIClient:
         logger.debug("Fetching team info (team mode)")
         try:
             response = await self._request("GET", "/api/v1/teams/me")
-            return response.get("data", {})
+            return self._extract_envelope_data(
+                response,
+                expected_type=dict,
+                endpoint="/api/v1/teams/me",
+                allow_none=True,
+            )
         except NotFoundError:
             logger.info(
                 "GET /api/v1/teams/me returned 404 — this is a user-mode CTFd instance."

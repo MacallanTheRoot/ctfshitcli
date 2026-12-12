@@ -16,7 +16,7 @@ import json
 import logging
 import os
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 from urllib.parse import urlparse
 
 from dotenv import load_dotenv
@@ -295,6 +295,15 @@ def load_from_env(env_path: Optional[Path] = None) -> ConfigManager:
     return ConfigManager(config)
 
 
+def _parse_config_int(raw_val: Any, field_name: str, default: int) -> int:
+    """Parse an integer config value while rejecting booleans."""
+    if raw_val is None:
+        return default
+    if isinstance(raw_val, bool):
+        raise ValueError(f"{field_name} must be an integer, got boolean {raw_val!r}")
+    return int(raw_val)
+
+
 def load_from_workspace(config_path: Path) -> ConfigManager:
     """
     Load configuration from a .ctf_config.json workspace file.
@@ -327,9 +336,9 @@ def load_from_workspace(config_path: Path) -> ConfigManager:
             ctf_url=raw.get("ctf_url", ""),
             ctf_token=raw.get("ctf_token", ""),
             ctf_name=raw.get("ctf_name", ""),
-            poll_interval=int(raw.get("poll_interval", 30)),
-            api_timeout=int(raw.get("api_timeout", 15)),
-            max_retries=int(raw.get("max_retries", 3)),
+            poll_interval=_parse_config_int(raw.get("poll_interval"), "poll_interval", 30),
+            api_timeout=_parse_config_int(raw.get("api_timeout"), "api_timeout", 15),
+            max_retries=_parse_config_int(raw.get("max_retries"), "max_retries", 3),
             log_level=raw.get("log_level", "INFO"),
             discord_webhook_url=raw.get("discord_webhook_url") or None,
             llm_api_key=raw.get("llm_api_key", ""),

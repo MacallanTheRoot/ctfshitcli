@@ -24,7 +24,13 @@ from src.security import (
     redact_value,
     sanitize_url,
 )
-
+from src.submission_outcomes import (
+    EXIT_API_ERROR,
+    EXIT_NOT_ACCEPTED,
+    SubmissionOutcome,
+    bulk_exit_code,
+    submit_exit_code,
+)
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -45,41 +51,38 @@ def _slugify(text: str) -> str:
 
 import click
 
-from src.api_client import CTFdAPIClient, APIError
+from src.api_client import APIError, CTFdAPIClient
 from src.challenge_scraper import ChallengeScraper
-from src.config_manager import resolve_config, load_from_env, ConfigManager
+from src.config_manager import ConfigManager, load_from_env, resolve_config
 from src.flag_submitter import FlagSubmitter
+from src.hint_manager import HintManager
+from src.offline_cache import OfflineCache, cache_exists
 from src.scoreboard_tracker import ScoreboardTracker, default_change_callback
+from src.submission_history import find_attempts_result_for_challenge, render_submission_history
 from src.ui_renderer import (
     _safe_markup_text,
     console,
     print_header,
+    render_challenge_added,
+    render_challenges_by_category,
+    render_challenges_table,
+    render_config_panel,
     render_error,
     render_info,
     render_success,
     render_warning,
     render_workspace_init,
-    render_challenge_added,
-    render_challenges_by_category,
-    render_config_panel,
-    render_challenges_table,
 )
-
-from src.offline_cache import OfflineCache, cache_exists
-from src.hint_manager import HintManager
-from src.submission_history import find_attempts_for_challenge
-from src.writeup_exporter import export_writeups
 from src.watch_daemon import start_watch_daemon
-from src.ui_renderer import render_hints_table, render_submission_history
 from src.workspace_manager import (
-    init_workspace,
+    CONFIG_KEY_ALIASES,
     add_challenge,
     detect_challenge_context,
     find_workspace_root,
+    init_workspace,
     update_workspace_config,
-    CONFIG_KEY_ALIASES,
-    WORKSPACE_CONFIG_FILENAME,
 )
+from src.writeup_exporter import export_writeups
 
 # ── Logging ───────────────────────────────────────────────────────────────────
 
@@ -122,6 +125,7 @@ def _setup_logging(level: str) -> None:
 
 from rich.align import Align
 from rich.panel import Panel as RichPanel
+
 
 def _print_banner() -> None:
     content = Align.center(
@@ -453,12 +457,16 @@ def cmd_pull(
     # ── BULK SYNC MODE ────────────────────────────────────────────────────────
     if pull_all:
         async def _run_all():
-            from src.file_downloader import download_challenge_files
             from rich.panel import Panel
             from rich.progress import (
-                Progress, SpinnerColumn, TextColumn,
-                BarColumn, MofNCompleteColumn,
+                BarColumn,
+                MofNCompleteColumn,
+                Progress,
+                SpinnerColumn,
+                TextColumn,
             )
+
+            from src.file_downloader import download_challenge_files
 
             # Workspace root is required for add_challenge to know where to write
             workspace_root = find_workspace_root()
@@ -678,17 +686,37 @@ def cmd_submit(ctx, flag, challenge_id):
     """
     config = _load_config(ctx.obj)
 
+    cwd_meta = detect_challenge_context(Path.cwd())
+    cwd_meta_id = cwd_meta.get("id") if isinstance(cwd_meta, dict) else None
+    valid_cwd_id = (
+        cwd_meta_id
+        if isinstance(cwd_meta_id, int) and not isinstance(cwd_meta_id, bool) and cwd_meta_id > 0
+        else None
+    )
+
     cid = challenge_id
     if cid is None:
-        meta = detect_challenge_context()
-        if meta and meta.get("id"):
-            cid = int(meta["id"])
-            console.print(f"[dim]Auto-detected [cyan]#{cid}[/cyan] "
-                          f"({_safe_markup_text(meta.get('name', '?'))}) from .challenge.json[/dim]")
+        if valid_cwd_id is not None:
+            cid = valid_cwd_id
+            console.print(
+                f"[dim]Auto-detected [cyan]#{cid}[/cyan] "
+                f"({_safe_markup_text((cwd_meta or {}).get('name', '?'))}) from .challenge.json[/dim]"
+            )
         else:
             render_error("Challenge ID Required",
                          "Provide --id or run inside a challenge directory.")
             sys.exit(1)
+    elif isinstance(cid, bool) or cid <= 0:
+        render_error("Invalid Challenge ID", f"Challenge ID must be a positive integer, got {cid!r}.")
+        sys.exit(1)
+
+    local_dir_matches = valid_cwd_id is not None and valid_cwd_id == cid
+    if cwd_meta is not None and not local_dir_matches:
+        render_warning(
+            "Local Challenge Mismatch",
+            f"Current directory belongs to challenge #{valid_cwd_id if valid_cwd_id is not None else '?'}, "
+            f"not #{cid}. Local history and metadata in {Path.cwd()} will not be modified.",
+        )
 
     # Apply flag_format if configured and applicable
     fmt = config.flag_format
@@ -706,31 +734,44 @@ def cmd_submit(ctx, flag, challenge_id):
                 result = await submitter.submit_single_flag(cid, flag)
         submitter.display_single_result(result)
 
-        # Log to local history if we are inside a challenge dir
-        if (Path.cwd() / ".challenge.json").exists():
+        if local_dir_matches:
             from src.submission_history import log_attempt
-            if not log_attempt(
+            persisted_hist = log_attempt(
                 challenge_dir=Path.cwd(),
                 challenge_id=cid,
                 challenge_name=result.challenge_name,
                 flag=flag,
-                result=result.status,
-                message=result.message,
-                source="submit"
-            ):
-                render_warning("History Warning", "Could not persist submission attempt to attempts.json.")
+                result=result.outcome.value,
+                message=result.message or result.error or "",
+                source="submit",
+            )
+            result.local_history_persisted = persisted_hist
+            if not persisted_hist:
+                render_warning(
+                    "History Warning",
+                    "Could not persist submission attempt to attempts.json.",
+                )
 
-        if result.correct and challenge_id is None:
-            from src.workspace_manager import update_challenge_meta
-            try:
-                if update_challenge_meta(solved=True, flag=flag):
-                    console.print("[dim green]  ↳ .challenge.json marked solved[/dim green]")
-                else:
-                    render_warning("Metadata Warning", "Could not update .challenge.json: file not found.")
-            except (ValueError, OSError) as e:
-                render_warning("Metadata Warning", f"Could not update .challenge.json: {e}")
+            if result.outcome in (SubmissionOutcome.CORRECT, SubmissionOutcome.ALREADY_SOLVED):
+                from src.workspace_manager import update_challenge_meta
+                try:
+                    if result.outcome == SubmissionOutcome.CORRECT:
+                        updated = update_challenge_meta(solved=True, flag=flag)
+                    else:
+                        updated = update_challenge_meta(solved=True)
+                    result.local_metadata_persisted = updated
+                    if updated:
+                        console.print("[dim green]  ↳ .challenge.json marked solved[/dim green]")
+                    else:
+                        render_warning(
+                            "Metadata Warning",
+                            "Could not update .challenge.json: file not found.",
+                        )
+                except (ValueError, OSError) as e:
+                    result.local_metadata_persisted = False
+                    render_warning("Metadata Warning", f"Could not update .challenge.json: {e}")
 
-        return 0 if result.correct else 1
+        return submit_exit_code(result.outcome)
 
     sys.exit(asyncio.run(_run()))
 
@@ -764,13 +805,13 @@ def cmd_bulk(ctx, csv_file, details, no_jitter):
                     csv_file_path=csv_file, jitter=not no_jitter
                 )
                 submitter.display_bulk_results(results, summary, show_details=details)
-                return 0
-            except (FileNotFoundError, ValueError) as e:
+                return bulk_exit_code(summary)
+            except (FileNotFoundError, ValueError, OSError) as e:
                 render_error("Setup Failed", str(e))
-                return 1
+                return EXIT_NOT_ACCEPTED
             except APIError as e:
                 render_error("Bulk Submission Failed", str(e))
-                return 1
+                return EXIT_API_ERROR
 
     sys.exit(asyncio.run(_run()))
 
@@ -977,9 +1018,10 @@ def cmd_categories(ctx):
     config = _load_config(ctx.obj)
 
     async def _run():
+        from collections import defaultdict
+
         from rich.status import Status
         from rich.table import Table as RTable
-        from collections import defaultdict
 
         async with _make_client(config) as api:
             scraper = ChallengeScraper(api)
@@ -1073,18 +1115,29 @@ def cmd_submissions(ctx, challenge_id):
     cid = challenge_id
     if cid is None:
         meta = detect_challenge_context()
-        if meta and meta.get("id"):
+        if meta and isinstance(meta.get("id"), int) and not isinstance(meta.get("id"), bool) and meta["id"] > 0:
             cid = int(meta["id"])
         else:
             render_error("ID Required", "Provide --id or run inside a challenge directory.")
             sys.exit(1)
+    elif isinstance(cid, bool) or cid <= 0:
+        render_error("Invalid Challenge ID", f"Challenge ID must be a positive integer, got {cid!r}.")
+        sys.exit(1)
 
-    res = find_attempts_for_challenge(root, cid)
-    if res:
-        _, attempts = res
-        render_submission_history(attempts, cid)
-    else:
+    res = find_attempts_result_for_challenge(root, cid)
+    if res is None:
         render_info("No Submissions", f"No local submissions found for challenge #{cid}.")
+        sys.exit(0)
+
+    _, load_res = res
+    if load_res.status == "error":
+        render_error("Submission History Error", load_res.error or "Could not read attempts.json.")
+        sys.exit(1)
+    if load_res.status == "missing":
+        render_info("No Submissions", f"No local submissions found for challenge #{cid}.")
+        sys.exit(0)
+
+    render_submission_history(load_res.attempts, cid)
     sys.exit(0)
 
 
@@ -1148,6 +1201,7 @@ def cmd_sync(ctx, offline):
 
     async def _run():
         from rich.status import Status
+
         from src.challenge_scraper import ChallengeScraper
         async with _make_client(config) as api:
             scraper = ChallengeScraper(api)
@@ -1177,8 +1231,9 @@ def cmd_script_group():
 @cmd_script_group.command("list")
 def cmd_script_list():
     """List available CTF solution scripts."""
-    from src.script_manager import get_available_scripts
     from rich.table import Table as RTable
+
+    from src.script_manager import get_available_scripts
     
     scripts_by_category = get_available_scripts()
     

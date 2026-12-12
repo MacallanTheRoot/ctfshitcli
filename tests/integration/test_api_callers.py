@@ -71,7 +71,22 @@ async def test_flag_submitter_single_and_bulk_csv(
 
         results, summary = await submitter.submit_bulk_flags(csv_file, jitter=False)
         assert len(results) == 3
-        assert summary == {"total": 3, "successful": 1, "failed": 2, "skipped": 0}
+        assert summary == {
+            "total": 3,
+            "submitted": 3,
+            "correct": 1,
+            "incorrect": 1,
+            "already_solved": 1,
+            "paused": 0,
+            "ratelimited": 0,
+            "errors": 0,
+            "ambiguous": 0,
+            "unprocessed": 0,
+            "invalid_rows": 2,
+            "successful": 1,
+            "failed": 1,
+            "skipped": 0,
+        }
 
         with pytest.raises(FileNotFoundError):
             await submitter.submit_bulk_flags(tmp_path / "missing.csv", jitter=False)
