@@ -268,18 +268,20 @@ def load_attempts(challenge_dir: Path) -> List[Dict[str, Any]]:
     return res.attempts if res.status == "ok" else []
 
 
-def _iter_bounded_challenge_meta_files(workspace_root: Path) -> Tuple[List[Path], bool]:
+def _iter_bounded_challenge_meta_files(workspace_root: Path) -> Tuple[List[Path], Optional[str]]:
     """Bounded incremental scandir walk for .challenge.json files, skipping symlinks and hidden dirs."""
     found: List[Path] = []
     if not workspace_root.is_dir():
-        return found, False
+        return found, None
 
     stack: List[Tuple[Path, int]] = [(workspace_root, 0)]
     visited_entries = 0
+    truncation_reason: Optional[str] = None
 
     while stack:
         current_dir, depth = stack.pop()
         if depth > MAX_HISTORY_LOOKUP_DEPTH:
+            truncation_reason = truncation_reason or "depth"
             continue
         try:
             with os.scandir(current_dir) as it:
@@ -290,7 +292,7 @@ def _iter_bounded_challenge_meta_files(workspace_root: Path) -> Tuple[List[Path]
                             "Stopped workspace history lookup after visiting %d entries",
                             MAX_HISTORY_LOOKUP_ENTRIES,
                         )
-                        return found, True
+                        return found, "entry"
 
                     try:
                         if entry.is_symlink():
@@ -302,12 +304,14 @@ def _iter_bounded_challenge_meta_files(workspace_root: Path) -> Tuple[List[Path]
                                 continue
                             if depth + 1 <= MAX_HISTORY_LOOKUP_DEPTH:
                                 stack.append((Path(entry.path), depth + 1))
+                            else:
+                                truncation_reason = truncation_reason or "depth"
                     except OSError:
                         continue
         except OSError:
             continue
 
-    return found, False
+    return found, truncation_reason
 
 
 def find_attempts_result_for_challenge(
@@ -317,7 +321,7 @@ def find_attempts_result_for_challenge(
     Search the workspace tree (bounded) for a challenge's attempts.json and load status.
     """
     root = Path(workspace_root)
-    meta_files, truncated = _iter_bounded_challenge_meta_files(root)
+    meta_files, truncation_reason = _iter_bounded_challenge_meta_files(root)
     for meta_file in meta_files:
         try:
             meta = read_safe_json_file(meta_file, max_bytes=MAX_META_JSON_BYTES)
@@ -332,12 +336,22 @@ def find_attempts_result_for_challenge(
                 return challenge_dir, load_res
         except (json.JSONDecodeError, OSError, ValueError, TypeError):
             continue
-    if truncated:
+    if truncation_reason == "entry":
         return root, HistoryLoadResult(
             attempts=[],
             status="error",
             error=(
                 f"Workspace history search exceeded entry limit ({MAX_HISTORY_LOOKUP_ENTRIES} entries) "
+                f"before finding challenge #{challenge_id}. Run 'ctf submissions' inside the challenge directory."
+            ),
+            path=root / ATTEMPTS_FILENAME,
+        )
+    if truncation_reason == "depth":
+        return root, HistoryLoadResult(
+            attempts=[],
+            status="error",
+            error=(
+                f"Workspace history search exceeded depth limit ({MAX_HISTORY_LOOKUP_DEPTH} levels) "
                 f"before finding challenge #{challenge_id}. Run 'ctf submissions' inside the challenge directory."
             ),
             path=root / ATTEMPTS_FILENAME,

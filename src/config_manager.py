@@ -295,14 +295,32 @@ def load_from_env(env_path: Optional[Path] = None) -> ConfigManager:
     return ConfigManager(config)
 
 
+class WorkspaceConfigError(ValueError):
+    """Raised when a workspace .ctf_config.json integer/setting is invalid and must not silently fall back."""
+
+
 def _parse_config_int(raw: Dict[str, Any], field_name: str, default: int) -> int:
     """Parse an integer config value while rejecting booleans and explicit null."""
     if field_name not in raw:
         return default
     raw_val = raw[field_name]
+    if raw_val is False and field_name == "max_retries":
+        logger.warning(
+            "Workspace config '%s' uses legacy boolean value False; treating as 0 retries. "
+            "Update .ctf_config.json to use an integer (0-10).",
+            field_name,
+        )
+        return 0
     if raw_val is None or isinstance(raw_val, bool):
-        raise ValueError(f"{field_name} must be an integer, got {raw_val!r}")
-    return int(raw_val)
+        raise WorkspaceConfigError(
+            f"Invalid workspace setting '{field_name}': expected integer, got {raw_val!r}"
+        )
+    try:
+        return int(raw_val)
+    except (ValueError, TypeError) as e:
+        raise WorkspaceConfigError(
+            f"Invalid workspace setting '{field_name}': expected integer"
+        ) from e
 
 
 def load_from_workspace(config_path: Path) -> ConfigManager:
@@ -345,6 +363,11 @@ def load_from_workspace(config_path: Path) -> ConfigManager:
             llm_api_key=raw.get("llm_api_key", ""),
             flag_format=raw.get("flag_format", ""),
         )
+    except WorkspaceConfigError as e:
+        raise WorkspaceConfigError(
+            f"Invalid workspace config ({config_path}): {redact_text(str(e))}. "
+            "Fix the workspace setting or pass --env to select an explicit .env file."
+        ) from e
     except (ValueError, TypeError) as e:
         raise ValueError(
             f"Workspace config validation failed: {redact_text(str(e))}\n"
@@ -381,6 +404,8 @@ def resolve_config(env_path: Optional[Path] = None) -> ConfigManager:
             mgr = load_from_workspace(workspace_config)
             logger.info(f"Using workspace config: {workspace_config}")
             return mgr
+        except WorkspaceConfigError:
+            raise
         except (FileNotFoundError, ValueError) as e:
             logger.warning(f"Workspace config invalid, falling back to .env: {redact_text(str(e))}")
 

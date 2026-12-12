@@ -412,8 +412,11 @@ class FlagSubmitter:
             except APIError:
                 pass
 
+            sensitive = [
+                s for s in (flag, getattr(self.api_client, "api_token", "")) if isinstance(s, str) and s
+            ]
             response = await self.api_client.submit_flag(challenge_id, flag)
-            normalized = normalize_submission_response(response)
+            normalized = normalize_submission_response(response, sensitive_values=sensitive)
             logger.info(
                 "Flag submission for #%s: outcome=%s raw_status=%r",
                 challenge_id,
@@ -433,7 +436,12 @@ class FlagSubmitter:
                 challenge_id,
                 redact_text(str(e)),
             )
-            normalized = classify_submission_exception(e)
+            normalized = classify_submission_exception(
+                e,
+                sensitive_values=[
+                    s for s in (flag, getattr(self.api_client, "api_token", "")) if isinstance(s, str) and s
+                ],
+            )
             return FlagSubmissionResult.from_normalized(
                 challenge_id=challenge_id,
                 challenge_name=challenge_name,

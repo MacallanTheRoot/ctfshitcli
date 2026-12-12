@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Sequence
 
 from src.api_client import (
     AmbiguousRequestError,
@@ -58,15 +58,40 @@ class NormalizedSubmissionOutcome:
     error: Optional[str] = None
 
 
-def _safe_message(raw: Any, fallback: str) -> str:
+def _scrub_sensitive_values(
+    text: str,
+    sensitive_values: Optional[Sequence[str]] = None,
+) -> str:
+    """Redact generic secrets and any explicit sensitive values (e.g. submitted flag, token)."""
+    cleaned = redact_text(text)
+    if sensitive_values:
+        for secret in sorted(
+            {s for s in sensitive_values if isinstance(s, str) and s},
+            key=len,
+            reverse=True,
+        ):
+            if secret in cleaned:
+                cleaned = cleaned.replace(secret, "[REDACTED]")
+    return cleaned
+
+
+def _safe_message(
+    raw: Any,
+    fallback: str,
+    sensitive_values: Optional[Sequence[str]] = None,
+) -> str:
     if isinstance(raw, str):
-        cleaned = redact_text(raw).strip()
+        cleaned = _scrub_sensitive_values(raw, sensitive_values).strip()
         if cleaned:
             return cleaned
     return fallback
 
 
-def normalize_submission_response(response: Any) -> NormalizedSubmissionOutcome:
+def normalize_submission_response(
+    response: Any,
+    *,
+    sensitive_values: Optional[Sequence[str]] = None,
+) -> NormalizedSubmissionOutcome:
     """Normalize a POST /api/v1/challenges/attempt JSON response dictionary."""
     if not isinstance(response, dict):
         return NormalizedSubmissionOutcome(
@@ -99,7 +124,11 @@ def normalize_submission_response(response: Any) -> NormalizedSubmissionOutcome:
 
     data = response.get("data")
     if "data" not in response and success is False:
-        msg = _safe_message(response.get("message"), "Submission rejected by CTFd.")
+        msg = _safe_message(
+            response.get("message"),
+            "Submission rejected by CTFd.",
+            sensitive_values=sensitive_values,
+        )
         return NormalizedSubmissionOutcome(
             outcome=SubmissionOutcome.ERROR,
             raw_status=None,
@@ -135,6 +164,7 @@ def normalize_submission_response(response: Any) -> NormalizedSubmissionOutcome:
             message=_safe_message(
                 data.get("message", response.get("message")),
                 "Submission response did not include a valid status.",
+                sensitive_values=sensitive_values,
             ),
             remote_response_received=True,
             accepted=False,
@@ -146,10 +176,39 @@ def normalize_submission_response(response: Any) -> NormalizedSubmissionOutcome:
         )
 
     raw_status = raw_status_val.strip()
-    safe_raw_status = redact_text(raw_status)
     norm_status = raw_status.lower()
-    fallback_msg = f"Submission status: {safe_raw_status}"
-    message = _safe_message(data.get("message", response.get("message")), fallback_msg)
+    recognized_statuses = {
+        "correct",
+        "already_solved",
+        "incorrect",
+        "paused",
+        "ratelimited",
+        "rate_limited",
+    }
+    if norm_status not in recognized_statuses:
+        return NormalizedSubmissionOutcome(
+            outcome=SubmissionOutcome.UNKNOWN,
+            raw_status=None,
+            message=_safe_message(
+                data.get("message", response.get("message")),
+                "Unrecognized submission status.",
+                sensitive_values=sensitive_values,
+            ),
+            remote_response_received=True,
+            accepted=False,
+            already_solved=False,
+            definite_rejection=False,
+            indeterminate=True,
+            terminal=False,
+            error="Unrecognized submission status",
+        )
+
+    fallback_msg = f"Submission status: {norm_status}"
+    message = _safe_message(
+        data.get("message", response.get("message")),
+        fallback_msg,
+        sensitive_values=sensitive_values,
+    )
 
     if norm_status == "correct":
         if success is not True:
@@ -232,7 +291,7 @@ def normalize_submission_response(response: Any) -> NormalizedSubmissionOutcome:
     if norm_status in ("ratelimited", "rate_limited"):
         return NormalizedSubmissionOutcome(
             outcome=SubmissionOutcome.RATELIMITED,
-            raw_status=raw_status,
+            raw_status=norm_status,
             message=message,
             remote_response_received=True,
             accepted=False,
@@ -242,23 +301,27 @@ def normalize_submission_response(response: Any) -> NormalizedSubmissionOutcome:
             terminal=False,
         )
 
-    return NormalizedSubmissionOutcome(
+    return NormalizedSubmissionOutcome(  # pragma: no cover - defensive fallback
         outcome=SubmissionOutcome.UNKNOWN,
-        raw_status=safe_raw_status,
-        message=message,
+        raw_status=None,
+        message="Unrecognized submission status.",
         remote_response_received=True,
         accepted=False,
         already_solved=False,
         definite_rejection=False,
         indeterminate=True,
         terminal=False,
-        error=f"Unrecognized submission status: {safe_raw_status}",
+        error="Unrecognized submission status",
     )
 
 
-def classify_submission_exception(exc: Exception) -> NormalizedSubmissionOutcome:
+def classify_submission_exception(
+    exc: Exception,
+    *,
+    sensitive_values: Optional[Sequence[str]] = None,
+) -> NormalizedSubmissionOutcome:
     """Classify an API/transport exception during flag submission conservatively."""
-    msg = redact_text(str(exc)) or type(exc).__name__
+    msg = _scrub_sensitive_values(str(exc), sensitive_values) or type(exc).__name__
 
     if isinstance(exc, RateLimitError):
         return NormalizedSubmissionOutcome(

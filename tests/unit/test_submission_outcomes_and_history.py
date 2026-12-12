@@ -249,3 +249,45 @@ def test_bounded_history_lookup_skips_symlinks_and_respects_depth(
     assert trunc is not None
     assert trunc[1].status == "error"
     assert "entry limit" in (trunc[1].error or "")
+
+    # Depth-limit pruning returns an explicit error when unmatched, while within-depth matches succeed
+    deep_dir = temp_workspace / "a" / "b" / "c" / "d"
+    deep_dir.mkdir(parents=True)
+    (deep_dir / ".challenge.json").write_text(json.dumps({"id": 777}), encoding="utf-8")
+    with monkeypatch.context() as mp:
+        mp.setattr(submission_history, "MAX_HISTORY_LOOKUP_DEPTH", 2)
+        depth_trunc = submission_history.find_attempts_result_for_challenge(temp_workspace, 777)
+        within_depth = submission_history.find_attempts_result_for_challenge(temp_workspace, 88)
+    assert depth_trunc is not None
+    assert depth_trunc[1].status == "error"
+    assert "depth limit" in (depth_trunc[1].error or "")
+    assert within_depth is not None
+    assert within_depth[1].status == "ok"
+
+
+@pytest.mark.unit
+def test_unrecognized_status_and_sensitive_value_redaction() -> None:
+    echoed_flag = "CUSTOM_ECHOED_FLAG_VALUE_12345"
+    echoed_token = "tok_live_custom_secret_98765"
+
+    # Unrecognized status echoing a flag without message must not leak status into message/raw_status/error
+    norm_unknown = normalize_submission_response(
+        {"success": True, "data": {"status": echoed_flag}},
+        sensitive_values=[echoed_flag, echoed_token],
+    )
+    assert norm_unknown.outcome == SubmissionOutcome.UNKNOWN
+    assert norm_unknown.raw_status is None
+    assert norm_unknown.message == "Unrecognized submission status."
+    assert norm_unknown.error == "Unrecognized submission status"
+    assert echoed_flag not in norm_unknown.message
+    assert echoed_flag not in (norm_unknown.error or "")
+
+    # Message echoing sensitive values is scrubbed while recognized statuses still classify
+    norm_incorrect = normalize_submission_response(
+        {"success": True, "data": {"status": "incorrect", "message": f"Bad {echoed_flag} with {echoed_token}"}},
+        sensitive_values=[echoed_flag, echoed_token],
+    )
+    assert norm_incorrect.outcome == SubmissionOutcome.INCORRECT
+    assert echoed_flag not in norm_incorrect.message
+    assert echoed_token not in norm_incorrect.message
+    assert "[REDACTED]" in norm_incorrect.message
