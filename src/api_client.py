@@ -537,8 +537,10 @@ class CTFdAPIClient:
 
             retry_delay: Optional[float] = None
             parsed_result: Optional[Dict[str, Any]] = None
+            known_http_rejection: Optional[APIError] = None
 
             async def _execute_attempt() -> Tuple[Optional[Dict[str, Any]], Optional[float]]:
+                nonlocal known_http_rejection
                 local_retry_delay: Optional[float] = None
                 local_parsed: Optional[Dict[str, Any]] = None
                 async with session.request(
@@ -582,6 +584,10 @@ class CTFdAPIClient:
                             )
 
                     elif response.status == 401:
+                        known_http_rejection = AuthenticationError(
+                            "Authentication failed. Invalid or expired token. "
+                            "Response: No details"
+                        )
                         error_msg = await self._extract_error_message(response, deadline)
                         raise AuthenticationError(
                             "Authentication failed. Invalid or expired token. "
@@ -613,6 +619,10 @@ class CTFdAPIClient:
                             )
 
                     elif response.status >= 400:
+                        known_http_rejection = APIError(
+                            f"API error: HTTP {response.status}",
+                            status_code=response.status,
+                        )
                         error_msg = await self._extract_error_message(response, deadline)
                         raise APIError(
                             f"API error: {error_msg or f'HTTP {response.status}'}",
@@ -684,6 +694,8 @@ class CTFdAPIClient:
                     continue
 
             except (asyncio.TimeoutError, aiohttp.ClientError) as exc:
+                if known_http_rejection is not None:
+                    raise known_http_rejection from exc
                 if can_retry and attempt < max_attempts - 1:
                     backoff = min(self.BACKOFF_BASE * (2 ** attempt), self.BACKOFF_MAX)
                     jitter = min(backoff * random.uniform(0.8, 1.2), self.BACKOFF_MAX)

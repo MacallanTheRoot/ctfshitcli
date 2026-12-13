@@ -118,3 +118,15 @@ def test_encode_bounded_json_preflight_bounds_oversized_scalar_allocation() -> N
     # Valid payload within budget encodes normally
     encoded = security.encode_bounded_json({"ext": "ok"}, max_bytes=64, indent=None)
     assert encoded == '{"ext": "ok"}'
+
+
+@pytest.mark.unit
+def test_encode_bounded_json_allows_shared_containers_and_rejects_cycles() -> None:
+    shared = {"x": 1}
+    encoded = security.encode_bounded_json({"a": shared, "b": shared}, max_bytes=512, indent=None)
+    assert '"a":{"x":1}' in encoded or '"a": {"x": 1}' in encoded
+
+    cyc: dict[str, object] = {}
+    cyc["self"] = cyc
+    with pytest.raises(ValueError, match="Circular reference"):
+        security.encode_bounded_json(cyc, max_bytes=512)

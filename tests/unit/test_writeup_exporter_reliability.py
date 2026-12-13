@@ -116,11 +116,14 @@ def test_writeup_export_rejects_symlinks_special_files_invalid_utf8_and_distingu
 
     # Special file (FIFO) input is rejected without blocking
     if hasattr(os, "mkfifo"):
+        prev_unreadable = res.unreadable_sources
         c_fifo = add_challenge("misc/fifo-chal", challenge_id=11, workspace_root=temp_workspace)["root"]
         _mark_solved(c_fifo)
         os.mkfifo(c_fifo / "README.md")
         res_fifo = export_writeups_detailed(temp_workspace, out)
         assert res_fifo.success is True
+        assert res_fifo.unreadable_sources == prev_unreadable + 1
+        assert any("fifo-chal" in w for w in res_fifo.warnings)
         assert "README.md could not be exported" in out.read_text(encoding="utf-8")
 
 
@@ -202,9 +205,73 @@ def test_writeup_export_protects_workspace_files_inputs_and_publication_failure(
     assert res_fail.success is False and res_fail.status == "write_failed"
     assert out.read_text(encoding="utf-8") == "PRIOR_CONTENT"
 
-    # 5. Successful new export restricts permissions (0600 on POSIX)
+    # 5. Successful new export restricts permissions (0600 on POSIX) and tightens existing 0644
     new_out = temp_workspace / "fresh.md"
     ok, count, stats = export_writeups(temp_workspace, new_out)
     assert ok is True and count == 1 and stats == {"Web": 1}
     if os.name == "posix":
         assert stat.S_IMODE(new_out.stat().st_mode) == 0o600
+        os.chmod(new_out, 0o644)
+        ok_re, _, _ = export_writeups(temp_workspace, new_out)
+        assert ok_re is True
+        assert stat.S_IMODE(new_out.stat().st_mode) == 0o600
+
+
+@pytest.mark.unit
+def test_writeup_export_coderabbit_hardening_regressions(
+    temp_workspace: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Covers PR #10 CodeRabbit writeup findings: post-open OSError, surrogates, challenge.txt, circular symlink, relative parent symlink, whitespace budget."""
+    c1 = add_challenge("web/hard", challenge_id=1, workspace_root=temp_workspace)["root"]
+    _mark_solved(c1)
+    (c1 / "README.md").write_text("   \n\t  ", encoding="utf-8")  # 7 bytes whitespace
+
+    # 1. Whitespace-only source still counts toward aggregate budget (4905761085)
+    c2 = add_challenge("web/hard2", challenge_id=2, workspace_root=temp_workspace)["root"]
+    _mark_solved(c2)
+    (c2 / "README.md").write_text("X" * 10, encoding="utf-8")
+    out_ws = temp_workspace / "ws_budget.md"
+    res_agg = export_writeups_detailed(
+        temp_workspace,
+        out_ws,
+        limits=WriteupExportLimits(max_aggregate_source_bytes=12),
+    )
+    assert res_agg.success is False and res_agg.status == "limit_exceeded"
+
+    # 2. Protect challenge.txt from overwrite (4905761074)
+    res_chtxt = export_writeups_detailed(temp_workspace, c1 / "challenge.txt")
+    assert res_chtxt.success is False and res_chtxt.status == "invalid_output"
+
+    # 3. Lone surrogate in metadata rejected as metadata error rather than crashing export (4905761069)
+    c_sur = add_challenge("web/surrogate", challenge_id=3, workspace_root=temp_workspace)["root"]
+    (c_sur / ".challenge.json").write_text(
+        '{"id": 3, "name": "\\ud800bad", "category": "web", "solved": true}',
+        encoding="utf-8",
+    )
+    out_ok = temp_workspace / "ok.md"
+    res_sur = export_writeups_detailed(temp_workspace, out_ok)
+    assert res_sur.success is True
+    assert res_sur.skipped_metadata_errors == 1
+
+    # 4. Post-open read OSError returns unreadable_sources warning instead of aborting (4905761062)
+    with patch("src.writeup_exporter._read_regular_utf8_from_fd", side_effect=OSError("EIO")):
+        res_eio = export_writeups_detailed(temp_workspace, out_ok)
+    assert res_eio.success is True
+    assert res_eio.unreadable_sources >= 1
+
+    # 5. Circular symlink in optional source file does not abort validation; relative symlink parent rejected (4905761078, 4905761080)
+    if os.name == "posix":
+        loop_a = c1 / "notes.txt"
+        loop_b = c1 / "loop_b.txt"
+        loop_a.symlink_to(loop_b)
+        loop_b.symlink_to(loop_a)
+        res_loop = export_writeups_detailed(temp_workspace, out_ok)
+        assert res_loop.success is True
+
+        sym_dir = temp_workspace / "sym_out_dir"
+        sym_dir.symlink_to(tmp_path)
+        monkeypatch.chdir(temp_workspace)
+        res_rel = export_writeups_detailed(temp_workspace, Path("sym_out_dir/out.md"))
+        assert res_rel.success is False and res_rel.status == "invalid_output"

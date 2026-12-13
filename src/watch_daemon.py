@@ -749,6 +749,12 @@ class FlagFileHandler(FileSystemEventHandler):
     def _max_read_workers(self) -> int:
         return max(2, self.limits.max_in_flight_submissions * 2)
 
+    def _busy_read_slots_locked(self) -> int:
+        stale = [t for t in self._read_threads if not t.is_alive()]
+        for t in stale:
+            self._read_threads.discard(t)
+        return max(len(self._ingest_tasks), len(self._read_threads)) + len(self._active_tasks)
+
     async def _run_worker(self) -> None:
         assert self._wakeup_event is not None
         assert self._idle_event is not None
@@ -763,7 +769,7 @@ class FlagFileHandler(FileSystemEventHandler):
             with self._state_lock:
                 available_read_slots = max(
                     0,
-                    self._max_read_workers() - len(self._ingest_tasks) - len(self._active_tasks),
+                    self._max_read_workers() - self._busy_read_slots_locked(),
                 )
 
             ready_paths, next_wait = self._pop_ready_paths(max_ready=available_read_slots)
@@ -782,6 +788,9 @@ class FlagFileHandler(FileSystemEventHandler):
                 has_pending_subs = bool(self._pending_submissions)
                 has_active = bool(self._active_tasks)
                 has_ingest = bool(self._ingest_tasks)
+                can_admit_read = has_pending_paths and (
+                    self._busy_read_slots_locked() < self._max_read_workers()
+                )
 
             if not has_pending_paths and not has_pending_subs and not has_active and not has_ingest:
                 self._idle_event.set()
@@ -796,10 +805,7 @@ class FlagFileHandler(FileSystemEventHandler):
                 except asyncio.TimeoutError:
                     pass
             elif (
-                not (
-                    has_pending_paths
-                    and (len(self._ingest_tasks) + len(self._active_tasks)) < self._max_read_workers()
-                )
+                not can_admit_read
                 and not (has_pending_subs and len(self._active_tasks) < self.limits.max_in_flight_submissions)
             ):
                 await self._wakeup_event.wait()
@@ -1202,6 +1208,16 @@ class FlagFileHandler(FileSystemEventHandler):
             finally:
                 with self._state_lock:
                     thread_pool.discard(current)
+                    should_wake = (
+                        thread_pool is self._read_threads
+                        and not self._closing
+                        and self._wakeup_event is not None
+                    )
+                if should_wake:
+                    try:
+                        loop.call_soon_threadsafe(self._wakeup_event.set)  # type: ignore[union-attr]
+                    except RuntimeError:
+                        pass
 
         thread = threading.Thread(target=_worker, name=thread_name, daemon=True)
         with self._state_lock:

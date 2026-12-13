@@ -216,7 +216,7 @@ def _read_source_file_bounded(
             try:
                 content, raw_len = _read_regular_utf8_from_fd(fd, filename, max_bytes)
                 return content, raw_len, None
-            except ValueError as exc:
+            except (OSError, ValueError) as exc:
                 return None, 0, str(exc)
         finally:
             os.close(dir_fd)
@@ -243,7 +243,7 @@ def _read_source_file_bounded(
     try:
         content, raw_len = _read_regular_utf8_from_fd(fd, filename, max_bytes)
         return content, raw_len, None
-    except ValueError as exc:
+    except (OSError, ValueError) as exc:
         return None, 0, str(exc)
 
 
@@ -281,14 +281,29 @@ def _parse_solved_metadata(meta: Any, meta_path: Path) -> Optional[Dict[str, Any
     raw_flag = meta.get("flag")
     if raw_flag is not None and not isinstance(raw_flag, str):
         raise ValueError(f"Invalid 'flag' field type in {meta_path}")
+    if isinstance(raw_flag, str):
+        try:
+            raw_flag.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError(f"Invalid UTF-8 surrogate in 'flag' field in {meta_path}") from exc
 
     raw_name = meta.get("name")
     if raw_name is not None and not isinstance(raw_name, str):
         raise ValueError(f"Invalid 'name' field type in {meta_path}")
+    if isinstance(raw_name, str):
+        try:
+            raw_name.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError(f"Invalid UTF-8 surrogate in 'name' field in {meta_path}") from exc
 
     raw_cat = meta.get("category")
     if raw_cat is not None and not isinstance(raw_cat, str):
         raise ValueError(f"Invalid 'category' field type in {meta_path}")
+    if isinstance(raw_cat, str):
+        try:
+            raw_cat.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError(f"Invalid UTF-8 surrogate in 'category' field in {meta_path}") from exc
 
     is_solved = (raw_solved is True) or (isinstance(raw_flag, str) and bool(raw_flag.strip()))
     if not is_solved:
@@ -329,14 +344,14 @@ def _validate_output_destination(
         out_id = None
 
     out_resolved = output_file.resolve()
-    protected_names = (CHALLENGE_META_FILENAME, "README.md", "solve.py", "notes.txt")
+    protected_names = (CHALLENGE_META_FILENAME, "README.md", "solve.py", "notes.txt", "challenge.txt")
     for ch_dir in selected_dirs:
         ch_resolved = ch_dir.resolve()
         if out_resolved == ch_resolved:
             return f"Output destination collides with challenge directory: {output_file}"
         for src_name in protected_names:
             src_path = ch_dir / src_name
-            if out_resolved == src_path.resolve():
+            if out_resolved == (ch_resolved / src_name):
                 return f"Output destination collides with input source file: {src_path}"
             if out_id is not None and os.path.lexists(src_path):
                 try:
@@ -347,9 +362,15 @@ def _validate_output_destination(
                     pass
 
     # Also check parent path components for symlinks (inside workspace) and dirness
-    for parent in reversed(output_file.parents):
+    output_abs = Path(os.path.abspath(output_file))
+    ws_abs = Path(os.path.abspath(workspace_root_resolved)) if workspace_root_resolved is not None else None
+    for parent in reversed(output_abs.parents):
         if os.path.lexists(parent):
-            if workspace_root_resolved is not None and workspace_root_resolved in parent.parents:
+            inside_ws = (
+                (workspace_root_resolved is not None and workspace_root_resolved in parent.parents)
+                or (ws_abs is not None and ws_abs in parent.parents)
+            )
+            if inside_ws:
                 st_p = os.lstat(parent)
                 if stat.S_ISLNK(st_p.st_mode):
                     return f"Output parent is a symlink inside workspace: {parent}"
@@ -573,12 +594,14 @@ def export_writeups_detailed(
                     logger.warning(warn_msg)
                     warnings.append(warn_msg)
                     _append_line(f"*README.md could not be exported ({redact_text(readme_err)}).*\n")
-                elif readme_content:
-                    _charge_source_bytes(readme_len, f"{ch['_rel']}/README.md")
-                    _append_line(readme_content)
-                    _append_line("\n")
                 else:
-                    _append_line("*No README.md found.*\n")
+                    if readme_len > 0:
+                        _charge_source_bytes(readme_len, f"{ch['_rel']}/README.md")
+                    if readme_content:
+                        _append_line(readme_content)
+                        _append_line("\n")
+                    else:
+                        _append_line("*No README.md found.*\n")
 
                 solve_path = ch_dir / "solve.py"
                 notes_path = ch_dir / "notes.txt"
@@ -595,11 +618,13 @@ def export_writeups_detailed(
                         logger.warning(warn_msg)
                         warnings.append(warn_msg)
                         _append_line(f"*solve.py could not be exported ({redact_text(code_err)}).*\n")
-                    elif code:
-                        _charge_source_bytes(code_len, f"{ch['_rel']}/solve.py")
-                        _append_line("#### Solution Script (`solve.py`)")
-                        for fence_line in _safe_code_fence(code, "python"):
-                            _append_line(fence_line)
+                    else:
+                        if code_len > 0:
+                            _charge_source_bytes(code_len, f"{ch['_rel']}/solve.py")
+                        if code:
+                            _append_line("#### Solution Script (`solve.py`)")
+                            for fence_line in _safe_code_fence(code, "python"):
+                                _append_line(fence_line)
                 elif os.path.lexists(notes_path):
                     notes, notes_len, notes_err = _read_source_file_bounded(
                         root_resolved,
@@ -613,11 +638,13 @@ def export_writeups_detailed(
                         logger.warning(warn_msg)
                         warnings.append(warn_msg)
                         _append_line(f"*notes.txt could not be exported ({redact_text(notes_err)}).*\n")
-                    elif notes:
-                        _charge_source_bytes(notes_len, f"{ch['_rel']}/notes.txt")
-                        _append_line("#### Notes (`notes.txt`)")
-                        for fence_line in _safe_code_fence(notes, "text"):
-                            _append_line(fence_line)
+                    else:
+                        if notes_len > 0:
+                            _charge_source_bytes(notes_len, f"{ch['_rel']}/notes.txt")
+                        if notes:
+                            _append_line("#### Notes (`notes.txt`)")
+                            for fence_line in _safe_code_fence(notes, "text"):
+                                _append_line(fence_line)
 
                 _append_line("---\n")
                 total_exported += 1
@@ -638,7 +665,7 @@ def export_writeups_detailed(
     rendered = "\n".join(lines)
     try:
         output_file.parent.mkdir(parents=True, exist_ok=True)
-        write_text_file_safe_atomic(output_file, rendered, mode=0o600, preserve_existing_mode=True)
+        write_text_file_safe_atomic(output_file, rendered, mode=0o600, preserve_existing_mode=False)
         logger.info("Successfully exported %d writeups to %s", total_exported, output_file)
         return WriteupExportResult(
             True,

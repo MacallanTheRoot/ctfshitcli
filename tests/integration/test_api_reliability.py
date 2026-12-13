@@ -479,3 +479,33 @@ async def test_api_unrounded_deadline_enforced_through_eof() -> None:
     finally:
         server.close()
         await server.wait_closed()
+
+
+@pytest.mark.integration
+async def test_api_stalled_401_error_body_preserves_authentication_error() -> None:
+    """PR #10 CodeRabbit 4905761046: Stalled HTTP 401 error body must not mask AuthenticationError."""
+    async def _stalled_401(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        await reader.read(1024)
+        writer.write(
+            b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\n"
+            b"Transfer-Encoding: chunked\r\n\r\n"
+        )
+        await writer.drain()
+        await asyncio.sleep(0.35)
+        writer.close()
+
+    server = await asyncio.start_server(_stalled_401, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        async with CTFdAPIClient(
+            f"http://127.0.0.1:{port}",
+            "ctfd_tok",
+            timeout=1.0,
+            operation_timeout=0.08,
+            max_retries=0,
+        ) as client:
+            with pytest.raises(AuthenticationError):
+                await client.get_challenges()
+    finally:
+        server.close()
+        await server.wait_closed()

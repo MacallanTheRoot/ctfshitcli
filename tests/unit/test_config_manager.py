@@ -304,3 +304,43 @@ def test_config_validation_rejects_invalid_env_and_workspace_values(
     )
     with pytest.raises(ValueError):
         load_from_env(env_file)
+
+
+@pytest.mark.unit
+def test_resolve_config_blocks_privacy_downgrade_and_invalid_ws_url_raises_ws_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR #10 CodeRabbit 4905761053 & 4905761050."""
+    # 1. Invalid workspace URL raises WorkspaceConfigError (not plain ValueError)
+    ws_bad_url = tmp_path / "ws_bad_url"
+    ws_bad_url.mkdir()
+    (ws_bad_url / ".ctf_config.json").write_text(
+        json.dumps({"ctf_url": "https://", "ctf_token": "ctfd_tok"}),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(ws_bad_url)
+    with pytest.raises(WorkspaceConfigError):
+        resolve_config()
+
+    # 2. Invalid workspace setting with discord_include_flag=false must NOT fall back to .env default True
+    ws_priv = tmp_path / "ws_priv"
+    ws_priv.mkdir()
+    (ws_priv / ".ctf_config.json").write_text(
+        json.dumps(
+            {
+                "ctf_url": "https://ctf.example.invalid",
+                "ctf_token": "ctfd_tok",
+                "flag_format": "BAD",
+                "discord_include_flag": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (ws_priv / ".env").write_text(
+        "CTF_URL=https://ctf.example.invalid\nCTF_TOKEN=ctfd_tok\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(ws_priv)
+    with pytest.raises(WorkspaceConfigError):
+        resolve_config()

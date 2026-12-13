@@ -157,7 +157,7 @@ async def send_flag_notification(
                 if resp.status == 204:
                     logger.info(
                         "Discord notification sent for '%s' (source: %s)",
-                        safe_name,
+                        redact_text(safe_name, extra_secrets=sensitive),
                         source,
                     )
                 elif resp.status in (301, 302, 303, 307, 308):
@@ -187,7 +187,7 @@ async def send_flag_notification(
         logger.warning(
             "Discord notification timed out after %.2fs for '%s'",
             eff_timeout,
-            safe_name,
+            redact_text(safe_name, extra_secrets=sensitive),
         )
     except aiohttp.ClientError as e:
         logger.warning(

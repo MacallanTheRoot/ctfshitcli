@@ -555,12 +555,15 @@ def _preflight_bounded_json(
     label: object,
 ) -> None:
     """Reject oversized individual scalars/keys iteratively before `JSONEncoder.iterencode` allocates them."""
-    stack: List[Any] = [data]
+    stack: List[Tuple[Any, bool]] = [(data, False)]
     visited = 0
-    seen_containers: Set[int] = set()
+    active_containers: Set[int] = set()
     visit_limit = max(max_bytes, 65_536)
     while stack:
-        node = stack.pop()
+        node, is_exit = stack.pop()
+        if is_exit:
+            active_containers.discard(id(node))
+            continue
         visited += 1
         if visited > visit_limit:
             raise ValueError(f"JSON payload exceeds size limit ({max_bytes} bytes): {label}")
@@ -582,18 +585,21 @@ def _preflight_bounded_json(
                 raise ValueError(f"JSON payload exceeds size limit ({max_bytes} bytes): {label}")
         elif isinstance(node, dict):
             obj_id = id(node)
-            if obj_id in seen_containers:
+            if obj_id in active_containers:
                 raise ValueError(f"Circular reference in JSON payload: {label}")
-            seen_containers.add(obj_id)
+            active_containers.add(obj_id)
+            stack.append((node, True))
             for k, v in node.items():
-                stack.append(v)
-                stack.append(str(k) if not isinstance(k, str) else k)
+                stack.append((v, False))
+                stack.append((str(k) if not isinstance(k, str) else k, False))
         elif isinstance(node, (list, tuple)):
             obj_id = id(node)
-            if obj_id in seen_containers:
+            if obj_id in active_containers:
                 raise ValueError(f"Circular reference in JSON payload: {label}")
-            seen_containers.add(obj_id)
-            stack.extend(node)
+            active_containers.add(obj_id)
+            stack.append((node, True))
+            for item in node:
+                stack.append((item, False))
 
 
 def encode_bounded_json(

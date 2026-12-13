@@ -628,12 +628,21 @@ def resolve_config(env_path: Optional[Path] = None) -> ConfigManager:
     if workspace_root is not None:
         workspace_config = workspace_root / WORKSPACE_CONFIG_FILENAME
         raw = _read_workspace_raw_dict(workspace_config)
-        # Validate non-URL workspace settings up front so invalid settings fail closed.
-        _parse_config_int(raw, "poll_interval", 30, min_value=5, max_value=3600)
-        _parse_config_int(raw, "api_timeout", 15, min_value=1, max_value=120)
-        _parse_config_int(raw, "max_retries", 3, min_value=0, max_value=10)
-        if "ctf_url" in raw:
-            ws_url = validate_ctf_url_value(raw["ctf_url"])
+        ws_include_flag: Optional[bool] = None
+        ws_url: Optional[str] = None
+        try:
+            # Validate non-URL workspace settings up front so invalid settings fail closed.
+            _parse_config_int(raw, "poll_interval", 30, min_value=5, max_value=3600)
+            _parse_config_int(raw, "api_timeout", 15, min_value=1, max_value=120)
+            _parse_config_int(raw, "max_retries", 3, min_value=0, max_value=10)
+            if "discord_include_flag" in raw and raw["discord_include_flag"] is not None:
+                ws_include_flag = validate_discord_include_flag_value(raw["discord_include_flag"])
+            if "ctf_url" in raw:
+                ws_url = validate_ctf_url_value(raw["ctf_url"])
+        except ValueError as exc:
+            raise WorkspaceConfigError(str(exc)) from exc
+
+        if ws_url is not None:
             try:
                 mgr = load_from_workspace(workspace_config)
                 logger.info("Using workspace config: %s", workspace_config)
@@ -642,6 +651,7 @@ def resolve_config(env_path: Optional[Path] = None) -> ConfigManager:
                 raise
             except (FileNotFoundError, ValueError) as exc:
                 # Only allow .env fallback if .env resolves to the exact same event origin
+                # and does not weaken explicit workspace flag-privacy settings.
                 try:
                     env_mgr = load_from_env(None)
                 except (FileNotFoundError, ValueError):
@@ -653,6 +663,8 @@ def resolve_config(env_path: Optional[Path] = None) -> ConfigManager:
                     env_origin.host,
                     env_origin.port,
                 ):
+                    raise WorkspaceConfigError(str(exc)) from exc
+                if ws_include_flag is False and env_mgr.discord_include_flag is not False:
                     raise WorkspaceConfigError(str(exc)) from exc
                 logger.warning("Workspace config invalid, falling back to .env: %s", redact_text(str(exc)))
                 return env_mgr

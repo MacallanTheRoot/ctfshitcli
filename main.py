@@ -1081,7 +1081,7 @@ def cmd_set(ctx, key, value, prompt):
                     render_warning(
                         "Offline Cache Mismatch",
                         "Existing ctf_cache.db belongs to a different event origin and will not be reused for this URL. "
-                        "Run 'ctf sync --offline' if you intend to replace it for the new event.",
+                        "Back up or remove ctf_cache.db (and any -wal/-shm sidecars) before running 'ctf sync --offline' for the new event.",
                     )
             except ValueError:
                 pass

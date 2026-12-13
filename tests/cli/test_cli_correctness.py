@@ -108,9 +108,9 @@ def test_def005_script_generate_all_paths_and_subprocess_exit_codes(
         assert res_sym.exit_code == 1
         assert outside.read_text(encoding="utf-8") == "# outside\n"
 
-    # 7. Failed output publication -> exit 1
+    # 7. Failed output publication -> exit 1 (use an unused script name)
     with patch("src.script_manager.write_text_file_exclusive", side_effect=OSError("disk full")):
-        res_io = cli_runner.invoke(cli, ["script", "generate", "rsa_basic", "--out", str(out_dir)])
+        res_io = cli_runner.invoke(cli, ["script", "generate", "xor_bruteforce", "--out", str(out_dir)])
         assert res_io.exit_code == 1
 
 

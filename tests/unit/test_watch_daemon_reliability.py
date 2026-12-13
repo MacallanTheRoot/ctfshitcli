@@ -1071,3 +1071,81 @@ async def test_watcher_bounded_read_cancellation_distinct_from_timeout(
         finally:
             read_release.set()
             await handler.shutdown(timeout=0.5)
+
+
+@pytest.mark.unit
+async def test_watcher_keeps_healthy_paths_queued_while_timed_out_read_threads_occupy_pool(
+    temp_workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR #10 CodeRabbit 4905761059: Timed-out read threads keep healthy paths queued until capacity frees."""
+    c_slow1 = add_challenge("web/slow1", challenge_id=85, points=100, workspace_root=temp_workspace)["root"]
+    c_slow2 = add_challenge("web/slow2", challenge_id=86, points=100, workspace_root=temp_workspace)["root"]
+    c_healthy = add_challenge("web/healthy", challenge_id=87, points=100, workspace_root=temp_workspace)["root"]
+
+    f_slow1 = c_slow1 / "flag.txt"
+    f_slow2 = c_slow2 / "flag.txt"
+    f_healthy = c_healthy / "flag.txt"
+    f_slow1.write_text("flag{s1}", encoding="utf-8")
+    f_slow2.write_text("flag{s2}", encoding="utf-8")
+    f_healthy.write_text("flag{healthy_ok}", encoding="utf-8")
+
+    entered_slow = 0
+    slow_lock = threading.Lock()
+    release_slow = threading.Event()
+
+    from src import watch_daemon
+
+    orig_read = watch_daemon._read_bounded_flag_file
+
+    def _slow_read(path: Path, **kwargs: Any) -> Any:
+        nonlocal entered_slow
+        if path in (f_slow1, f_slow2):
+            with slow_lock:
+                entered_slow += 1
+            release_slow.wait(timeout=2.0)
+        return orig_read(path, **kwargs)
+
+    submit_mock = AsyncMock(
+        return_value={"success": True, "data": {"status": "correct", "message": "OK"}}
+    )
+
+    with monkeypatch.context() as mp:
+        mp.chdir(temp_workspace)
+        mp.setattr("src.watch_daemon._read_bounded_flag_file", _slow_read)
+        handler = _make_handler(
+            temp_workspace,
+            submit_mock,
+            limits=WatcherLimits(
+                debounce_seconds=0.0,
+                shutdown_timeout_seconds=0.04,
+                max_in_flight_submissions=1,  # max_read_workers == 2
+            ),
+        )
+        try:
+            handler.on_modified(FileModifiedEvent(str(f_slow1)))
+            handler.on_modified(FileModifiedEvent(str(f_slow2)))
+            deadline = time.monotonic() + 2.0
+            while entered_slow < 2 and time.monotonic() < deadline:
+                await asyncio.sleep(0.005)
+            assert entered_slow == 2
+
+            # Wait for both ingest tasks to time out while threads remain blocked
+            await asyncio.sleep(0.08)
+            assert len(handler._read_threads) == 2
+
+            # Healthy event arrives while pool is occupied by timed-out threads: must stay queued, not fail
+            handler.on_modified(FileModifiedEvent(str(f_healthy)))
+            await asyncio.sleep(0.04)
+            assert submit_mock.await_count == 0
+            assert str(f_healthy) in handler._pending_paths
+
+            # Release blocked threads -> healthy path is immediately admitted and submitted
+            release_slow.set()
+            await handler.wait_idle(timeout=2.0)
+            assert submit_mock.await_count >= 1
+            entry_h = handler.get_dedup_state(87, "flag{healthy_ok}")
+            assert entry_h is not None and entry_h.state == WatcherSubmissionState.CONFIRMED_CORRECT
+        finally:
+            release_slow.set()
+            await handler.shutdown(timeout=0.5)

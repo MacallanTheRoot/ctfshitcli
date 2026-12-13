@@ -128,3 +128,44 @@ async def test_discord_notifier_propagates_cancellation_and_rejects_oversized_pa
                 points=100,
                 flag="flag{x}",
             )
+
+
+@pytest.mark.unit
+async def test_discord_notifier_redacts_flag_in_challenge_name_on_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def slow_handler(_request: web.Request) -> web.Response:
+        await asyncio.sleep(0.3)
+        return web.Response(status=204)
+
+    app = web.Application()
+    app.router.add_post("/api/webhooks/123456/tok", slow_handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+
+    flag_val = "flag{canary_in_name_secret}"
+    try:
+        with caplog.at_level(logging.WARNING):
+            monkeypatch.setattr("src.discord_notifier.DISCORD_REQUEST_TIMEOUT_SECONDS", 0.05)
+            monkeypatch.setattr(
+                "src.discord_notifier.validate_discord_webhook_url",
+                lambda _u: f"http://127.0.0.1:{port}/api/webhooks/123456/tok",
+            )
+            await send_flag_notification(
+                webhook_url=f"http://127.0.0.1:{port}/api/webhooks/123456/tok",
+                challenge_name=f"Solve {flag_val}",
+                challenge_id=9,
+                category="misc",
+                points=100,
+                flag=flag_val,
+                source="watch",
+                timeout=0.05,
+            )
+        assert flag_val not in caplog.text
+        assert "[REDACTED]" in caplog.text
+    finally:
+        await runner.cleanup()
