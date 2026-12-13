@@ -873,15 +873,27 @@ async def test_watcher_read_worker_capacity_bounded_and_pre_post_off_loop(
     (c1 / "flag.txt").write_text("flag{cap1}", encoding="utf-8")
 
     entered_count = 0
+    entered_events = [threading.Event(), threading.Event()]
+    exited_events = [threading.Event(), threading.Event()]
     release_all = threading.Event()
     count_lock = threading.Lock()
 
-    def _stalled_meta(*_args: Any, **_kwargs: Any) -> Any:
+    pre_post_entered = threading.Event()
+    pre_post_release = threading.Event()
+    pre_post_threads: list[int] = []
+
+    def _stalled_meta(slot_idx: int = 0, *_args: Any, **_kwargs: Any) -> Any:
         nonlocal entered_count
         with count_lock:
             entered_count += 1
-        release_all.wait(timeout=2.0)
-        return {"id": 83, "name": "cap1", "category": "web", "points": 100}
+        if slot_idx < len(entered_events):
+            entered_events[slot_idx].set()
+        try:
+            release_all.wait(timeout=5.0)
+            return {"id": 83, "name": "cap1", "category": "web", "points": 100}
+        finally:
+            if slot_idx < len(exited_events):
+                exited_events[slot_idx].set()
 
     submit_mock = AsyncMock(
         return_value={"success": True, "data": {"status": "correct", "message": "OK"}}
@@ -895,37 +907,101 @@ async def test_watcher_read_worker_capacity_bounded_and_pre_post_off_loop(
             submit_mock,
             limits=WatcherLimits(
                 debounce_seconds=0.0,
-                shutdown_timeout_seconds=0.03,
+                shutdown_timeout_seconds=2.0,
                 max_in_flight_submissions=1,  # max_read_workers == 2
             ),
         )
+        t1: asyncio.Task[Any] | None = None
+        t2: asyncio.Task[Any] | None = None
+        submit_task: asyncio.Task[Any] | None = None
         try:
-            # Fill both read worker slots and time them out
-            with pytest.raises(TimeoutError):
-                await handler._run_bounded_read(_stalled_meta, timeout=0.02)
-            with pytest.raises(TimeoutError):
-                await handler._run_bounded_read(_stalled_meta, timeout=0.02)
+            # Phase 1: Fill both read worker slots concurrently and confirm both enter before timing out
+            t1 = asyncio.create_task(handler._run_bounded_read(_stalled_meta, 0, timeout=0.2))
+            t2 = asyncio.create_task(handler._run_bounded_read(_stalled_meta, 1, timeout=0.2))
+
+            entry_deadline = time.monotonic() + 2.0
+            while not (entered_events[0].is_set() and entered_events[1].is_set()):
+                if time.monotonic() >= entry_deadline:
+                    pytest.fail("Timed out waiting for both stalled read workers to enter")
+                await asyncio.sleep(0.005)
             assert entered_count == 2
+
+            with pytest.raises(TimeoutError):
+                await t1
+            with pytest.raises(TimeoutError):
+                await t2
+            assert entered_count == 2
+            assert len(handler._read_threads) == 2
 
             # 3rd concurrent request fails immediately due to bounded capacity (no 3rd thread spawned)
             with pytest.raises(TimeoutError, match="capacity reached"):
-                await handler._run_bounded_read(_stalled_meta, timeout=0.05)
+                await handler._run_bounded_read(_stalled_meta, 2, timeout=0.05)
             assert entered_count == 2
 
-            # Releasing stalled workers restores capacity
+            # Releasing stalled workers restores capacity (verified via exit events + thread-pool drain)
             release_all.set()
-            await asyncio.sleep(0.03)
-            # Pre-POST metadata check inside _execute_submission also runs off-loop and respects capacity/timeout
-            mp.setattr(
-                "ctfshitcli.watch_daemon._read_challenge_metadata",
-                lambda *_a, **_kw: {"id": 83, "name": "cap1", "category": "web", "points": 100},
-            )
-            state = await handler._submit_async(c1 / "flag.txt", "flag{cap1}")
+            release_deadline = time.monotonic() + 2.0
+            while not (
+                exited_events[0].is_set()
+                and exited_events[1].is_set()
+                and len(handler._read_threads) == 0
+            ):
+                if time.monotonic() >= release_deadline:
+                    pytest.fail("Timed out waiting for stalled read workers to exit and release capacity")
+                await asyncio.sleep(0.005)
+
+            # Phase 2: Pre-POST metadata check inside _execute_submission runs off-loop and normal persistence succeeds
+            loop_thread_id = threading.get_ident()
+
+            def _pre_post_meta(*_a: Any, **_kw: Any) -> dict[str, Any]:
+                pre_post_threads.append(threading.get_ident())
+                pre_post_entered.set()
+                pre_post_release.wait(timeout=2.0)
+                return {"id": 83, "name": "cap1", "category": "web", "points": 100}
+
+            mp.setattr("ctfshitcli.watch_daemon._read_challenge_metadata", _pre_post_meta)
+
+            submit_task = asyncio.create_task(handler._submit_async(c1 / "flag.txt", "flag{cap1}"))
+            pre_deadline = time.monotonic() + 2.0
+            while not pre_post_entered.is_set():
+                if submit_task.done():
+                    await submit_task
+                    pytest.fail("Submission finished before pre-POST metadata check entered worker thread")
+                if time.monotonic() >= pre_deadline:
+                    pytest.fail("Timed out waiting for pre-POST metadata check to enter worker thread")
+                await asyncio.sleep(0.005)
+
+            loop_ticked = False
+
+            async def _ticker() -> None:
+                nonlocal loop_ticked
+                await asyncio.sleep(0.01)
+                loop_ticked = True
+
+            await asyncio.wait_for(_ticker(), timeout=0.5)
+            assert loop_ticked is True
+
+            pre_post_release.set()
+            state = await submit_task
+            assert pre_post_threads and all(tid != loop_thread_id for tid in pre_post_threads)
             assert state == WatcherSubmissionState.CONFIRMED_CORRECT
             assert submit_mock.await_count == 1
+            meta_after = json.loads((c1 / ".challenge.json").read_text(encoding="utf-8"))
+            assert meta_after["solved"] is True
+            assert meta_after["flag"] == "flag{cap1}"
+            assert load_attempts_result(c1).status == "ok"
         finally:
             release_all.set()
-            await handler.shutdown(timeout=0.05)
+            pre_post_release.set()
+            for pending in (t1, t2, submit_task):
+                if pending is not None and not pending.done():
+                    pending.cancel()
+                if pending is not None:
+                    try:
+                        await pending
+                    except (asyncio.CancelledError, TimeoutError, Exception):
+                        pass
+            await handler.shutdown(timeout=1.0)
 
 
 @pytest.mark.unit

@@ -21,20 +21,8 @@
     {
       "count": 1,
       "message": "Argument of type \"Any | None\" cannot be assigned to parameter \"challenge_id\" of type \"int\" in function \"download_challenge_files\" Type \"Any | None\" is not assignable to type \"int\" \"None\" is not assignable to \"int\"",
-      "path": "src/ctfshitcli/cli.py",
+      "path": "src/ctfshitcli/commands/challenges.py",
       "rule": "reportArgumentType"
-    },
-    {
-      "count": 1,
-      "message": "Argument of type \"List[Path]\" cannot be assigned to parameter \"downloaded\" of type \"List[str]\" in function \"render_download_summary\" \"List[Path]\" is not assignable to \"List[str]\" Type parameter \"_T@list\" is invariant, but \"Path\" is not the same as \"str\" Consider switching from \"list\" to \"Sequence\" which is covariant",
-      "path": "src/ctfshitcli/cli.py",
-      "rule": "reportArgumentType"
-    },
-    {
-      "count": 2,
-      "message": "\"__getitem__\" method not defined on type \"object\"",
-      "path": "src/ctfshitcli/cli.py",
-      "rule": "reportIndexIssue"
     },
     {
       "count": 1,
@@ -86,30 +74,6 @@
     }
   ],
   "ruff": [
-    {
-      "count": 16,
-      "message": "Module level import not at top of file",
-      "path": "src/ctfshitcli/cli.py",
-      "rule": "E402"
-    },
-    {
-      "count": 1,
-      "message": "`ctfshitcli.ui_renderer.render_hints_table` imported but unused",
-      "path": "src/ctfshitcli/cli.py",
-      "rule": "F401"
-    },
-    {
-      "count": 1,
-      "message": "`ctfshitcli.workspace_manager.WORKSPACE_CONFIG_FILENAME` imported but unused",
-      "path": "src/ctfshitcli/cli.py",
-      "rule": "F401"
-    },
-    {
-      "count": 7,
-      "message": "Import block is un-sorted or un-formatted",
-      "path": "src/ctfshitcli/cli.py",
-      "rule": "I001"
-    },
     {
       "count": 1,
       "message": "`asyncio` imported but unused",
