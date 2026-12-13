@@ -20,12 +20,6 @@
     },
     {
       "count": 1,
-      "message": "Argument of type \"Any | None\" cannot be assigned to parameter \"challenge_id\" of type \"int\" in function \"download_challenge_files\" Type \"Any | None\" is not assignable to type \"int\" \"None\" is not assignable to \"int\"",
-      "path": "src/ctfshitcli/commands/challenges.py",
-      "rule": "reportArgumentType"
-    },
-    {
-      "count": 1,
       "message": "Argument of type \"Literal[15]\" cannot be assigned to parameter \"timeout\" of type \"ClientTimeout | _SENTINEL | None\" in function \"get\" Type \"Literal[15]\" is not assignable to type \"ClientTimeout | _SENTINEL | None\" \"Literal[15]\" is not assignable to \"ClientTimeout\" \"Literal[15]\" is not assignable to \"_SENTINEL\" \"Literal[15]\" is not assignable to \"None\"",
       "path": "src/ctfshitcli/ai_assistant.py",
       "rule": "reportArgumentType"

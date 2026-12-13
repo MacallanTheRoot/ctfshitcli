@@ -9,8 +9,8 @@ import click
 from rich.markup import escape
 
 from ctfshitcli import cli_context
-from ctfshitcli.offline_cache import canonical_event_origin, inspect_cache
-from ctfshitcli.security import is_sensitive_config_key, redact_value, sanitize_url
+from ctfshitcli.security import is_sensitive_config_key
+from ctfshitcli.services.configuration import update_workspace_setting
 from ctfshitcli.ui_renderer import (
     _safe_markup_text,
     console,
@@ -20,11 +20,7 @@ from ctfshitcli.ui_renderer import (
     render_success,
     render_warning,
 )
-from ctfshitcli.workspace_manager import (
-    CONFIG_KEY_ALIASES,
-    find_workspace_root,
-    update_workspace_config,
-)
+from ctfshitcli.workspace_manager import CONFIG_KEY_ALIASES
 
 
 @click.command("config")
@@ -146,7 +142,7 @@ def cmd_set(ctx, key, value, prompt):
         raise click.UsageError("Missing argument 'VALUE'. Provide VALUE or pass --prompt.", ctx=ctx)
 
     try:
-        canonical, written = update_workspace_config(key, value)
+        result = update_workspace_setting(key, value)
     except FileNotFoundError as e:
         render_error("Workspace Not Found", str(e))
         sys.exit(1)
@@ -158,31 +154,17 @@ def cmd_set(ctx, key, value, prompt):
         render_error("Configuration Write Failed", str(e))
         sys.exit(1)
 
-    if is_sensitive_config_key(canonical):
-        display = escape(redact_value(written, empty_placeholder="<empty>"))
-    elif canonical == "ctf_url":
-        display = escape(sanitize_url(str(written)))
+    if result.is_sensitive or result.canonical_key == "ctf_url":
+        display = escape(result.safe_display_value)
     else:
-        display = _safe_markup_text(written)
+        display = _safe_markup_text(result.safe_display_value)
 
     console.print(
-        f"\n[bold green]✔[/bold green]  [bold]{canonical}[/bold] "
+        f"\n[bold green]✔[/bold green]  [bold]{result.canonical_key}[/bold] "
         f"updated → [cyan]{display}[/cyan]\n"
     )
-    if canonical == "ctf_url":
-        ws_root = find_workspace_root()
-        if ws_root is not None:
-            try:
-                new_origin = canonical_event_origin(str(written))
-                insp = inspect_cache(ws_root, expected_origin=new_origin)
-                if insp.status == "identity_mismatch":
-                    render_warning(
-                        "Offline Cache Mismatch",
-                        "Existing ctf_cache.db belongs to a different event origin and will not be reused for this URL. "
-                        "Back up or remove ctf_cache.db (and any -wal/-shm sidecars) before running 'ctf sync --offline' for the new event.",
-                    )
-            except ValueError:
-                pass
+    for warn in result.warnings:
+        render_warning("Offline Cache Mismatch", warn)
     console.print(
         "[dim]Run [bold]ctf config[/bold] to verify, "
         "or [bold]ctf list[/bold] to test the connection.[/dim]\n"

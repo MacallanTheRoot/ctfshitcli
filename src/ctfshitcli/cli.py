@@ -1,11 +1,7 @@
 #!/usr/bin/env python3
 """
-CTFd Swiss Army Knife CLI v2.0
-A definitive, high-performance CTF management CLI.
-
-Commands:
-  Workspace: init, add
-  API:       list, pull, submit, bulk, track, config, categories
+CTFd Swiss Army Knife CLI v3.0
+Composition root for the ctfshitcli Click CLI.
 """
 
 from __future__ import annotations

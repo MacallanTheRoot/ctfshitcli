@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 import sys
 
 import click
 
 from ctfshitcli import cli_context
-from ctfshitcli.api_client import APIError
-from ctfshitcli.offline_cache import OfflineCache, OfflineCacheError, canonical_event_origin
+from ctfshitcli.exceptions import APIError, OfflineCacheError
+from ctfshitcli.services.synchronization import sync_offline_cache
 from ctfshitcli.ui_renderer import console, render_error, render_success, render_warning
 from ctfshitcli.workspace_manager import find_workspace_root
 
@@ -29,54 +30,27 @@ def cmd_sync(ctx, offline):
         render_error("No Workspace", "Run 'ctf init' first.")
         sys.exit(1)
 
-    async def _run():
-        import sqlite3
-
+    async def _run() -> int:
         from rich.status import Status
 
-        from ctfshitcli.api_client import AuthenticationError
-        from ctfshitcli.challenge_scraper import ChallengeScraper
-
         async with cli_context.make_client(config) as api:
-            scraper = ChallengeScraper(api)
             with Status("[cyan]Fetching for offline cache…[/cyan]", console=console):
                 try:
-                    challenges = await scraper.fetch_challenges(use_cache=False)
-                except APIError as e:
-                    render_error("Fetch Failed", str(e))
-                    return 1
-
-                team_solves = None
-                try:
-                    team_info = await api.get_team_solves()
-                    if isinstance(team_info, dict) and isinstance(team_info.get("solves"), list):
-                        parsed_ids = set()
-                        for item in team_info["solves"]:
-                            if isinstance(item, dict):
-                                cid = item.get("challenge_id")
-                                if isinstance(cid, int) and not isinstance(cid, bool) and cid > 0:
-                                    parsed_ids.add(cid)
-                        team_solves = parsed_ids
-                except AuthenticationError as e:
-                    render_error("Fetch Failed", str(e))
-                    return 1
-                except APIError as e:
-                    render_warning("Team Solves Unavailable", f"Continuing without team solve data: {e}")
-
-            try:
-                expected_origin = canonical_event_origin(config.ctf_url)
-                with OfflineCache(root, expected_origin=expected_origin) as cache:
-                    count = cache.replace_snapshot(
-                        challenges,
-                        solved_team_ids=team_solves,
-                        event_origin=expected_origin,
-                        event_name=config.ctf_name,
+                    result = await sync_offline_cache(
+                        api,
+                        workspace_root=root,
+                        ctf_url=config.ctf_url,
+                        ctf_name=config.ctf_name,
+                        on_warning=lambda msg: render_warning("Team Solves Unavailable", msg),
                     )
-            except (OfflineCacheError, sqlite3.Error, OSError, ValueError) as e:
-                render_error("Sync Failed", str(e))
-                return 1
+                except APIError as exc:
+                    render_error("Fetch Failed", str(exc))
+                    return 1
+                except (OfflineCacheError, sqlite3.Error, OSError, ValueError) as exc:
+                    render_error("Sync Failed", str(exc))
+                    return 1
 
-            render_success("Sync Complete", f"Cached {count} challenges.")
-            return 0
+        render_success("Sync Complete", f"Cached {result.cached_count} challenges.")
+        return 0
 
     sys.exit(asyncio.run(_run()))
