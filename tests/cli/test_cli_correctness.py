@@ -70,14 +70,21 @@ def test_def005_script_generate_all_paths_and_subprocess_exit_codes(
     assert not bogus_dir.exists()
 
     # 2. Standalone subprocess check for unknown script
+    repo_src = str(Path(__file__).resolve().parents[2] / "src")
+    env = os.environ.copy()
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = os.pathsep.join([repo_src, existing_pp]) if existing_pp else repo_src
     proc_unk = subprocess.run(
         [sys.executable, "-m", "ctfshitcli", "script", "generate", "nonexistent_script_name"],
         cwd=str(tmp_path),
+        env=env,
         capture_output=True,
         text=True,
         timeout=10,
     )
     assert proc_unk.returncode == 1
+    assert "No module named" not in proc_unk.stderr
+    assert "nonexistent_script_name" in proc_unk.stdout
 
     # 3. Successful generation -> exit 0
     res_ok = cli_runner.invoke(cli, ["script", "generate", "base_converter", "--out", str(out_dir)])

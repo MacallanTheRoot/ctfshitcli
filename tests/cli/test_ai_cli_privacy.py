@@ -71,15 +71,23 @@ def test_ai_analyze_non_interactive_without_yes_exits_nonzero_without_hanging(
     (chal / ".challenge.json").write_text(json.dumps({"id": 1, "name": "demo"}), encoding="utf-8")
     (chal / "app.py").write_text("x = 1\n", encoding="utf-8")
 
+    repo_src = str(Path(__file__).resolve().parents[2] / "src")
+    env = os.environ.copy()
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = os.pathsep.join([repo_src, existing_pp]) if existing_pp else repo_src
+
     proc = subprocess.run(
         [sys.executable, "-m", "ctfshitcli", "ai", "analyze"],
         cwd=str(chal),
+        env=env,
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         timeout=10,
     )
     assert proc.returncode == 1
+    assert "No module named" not in proc.stderr
+    assert "Non-interactive environment detected" in proc.stdout
     assert "AIzaSySyntheticNonInteractive001" not in proc.stdout
     assert "AIzaSySyntheticNonInteractive001" not in proc.stderr
 
