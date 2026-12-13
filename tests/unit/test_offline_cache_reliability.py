@@ -408,3 +408,82 @@ def test_get_challenges_with_metadata_reads_single_snapshot(tmp_path: Path) -> N
     assert len(rows) == 1
     assert rows[0]["solved_by_team"] is None
     assert meta.team_state == "unavailable"
+
+
+@pytest.mark.unit
+def test_cache_residual_snapshot_origin_steps_unicode_utf8_and_cursor_cleanup(tmp_path: Path) -> None:
+    """
+    PR #9 residual cache findings:
+    - 4905335716: Snapshot event_origin mismatch checked inside get_challenges_with_metadata().
+    - 4905335718: Query step budgets below 1000 are honored.
+    - 4905335720: Lone surrogate in files_json raises CacheValidationError.
+    - 4905335723: Invalid UTF-8 column bytes in SQLite raise CacheCorruptError.
+    - 4905335727: Cursor closed cleanly on early validation failure without pinning WAL.
+    """
+    # 1. 4905335716: Snapshot origin changed after open()
+    ws_origin = tmp_path / "ws_origin"
+    ws_origin.mkdir()
+    with OfflineCache(ws_origin) as cache:
+        cache.replace_snapshot([_sample_challenge(1)], event_origin="https://event-a.example:443")
+
+    with OfflineCache(ws_origin, read_only=True, expected_origin="https://event-a.example:443") as ro_cache:
+        with OfflineCache(ws_origin) as writer:
+            assert writer._conn is not None
+            writer._conn.execute("BEGIN IMMEDIATE;")
+            writer._conn.execute(
+                "UPDATE cache_meta SET value = 'https://event-b.example:443' WHERE key = 'event_origin';"
+            )
+            writer._conn.execute("COMMIT;")
+        with pytest.raises(CacheIdentityMismatchError):
+            ro_cache.get_challenges_with_metadata()
+
+    # 2. 4905335718: Small query step budget (e.g. max_query_steps=5) interrupts 1-row query
+    with OfflineCache(ws_origin, read_only=True, limits=CacheLimits(max_query_steps=5)) as ro_small:
+        with pytest.raises(CacheResourceLimitError, match="step limit"):
+            ro_small.get_challenges()
+
+    # 3. 4905335720: Invalid Unicode surrogate in files_json -> CacheValidationError
+    ws_surr = tmp_path / "ws_surr"
+    ws_surr.mkdir()
+    with OfflineCache(ws_surr) as cache:
+        cache.replace_snapshot([_sample_challenge(1)])
+        assert cache._conn is not None
+        cache._conn.execute("BEGIN IMMEDIATE;")
+        cache._conn.execute("UPDATE challenges SET files_json = '[\"\\ud800\"]' WHERE id = 1;")
+        cache._conn.execute("COMMIT;")
+
+    with OfflineCache(ws_surr, read_only=True) as ro_surr:
+        with pytest.raises(CacheValidationError, match="invalid Unicode"):
+            ro_surr.get_challenges()
+
+    # 4. 4905335723: Raw invalid UTF-8 bytes in SQLite text column -> CacheCorruptError
+    ws_utf8 = tmp_path / "ws_utf8"
+    ws_utf8.mkdir()
+    with OfflineCache(ws_utf8) as cache:
+        cache.replace_snapshot([_sample_challenge(1)])
+        assert cache._conn is not None
+        cache._conn.execute("BEGIN IMMEDIATE;")
+        cache._conn.execute("UPDATE challenges SET name = CAST(X'FFFE' AS TEXT) WHERE id = 1;")
+        cache._conn.execute("COMMIT;")
+
+    from src.offline_cache import CacheCorruptError
+
+    with OfflineCache(ws_utf8, read_only=True) as ro_utf8:
+        with pytest.raises(CacheCorruptError, match="corrupt"):
+            ro_utf8.get_challenges()
+
+    # 5. 4905335727: Cursor closed on early validation failure (progress handler also cleared)
+    ws_cur = tmp_path / "ws_cur"
+    ws_cur.mkdir()
+    with OfflineCache(ws_cur) as cache:
+        cache.replace_snapshot([_sample_challenge(1), _sample_challenge(2)])
+        assert cache._conn is not None
+        cache._conn.execute("BEGIN IMMEDIATE;")
+        cache._conn.execute("UPDATE challenges SET files_json = '{bad' WHERE id = 1;")
+        cache._conn.execute("COMMIT;")
+
+    with OfflineCache(ws_cur, read_only=True) as ro_cur:
+        with pytest.raises(CacheValidationError):
+            ro_cur.get_challenges()
+        # Connection remains usable and clean after early cursor termination
+        assert ro_cur.count() == 2

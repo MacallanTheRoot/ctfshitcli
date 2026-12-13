@@ -454,3 +454,24 @@ def test_long_filename_export_write_size_limits_and_enolck_propagation(
                 with directory_write_lock(tmp_path):
                     pass
             assert exc_info.value.errno == errno.ENOLCK
+
+        # 6. Positive directory_write_lock deadline expiring before flock fails without calling flock (4905335730)
+        flock_calls = 0
+        times = iter([100.0, 100.0, 100.1, 100.2])
+
+        def _counting_flock(fd: int, op: int) -> None:
+            nonlocal flock_calls
+            flock_calls += 1
+
+        with patch("src.security.time.monotonic", side_effect=lambda: next(times, 100.2)):
+            with patch("src.security.fcntl.flock", side_effect=_counting_flock):
+                with pytest.raises(TimeoutError, match="directory flock"):
+                    with directory_write_lock(tmp_path, timeout=0.05):
+                        pass
+        assert flock_calls == 0
+
+        # timeout=0 still performs one immediate nonblocking flock probe
+        with patch("src.security.fcntl.flock", side_effect=_counting_flock):
+            with directory_write_lock(tmp_path, timeout=0.0):
+                pass
+        assert flock_calls == 2  # LOCK_EX|LOCK_NB + LOCK_UN

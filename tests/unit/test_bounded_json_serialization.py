@@ -98,3 +98,35 @@ def test_encode_bounded_json_handles_recursion_and_preserves_state_files(
         assert submission_history.log_attempt(chal_dir, 12, "bounded-meta", "flag{2}", "correct", "Yes") is False
     assert attempts_path.read_bytes() == orig_attempts
     assert list(chal_dir.glob("*.tmp")) == []
+
+
+@pytest.mark.unit
+def test_encode_bounded_json_preflight_bounds_oversized_scalar_allocation() -> None:
+    """PR #8 4900135156: Oversized string scalar is rejected before allocating UTF-8/JSON copy."""
+    import tracemalloc
+
+    big = "é" * 2_000_000
+    tracemalloc.start()
+    try:
+        with pytest.raises(ValueError, match="exceeds size limit"):
+            security.encode_bounded_json({"ext": big}, max_bytes=64)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 512 * 1024
+    # Valid payload within budget encodes normally
+    encoded = security.encode_bounded_json({"ext": "ok"}, max_bytes=64, indent=None)
+    assert encoded == '{"ext": "ok"}'
+
+
+@pytest.mark.unit
+def test_encode_bounded_json_allows_shared_containers_and_rejects_cycles() -> None:
+    shared = {"x": 1}
+    encoded = security.encode_bounded_json({"a": shared, "b": shared}, max_bytes=512, indent=None)
+    assert '"a":{"x":1}' in encoded or '"a": {"x": 1}' in encoded
+
+    cyc: dict[str, object] = {}
+    cyc["self"] = cyc
+    with pytest.raises(ValueError, match="Circular reference"):
+        security.encode_bounded_json(cyc, max_bytes=512)

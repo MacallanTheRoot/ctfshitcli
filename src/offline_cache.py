@@ -199,7 +199,14 @@ def _is_corrupt_error(exc: BaseException) -> bool:
     msg = str(exc).lower()
     return any(
         tok in msg
-        for tok in ("not a database", "malformed", "corrupt", "file is encrypted", "disk image")
+        for tok in (
+            "not a database",
+            "malformed",
+            "corrupt",
+            "file is encrypted",
+            "disk image",
+            "could not decode to utf-8",
+        )
     )
 
 
@@ -290,7 +297,10 @@ def _validate_text_field(value: Any, field_name: str, max_bytes: int, *, allow_n
         raise CacheValidationError(f"{field_name} must be a string, got None")
     if not isinstance(value, str):
         raise CacheValidationError(f"{field_name} must be a string, got {type(value).__name__}")
-    encoded_len = len(value.encode("utf-8"))
+    try:
+        encoded_len = len(value.encode("utf-8"))
+    except UnicodeEncodeError as exc:
+        raise CacheValidationError(f"{field_name} contains invalid Unicode.") from exc
     if encoded_len > max_bytes:
         raise CacheResourceLimitError(
             f"Challenge field '{field_name}' exceeds limit ({encoded_len} > {max_bytes} bytes)."
@@ -806,6 +816,15 @@ class OfflineCache:
                 row_count=row_count,
             )
 
+    def _verify_origin_in_snapshot(self, meta: Dict[str, str]) -> None:
+        """Verify stored snapshot `event_origin` matches `expected_origin` (accepting legacy caches)."""
+        stored_origin = meta.get("event_origin")
+        if self.expected_origin and stored_origin and stored_origin != self.expected_origin:
+            raise CacheIdentityMismatchError(
+                f"Offline cache belongs to event '{stored_origin}', "
+                f"not active event '{self.expected_origin}'."
+            )
+
     def get_challenges_with_metadata(
         self, category: Optional[str] = None
     ) -> Tuple[List[Dict[str, Any]], CacheMetadata]:
@@ -814,6 +833,15 @@ class OfflineCache:
         with self._read_transaction(conn):
             challenges = self.get_challenges(category)
             cache_meta = self.get_metadata()
+            if (
+                self.expected_origin
+                and cache_meta.event_origin
+                and cache_meta.event_origin != self.expected_origin
+            ):
+                raise CacheIdentityMismatchError(
+                    f"Offline cache belongs to event '{cache_meta.event_origin}', "
+                    f"not active event '{self.expected_origin}'."
+                )
             return challenges, cache_meta
 
     def get_challenges(
@@ -825,16 +853,19 @@ class OfflineCache:
         conn = self._require_open()
         with self._read_transaction(conn):
             meta = self._read_meta_dict(conn)
+            self._verify_origin_in_snapshot(meta)
             team_state = meta.get("team_state", "legacy" if not meta else "unavailable")
             team_unknown = team_state == "unavailable"
 
-            steps_remaining = [self.limits.max_query_steps]
+            step_interval = min(1000, self.limits.max_query_steps)
+            steps_executed = [0]
 
             def _progress() -> int:
-                steps_remaining[0] -= 1000
-                return 1 if steps_remaining[0] < 0 else 0
+                steps_executed[0] += step_interval
+                return 1 if steps_executed[0] >= self.limits.max_query_steps else 0
 
-            conn.set_progress_handler(_progress, 1000)
+            cursor: Optional[sqlite3.Cursor] = None
+            conn.set_progress_handler(_progress, step_interval)
             try:
                 limit_plus_one = self.limits.max_result_rows + 1
                 if category:
@@ -875,7 +906,12 @@ class OfflineCache:
                     files_json_raw = row["files_json"]
                     if not isinstance(files_json_raw, str):
                         raise CacheValidationError(f"Challenge #{cid} has non-text files_json.")
-                    files_json_bytes = len(files_json_raw.encode("utf-8"))
+                    try:
+                        files_json_bytes = len(files_json_raw.encode("utf-8"))
+                    except UnicodeEncodeError as exc:
+                        raise CacheValidationError(
+                            f"Challenge #{cid} files_json contains invalid Unicode."
+                        ) from exc
                     if files_json_bytes > self.limits.max_files_json_bytes:
                         raise CacheResourceLimitError(
                             f"Challenge #{cid} stored files_json exceeds limit ({self.limits.max_files_json_bytes} bytes)."
@@ -937,7 +973,14 @@ class OfflineCache:
                     raise CacheCorruptError(f"Offline cache database is corrupt: {exc}") from exc
                 raise
             finally:
-                conn.set_progress_handler(None, 0)
+                try:
+                    if cursor is not None:
+                        try:
+                            cursor.close()
+                        except sqlite3.Error:
+                            pass
+                finally:
+                    conn.set_progress_handler(None, 0)
 
     def get_last_sync_time(self) -> Optional[str]:
         """Return the most recent synced_at timestamp stored in the cache."""

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from src.script_manager import generate_script, get_available_scripts
+from src.script_manager import generate_script, get_available_scripts, sanitize_tar_member_mode
 
 
 @pytest.mark.unit
@@ -32,3 +32,21 @@ def test_generate_script_writes_valid_python_ast(tmp_path: Path) -> None:
 def test_generate_unknown_script_raises_value_error(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="not found"):
         generate_script("unknown_template_name", tmp_path)
+
+
+@pytest.mark.unit
+def test_sanitize_tar_member_mode_and_nested_extractor_safe_exec_bits(tmp_path: Path) -> None:
+    assert sanitize_tar_member_mode(0o755, umask=0o022) == 0o755
+    assert sanitize_tar_member_mode(0o700, umask=0o022) == 0o700
+    assert sanitize_tar_member_mode(0o644, umask=0o022) == 0o644
+    # Strip setuid, setgid, sticky, and world/group write bits
+    assert sanitize_tar_member_mode(0o4755, umask=0o022) == 0o755
+    assert sanitize_tar_member_mode(0o2755, umask=0o022) == 0o755
+    assert sanitize_tar_member_mode(0o1777, umask=0o022) == 0o755
+
+    nested = generate_script("nested_extractor", tmp_path)
+    src_text = nested.read_text(encoding="utf-8")
+    ast.parse(src_text, filename=str(nested))
+    assert "os.chmod(dest, member.mode)" not in src_text
+    assert "_safe_chmod_tar_dest(dest, member.mode)" in src_text
+    assert "os.path.lexists(dest)" in src_text

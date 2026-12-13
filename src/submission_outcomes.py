@@ -422,4 +422,10 @@ def bulk_exit_code(summary: Dict[str, int]) -> int:
         return EXIT_AMBIGUOUS
     if summary.get("ratelimited", 0) > 0 or summary.get("paused", 0) > 0:
         return EXIT_RATE_LIMITED_OR_PAUSED
+    if (
+        summary.get("incorrect", 0) > 0
+        and summary.get("correct", 0) == 0
+        and summary.get("already_solved", 0) == 0
+    ):
+        return EXIT_NOT_ACCEPTED
     return EXIT_OK

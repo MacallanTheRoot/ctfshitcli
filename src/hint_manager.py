@@ -71,7 +71,11 @@ def render_hints_table(hints: List[Dict[str, Any]], challenge_name: str) -> None
 def render_hint_unlocked(hint: Dict[str, Any]) -> None:
     """Render a single unlocked hint's content in a panel."""
     raw_content  = hint.get("content")
-    content_text = _safe_markup_text(raw_content) if raw_content else "[dim]No content returned.[/dim]"
+    content_text = (
+        _safe_markup_text(raw_content, preserve_newlines=True)
+        if raw_content
+        else "[dim]No content returned.[/dim]"
+    )
     cost         = _safe_markup_text(hint.get("cost", 0))
     hint_id      = _safe_markup_text(hint.get("id", "?"))
 

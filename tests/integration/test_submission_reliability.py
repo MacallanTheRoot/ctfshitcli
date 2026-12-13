@@ -250,3 +250,38 @@ async def test_bulk_duration_budget_stops_cleanly_with_unprocessed_invariant(
     assert summary["unprocessed"] == 2
     assert summary["skipped"] == summary["unprocessed"]
     assert summary["submitted"] + summary["unprocessed"] == summary["total"]
+
+
+@pytest.mark.integration
+async def test_bulk_active_deadline_applied_to_in_flight_operation(
+    mock_ctfd_server: MockCTFdServer,
+    tmp_path: Path,
+) -> None:
+    """PR #8 4900135154: Remaining bulk duration budget caps active name lookup and POST."""
+    csv_file = tmp_path / "active_budget.csv"
+    csv_file.write_text("1,flag{slow}\n", encoding="utf-8")
+
+    # 1. Slow POST exceeding remaining bulk duration -> ambiguous outcome, 1 POST, no replay
+    gate = asyncio.Event()
+    mock_ctfd_server.queue_response(
+        "POST",
+        "/api/v1/challenges/attempt",
+        200,
+        {"success": True, "data": {"status": "correct", "message": "Late"}},
+        delay_event=gate,
+    )
+    async with CTFdAPIClient(
+        mock_ctfd_server.base_url, "ctfd_synthetic", timeout=5.0, operation_timeout=5.0, max_retries=0
+    ) as client:
+        submitter = FlagSubmitter(client)
+        results, summary = await submitter.submit_bulk_flags(
+            csv_file,
+            jitter=False,
+            limits=BulkSubmissionLimits(max_duration_seconds=0.12),
+        )
+    gate.set()
+    assert len(results) == 1
+    assert results[0].outcome == SubmissionOutcome.UNKNOWN
+    assert summary["ambiguous"] == 1
+    post_reqs = [r for r in mock_ctfd_server.requests if r.method == "POST"]
+    assert len(post_reqs) == 1
