@@ -702,20 +702,27 @@ def test_coderabbit_review2_watcher_regressions(
             task_a = asyncio.create_task(
                 handler._submit_async(c_rl / "flag.txt", "flag{rl}", file_signature=(1, 1, 1, 1, 8), observed_at=100.0)
             )
-            while not hist_entered.is_set():
-                await asyncio.sleep(0.005)
+            try:
+                wait_deadline = time.monotonic() + 2.0
+                while not hist_entered.is_set():
+                    if task_a.done():
+                        await task_a
+                        pytest.fail("log_attempt never started before task_a completed")
+                    if time.monotonic() >= wait_deadline:
+                        pytest.fail("Timed out waiting for log_attempt to start")
+                    await asyncio.sleep(0.005)
 
-            # Even if cooldown has elapsed while attempt A is still finalizing local history,
-            # edit B with a new signature must NOT be admitted yet.
-            now_val[0] = 102.0
-            state_during = await handler._submit_async(
-                c_rl / "flag.txt", "flag{rl}", file_signature=(1, 1, 2, 2, 9), observed_at=102.0
-            )
-            assert state_during is None
-            entry_mid = handler.get_dedup_state(73, "flag{rl}")
-            assert entry_mid is not None and entry_mid.finalizing is True
-
-            hist_release.set()
+                # Even if cooldown has elapsed while attempt A is still finalizing local history,
+                # edit B with a new signature must NOT be admitted yet.
+                now_val[0] = 102.0
+                state_during = await handler._submit_async(
+                    c_rl / "flag.txt", "flag{rl}", file_signature=(1, 1, 2, 2, 9), observed_at=102.0
+                )
+                assert state_during is None
+                entry_mid = handler.get_dedup_state(73, "flag{rl}")
+                assert entry_mid is not None and entry_mid.finalizing is True
+            finally:
+                hist_release.set()
             state_a = await task_a
             assert state_a == WatcherSubmissionState.DEFINITE_TRANSIENT_REJECTION
             entry_done = handler.get_dedup_state(73, "flag{rl}")
@@ -728,10 +735,14 @@ def test_coderabbit_review2_watcher_regressions(
     # 5. Stalled persistence worker does not keep asyncio.run open past shutdown budget (4903462330)
     c_stall = add_challenge("web/stall_io", challenge_id=74, points=100, workspace_root=temp_workspace)["root"]
     (c_stall / "flag.txt").write_text("flag{stall}", encoding="utf-8")
+    stall_entered = threading.Event()
+    stall_completed = threading.Event()
     stall_release = threading.Event()
 
     def _stalled_update(*_args: Any, **_kwargs: Any) -> bool:
-        stall_release.wait(timeout=1.0)
+        stall_entered.set()
+        stall_release.wait(timeout=2.0)
+        stall_completed.set()
         return True
 
     async def _run_stalled_persistence(mp: pytest.MonkeyPatch) -> WatcherSubmissionState:
@@ -745,6 +756,8 @@ def test_coderabbit_review2_watcher_regressions(
         state = await handler._submit_async(c_stall / "flag.txt", "flag{stall}")
         await handler.shutdown(timeout=0.05)
         assert mock_ok.await_count == 1
+        assert stall_entered.is_set()
+        assert not stall_completed.is_set()
         return state  # type: ignore[return-value]
 
     with monkeypatch.context() as mp:
@@ -756,3 +769,305 @@ def test_coderabbit_review2_watcher_regressions(
             assert elapsed < 0.25
         finally:
             stall_release.set()
+
+
+@pytest.mark.unit
+async def test_watcher_blocking_read_stays_off_event_loop_and_bounded(
+    temp_workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Major PR #9 finding (4905335739): Stalled regular-file read must not block the
+    event loop, must honor shutdown timeout, reject late results, and bound workers.
+    """
+    c_block = add_challenge("web/block_read", challenge_id=81, points=100, workspace_root=temp_workspace)["root"]
+    flag_block = c_block / "flag.txt"
+    flag_block.write_text("flag{late_result}", encoding="utf-8")
+
+    c_fast = add_challenge("web/fast_read", challenge_id=82, points=100, workspace_root=temp_workspace)["root"]
+    flag_fast = c_fast / "flag.txt"
+    flag_fast.write_text("flag{fast_ok}", encoding="utf-8")
+
+    read_entered = threading.Event()
+    read_completed = threading.Event()
+    read_release = threading.Event()
+
+    from src import watch_daemon
+
+    orig_read = watch_daemon._read_bounded_flag_file
+
+    def _blocking_read(path: Path, **kwargs: Any) -> Any:
+        if path == flag_block:
+            read_entered.set()
+            read_release.wait(timeout=2.0)
+            read_completed.set()
+        return orig_read(path, **kwargs)
+
+    submit_mock = AsyncMock(
+        return_value={"success": True, "data": {"status": "correct", "message": "OK"}}
+    )
+
+    with monkeypatch.context() as mp:
+        mp.chdir(temp_workspace)
+        mp.setattr("src.watch_daemon._read_bounded_flag_file", _blocking_read)
+        handler = _make_handler(
+            temp_workspace,
+            submit_mock,
+            limits=WatcherLimits(
+                debounce_seconds=0.0,
+                shutdown_timeout_seconds=0.08,
+                max_in_flight_submissions=1,
+            ),
+        )
+        try:
+            # 1. Trigger stalled read on flag_block
+            handler.on_modified(FileModifiedEvent(str(flag_block)))
+            deadline = time.monotonic() + 2.0
+            while not read_entered.is_set() and time.monotonic() < deadline:
+                await asyncio.sleep(0.005)
+            assert read_entered.is_set()
+            assert not read_completed.is_set()
+
+            # 2. Event loop remains responsive and processes fast file while block is stalled
+            loop_tick_done = False
+
+            async def _ping() -> None:
+                nonlocal loop_tick_done
+                await asyncio.sleep(0.01)
+                loop_tick_done = True
+
+            ping_task = asyncio.create_task(_ping())
+            handler.on_modified(FileModifiedEvent(str(flag_fast)))
+            await asyncio.wait_for(ping_task, timeout=0.5)
+            assert loop_tick_done is True
+
+            sub_deadline = time.monotonic() + 2.0
+            while submit_mock.await_count < 1 and time.monotonic() < sub_deadline:
+                await asyncio.sleep(0.01)
+            assert submit_mock.await_count == 1
+            assert not read_completed.is_set()
+
+            # 3. Shutdown returns within budget while read is still stalled
+            t0 = time.monotonic()
+            await handler.shutdown(timeout=0.06)
+            elapsed = time.monotonic() - t0
+            assert elapsed < 0.35
+            assert not read_completed.is_set()
+
+            # 4. Releasing stalled worker does NOT schedule a late submission
+            read_release.set()
+            await asyncio.sleep(0.03)
+            assert read_completed.is_set()
+            assert submit_mock.await_count == 1
+        finally:
+            read_release.set()
+
+
+@pytest.mark.unit
+async def test_watcher_read_worker_capacity_bounded_and_pre_post_off_loop(
+    temp_workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bounded read worker pool rejects overflow after timeouts and pre-POST metadata check is off-loop."""
+    c1 = add_challenge("web/cap1", challenge_id=83, points=100, workspace_root=temp_workspace)["root"]
+    (c1 / "flag.txt").write_text("flag{cap1}", encoding="utf-8")
+
+    entered_count = 0
+    release_all = threading.Event()
+    count_lock = threading.Lock()
+
+    def _stalled_meta(*_args: Any, **_kwargs: Any) -> Any:
+        nonlocal entered_count
+        with count_lock:
+            entered_count += 1
+        release_all.wait(timeout=2.0)
+        return {"id": 83, "name": "cap1", "category": "web", "points": 100}
+
+    submit_mock = AsyncMock(
+        return_value={"success": True, "data": {"status": "correct", "message": "OK"}}
+    )
+
+    with monkeypatch.context() as mp:
+        mp.chdir(temp_workspace)
+        mp.setattr("src.watch_daemon._read_challenge_metadata", _stalled_meta)
+        handler = _make_handler(
+            temp_workspace,
+            submit_mock,
+            limits=WatcherLimits(
+                debounce_seconds=0.0,
+                shutdown_timeout_seconds=0.03,
+                max_in_flight_submissions=1,  # max_read_workers == 2
+            ),
+        )
+        try:
+            # Fill both read worker slots and time them out
+            with pytest.raises(TimeoutError):
+                await handler._run_bounded_read(_stalled_meta, timeout=0.02)
+            with pytest.raises(TimeoutError):
+                await handler._run_bounded_read(_stalled_meta, timeout=0.02)
+            assert entered_count == 2
+
+            # 3rd concurrent request fails immediately due to bounded capacity (no 3rd thread spawned)
+            with pytest.raises(TimeoutError, match="capacity reached"):
+                await handler._run_bounded_read(_stalled_meta, timeout=0.05)
+            assert entered_count == 2
+
+            # Releasing stalled workers restores capacity
+            release_all.set()
+            await asyncio.sleep(0.03)
+            # Pre-POST metadata check inside _execute_submission also runs off-loop and respects capacity/timeout
+            mp.setattr(
+                "src.watch_daemon._read_challenge_metadata",
+                lambda *_a, **_kw: {"id": 83, "name": "cap1", "category": "web", "points": 100},
+            )
+            state = await handler._submit_async(c1 / "flag.txt", "flag{cap1}")
+            assert state == WatcherSubmissionState.CONFIRMED_CORRECT
+            assert submit_mock.await_count == 1
+        finally:
+            release_all.set()
+            await handler.shutdown(timeout=0.05)
+
+
+@pytest.mark.unit
+async def test_watcher_deferred_edit_during_finalization_and_line_boundaries(
+    temp_workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    4905335736: Genuine edit arriving after cooldown while history write is finalizing is
+    retained and re-evaluated once finalization completes without overlapping POSTs.
+    4905335734 / 4903462316: Bare CR splits flags like LF/CRLF while U+2028 is preserved.
+    """
+    # 1. Line boundary matrix
+    monkeypatch.chdir(temp_workspace)
+    cfg_default = _make_handler(temp_workspace, MagicMock())
+    assert cfg_default._extract_flags("flag{one\ntwo}")[0] == []
+    assert cfg_default._extract_flags("flag{one\r\ntwo}")[0] == []
+    assert cfg_default._extract_flags("flag{one\rtwo}")[0] == []
+    assert cfg_default._extract_flags("flag{one\u2028two}")[0] == ["flag{one\u2028two}"]
+    assert cfg_default._extract_flags("flag{}")[0] == ["flag{}"]
+
+    ws_pref = temp_workspace / "pref_ws"
+    ws_pref.mkdir()
+    (ws_pref / ".ctf_config.json").write_text(
+        json.dumps({"ctf_url": "https://ctf.example.invalid", "ctf_token": "ctfd_tok", "flag_format": "CSL{}"}),
+        encoding="utf-8",
+    )
+    from src.config_manager import load_from_workspace
+
+    pref_handler = FlagFileHandler(
+        loop=asyncio.get_running_loop(),
+        api_client=MagicMock(),
+        config=load_from_workspace(ws_pref / ".ctf_config.json"),
+    )
+    assert pref_handler._extract_flags("CSL{one\rtwo}")[0] == []
+    assert pref_handler._extract_flags("CSL{one\ntwo}")[0] == []
+    assert pref_handler._extract_flags("CSL{one\u2028two}")[0] == ["CSL{one\u2028two}"]
+    assert pref_handler._extract_flags("CSL{}")[0] == []
+
+    # 2. Coalesced deferred edit during finalization
+    c_fin = add_challenge("web/fin_coalesce", challenge_id=84, points=100, workspace_root=temp_workspace)["root"]
+    flag_file = c_fin / "flag.txt"
+    flag_file.write_text("flag{coalesce}", encoding="utf-8")
+
+    now_val = [100.0]
+    hist_entered = threading.Event()
+    hist_release = threading.Event()
+    call_num = [0]
+
+    async def _submit_rl(_cid: int, _flag: str) -> dict[str, Any]:
+        call_num[0] += 1
+        if call_num[0] == 1:
+            return {"success": True, "data": {"status": "ratelimited", "message": "Slow down"}}
+        return {"success": True, "data": {"status": "correct", "message": "OK"}}
+
+    def _blocking_log(*_args: Any, **_kwargs: Any) -> bool:
+        if call_num[0] == 1:
+            hist_entered.set()
+            hist_release.wait(timeout=2.0)
+        return True
+
+    submit_mock = AsyncMock(side_effect=_submit_rl)
+
+    with monkeypatch.context() as mp:
+        mp.setattr("src.watch_daemon.log_attempt", _blocking_log)
+        handler = _make_handler(
+            temp_workspace,
+            submit_mock,
+            limits=WatcherLimits(
+                debounce_seconds=0.0,
+                shutdown_timeout_seconds=1.0,
+                default_ratelimit_cooldown_seconds=0.5,
+            ),
+            clock=lambda: now_val[0],
+        )
+        try:
+            handler.on_modified(FileModifiedEvent(str(flag_file)))
+            deadline = time.monotonic() + 2.0
+            while not hist_entered.is_set() and time.monotonic() < deadline:
+                await asyncio.sleep(0.005)
+            assert hist_entered.is_set()
+
+            # Advance clock past cooldown and trigger a genuine file edit while still finalizing
+            now_val[0] = 105.0
+            flag_file.write_text("flag{coalesce} ", encoding="utf-8")
+            handler.on_modified(FileModifiedEvent(str(flag_file)))
+            await asyncio.sleep(0.03)
+            # Must NOT have overlapped POST while finalizing
+            assert submit_mock.await_count == 1
+
+            # Release history write; deferred observation should trigger second POST automatically
+            hist_release.set()
+            await handler.wait_idle(timeout=2.0)
+            assert submit_mock.await_count == 2
+            entry = handler.get_dedup_state(84, "flag{coalesce}")
+            assert entry is not None and entry.state == WatcherSubmissionState.CONFIRMED_CORRECT
+        finally:
+            hist_release.set()
+            await handler.shutdown(timeout=0.5)
+
+
+@pytest.mark.unit
+async def test_watcher_bounded_read_cancellation_distinct_from_timeout(
+    temp_workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """External cancellation of `_run_bounded_read` propagates `CancelledError` without losing capacity."""
+    read_entered = threading.Event()
+    read_release = threading.Event()
+
+    def _blocked_read() -> str:
+        read_entered.set()
+        read_release.wait(timeout=2.0)
+        return "ok"
+
+    with monkeypatch.context() as mp:
+        mp.chdir(temp_workspace)
+        handler = _make_handler(
+            temp_workspace,
+            AsyncMock(),
+            limits=WatcherLimits(
+                debounce_seconds=0.0,
+                shutdown_timeout_seconds=0.5,
+                max_in_flight_submissions=1,
+            ),
+        )
+        task = asyncio.create_task(handler._run_bounded_read(_blocked_read, timeout=0.5))
+        try:
+            deadline = time.monotonic() + 2.0
+            while not read_entered.is_set() and time.monotonic() < deadline:
+                await asyncio.sleep(0.005)
+            assert read_entered.is_set()
+
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+            # Unblock worker thread and verify capacity is cleanly recovered
+            read_release.set()
+            await asyncio.sleep(0.03)
+            res = await handler._run_bounded_read(lambda: "recovered", timeout=0.5)
+            assert res == "recovered"
+        finally:
+            read_release.set()
+            await handler.shutdown(timeout=0.5)

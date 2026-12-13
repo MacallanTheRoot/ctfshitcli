@@ -133,6 +133,25 @@ class DedupEntry:
     local_metadata_persisted: Optional[bool] = None
     local_history_persisted: Optional[bool] = None
     finalizing: bool = False
+    deferred_flag_path: Optional[Path] = None
+    deferred_observed_at: Optional[float] = None
+
+
+@dataclass(frozen=True)
+class _IngestedFlagSnapshot:
+    """Off-loop bounded flag & metadata ingestion result."""
+
+    flag_path: Path
+    observed_at: float
+    flags: Tuple[str, ...]
+    truncated: bool
+    file_signature: Optional[FileSignature]
+    meta_missing: bool = False
+    meta_error: Optional[str] = None
+    challenge_id: Optional[int] = None
+    challenge_name: str = ""
+    category: str = ""
+    points: Any = 0
 
 
 @dataclass(frozen=True)
@@ -339,7 +358,7 @@ def compile_flag_extractor(
                 max_flag_chars=effective_limits.max_flag_chars,
                 max_matches=effective_limits.max_matches_per_event,
                 allow_empty_payload=True,
-                line_separators="\n",
+                line_separators="\r\n",
             )
 
         return DEFAULT_PATTERN, _extract_default
@@ -540,6 +559,79 @@ def _parse_valid_challenge_id(meta: Dict[str, Any]) -> Optional[int]:
     return cid
 
 
+def _read_metadata_if_present(
+    challenge_dir: Path,
+    *,
+    watch_root: Optional[Path] = None,
+) -> Tuple[bool, Optional[Dict[str, Any]]]:
+    """Read `.challenge.json` off the event loop if present, preserving containment checks."""
+    meta_path = challenge_dir / CHALLENGE_META_FILENAME
+    if not os.path.lexists(meta_path):
+        return False, None
+    return True, _read_challenge_metadata(challenge_dir, watch_root=watch_root)
+
+
+def _read_flag_ingestion_snapshot(
+    flag_path: Path,
+    observed_at: float,
+    *,
+    watch_root: Optional[Path],
+    max_bytes: int,
+    extract_flags: Callable[[str], Tuple[List[str], bool]],
+) -> Optional[_IngestedFlagSnapshot]:
+    """Read `flag.txt` and `.challenge.json` off the event loop within finite byte limits."""
+    challenge_dir = flag_path.parent
+    content, file_sig = _read_bounded_flag_file(
+        flag_path,
+        watch_root=watch_root,
+        max_bytes=max_bytes,
+    )
+    flags, truncated = extract_flags(content)
+    if not flags:
+        return _IngestedFlagSnapshot(
+            flag_path=flag_path,
+            observed_at=observed_at,
+            flags=(),
+            truncated=truncated,
+            file_signature=file_sig,
+        )
+
+    try:
+        present, meta = _read_metadata_if_present(challenge_dir, watch_root=watch_root)
+    except (json.JSONDecodeError, OSError, ValueError) as exc:
+        return _IngestedFlagSnapshot(
+            flag_path=flag_path,
+            observed_at=observed_at,
+            flags=tuple(flags),
+            truncated=truncated,
+            file_signature=file_sig,
+            meta_error=redact_text(str(exc)),
+        )
+
+    if not present or meta is None:
+        return _IngestedFlagSnapshot(
+            flag_path=flag_path,
+            observed_at=observed_at,
+            flags=tuple(flags),
+            truncated=truncated,
+            file_signature=file_sig,
+            meta_missing=True,
+        )
+
+    challenge_id = _parse_valid_challenge_id(meta)
+    return _IngestedFlagSnapshot(
+        flag_path=flag_path,
+        observed_at=observed_at,
+        flags=tuple(flags),
+        truncated=truncated,
+        file_signature=file_sig,
+        challenge_id=challenge_id,
+        challenge_name=str(meta.get("name") or challenge_dir.name),
+        category=str(meta.get("category") or ""),
+        points=meta.get("points", 0),
+    )
+
+
 class FlagFileHandler(FileSystemEventHandler):
     """
     Watchdog event handler for `flag.txt` creations, modifications, and moves.
@@ -579,6 +671,8 @@ class FlagFileHandler(FileSystemEventHandler):
         self._pending_submissions: Deque[_PendingSubmission] = deque()
         self._dedup: Dict[DedupKey, DedupEntry] = {}
         self._active_tasks: Set[asyncio.Task[Any]] = set()
+        self._ingest_tasks: Set[asyncio.Task[Any]] = set()
+        self._read_threads: Set[threading.Thread] = set()
         self._persist_threads: Set[threading.Thread] = set()
         self._worker_task: Optional[asyncio.Task[Any]] = None
         self._wakeup_event: Optional[asyncio.Event] = None
@@ -652,6 +746,9 @@ class FlagFileHandler(FileSystemEventHandler):
 
     # ── Worker & Scheduling ───────────────────────────────────────────────────
 
+    def _max_read_workers(self) -> int:
+        return max(2, self.limits.max_in_flight_submissions * 2)
+
     async def _run_worker(self) -> None:
         assert self._wakeup_event is not None
         assert self._idle_event is not None
@@ -663,11 +760,20 @@ class FlagFileHandler(FileSystemEventHandler):
                 self._cancel_pending_submissions()
                 break
 
-            ready_paths, next_wait = self._pop_ready_paths()
+            with self._state_lock:
+                available_read_slots = max(
+                    0,
+                    self._max_read_workers() - len(self._ingest_tasks) - len(self._active_tasks),
+                )
+
+            ready_paths, next_wait = self._pop_ready_paths(max_ready=available_read_slots)
             for flag_path, observed_at in ready_paths:
                 if self._closing:
                     break
-                self._ingest_flag_file(flag_path, observed_at)
+                task = self.loop.create_task(self._ingest_flag_file_async(flag_path, observed_at))
+                with self._state_lock:
+                    self._ingest_tasks.add(task)
+                task.add_done_callback(self._on_ingest_task_done)
 
             self._dispatch_available_submissions()
 
@@ -675,8 +781,9 @@ class FlagFileHandler(FileSystemEventHandler):
                 has_pending_paths = bool(self._pending_paths)
                 has_pending_subs = bool(self._pending_submissions)
                 has_active = bool(self._active_tasks)
+                has_ingest = bool(self._ingest_tasks)
 
-            if not has_pending_paths and not has_pending_subs and not has_active:
+            if not has_pending_paths and not has_pending_subs and not has_active and not has_ingest:
                 self._idle_event.set()
 
             if self._closing:
@@ -688,10 +795,16 @@ class FlagFileHandler(FileSystemEventHandler):
                     await asyncio.wait_for(self._wakeup_event.wait(), timeout=next_wait)
                 except asyncio.TimeoutError:
                     pass
-            elif not has_pending_paths and not (has_pending_subs and len(self._active_tasks) < self.limits.max_in_flight_submissions):
+            elif (
+                not (
+                    has_pending_paths
+                    and (len(self._ingest_tasks) + len(self._active_tasks)) < self._max_read_workers()
+                )
+                and not (has_pending_subs and len(self._active_tasks) < self.limits.max_in_flight_submissions)
+            ):
                 await self._wakeup_event.wait()
 
-    def _pop_ready_paths(self) -> Tuple[List[Tuple[Path, float]], Optional[float]]:
+    def _pop_ready_paths(self, *, max_ready: Optional[int] = None) -> Tuple[List[Tuple[Path, float]], Optional[float]]:
         now = self._clock()
         debounce = self.limits.debounce_seconds
         ready: List[Tuple[Path, float]] = []
@@ -702,6 +815,8 @@ class FlagFileHandler(FileSystemEventHandler):
             for path_str, observed_at in self._pending_paths.items():
                 elapsed = now - observed_at
                 if elapsed >= debounce:
+                    if max_ready is not None and len(ready) >= max_ready:
+                        continue
                     ready.append((Path(path_str), observed_at))
                     to_remove.append(path_str)
                 else:
@@ -752,13 +867,54 @@ class FlagFileHandler(FileSystemEventHandler):
 
         return False
 
-    def _ingest_flag_file(self, flag_path: Path, observed_at: float) -> None:
-        challenge_dir = flag_path.parent
+    async def _ingest_flag_file_async(self, flag_path: Path, observed_at: float) -> None:
         try:
-            content, file_sig = _read_bounded_flag_file(
+            snapshot = await self._run_bounded_read(
+                _read_flag_ingestion_snapshot,
                 flag_path,
+                observed_at,
                 watch_root=self.watch_root,
                 max_bytes=self.limits.max_flag_file_bytes,
+                extract_flags=self._extract_flags,
+                timeout=self.limits.shutdown_timeout_seconds,
+            )
+        except asyncio.CancelledError:
+            raise
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, TimeoutError) as exc:
+            logger.warning("WatchDaemon: Skipping flag file %s: %s", flag_path.name, redact_text(str(exc)))
+            return
+
+        if snapshot is not None:
+            self._commit_ingested_snapshot(snapshot)
+
+    def _on_ingest_task_done(self, task: asyncio.Task[Any]) -> None:
+        with self._state_lock:
+            self._ingest_tasks.discard(task)
+            no_more_work = (
+                not self._pending_paths
+                and not self._pending_submissions
+                and not self._active_tasks
+                and not self._ingest_tasks
+            )
+        if not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                logger.error("WatchDaemon: Ingestion task failed: %s", redact_text(str(exc)))
+        if no_more_work and self._idle_event is not None:
+            self._idle_event.set()
+        if not self._closing and self._wakeup_event is not None:
+            self._wakeup_event.set()
+
+    def _ingest_flag_file(self, flag_path: Path, observed_at: float) -> None:
+        try:
+            snapshot = _read_flag_ingestion_snapshot(
+                flag_path,
+                observed_at,
+                watch_root=self.watch_root,
+                max_bytes=self.limits.max_flag_file_bytes,
+                extract_flags=self._extract_flags,
             )
         except FileNotFoundError:
             return
@@ -766,50 +922,74 @@ class FlagFileHandler(FileSystemEventHandler):
             logger.warning("WatchDaemon: Skipping flag file %s: %s", flag_path.name, redact_text(str(exc)))
             return
 
-        flags, truncated = self._extract_flags(content)
-        if truncated:
+        if snapshot is not None:
+            self._commit_ingested_snapshot(snapshot)
+
+    def _commit_ingested_snapshot(self, snapshot: _IngestedFlagSnapshot) -> None:
+        flag_path = snapshot.flag_path
+        challenge_dir = flag_path.parent
+
+        if snapshot.truncated:
             logger.warning(
                 "WatchDaemon: Truncated flag extraction in %s at max_matches_per_event=%d",
                 _safe_markup_text(challenge_dir.name),
                 self.limits.max_matches_per_event,
             )
-        if not flags:
+        if not snapshot.flags:
             return
 
-        meta_path = challenge_dir / CHALLENGE_META_FILENAME
-        if not os.path.lexists(meta_path):
+        if snapshot.meta_missing:
             console.print(
                 f"[yellow]⚠ Auto-Submit:[/yellow] Captured flag in {_safe_markup_text(challenge_dir.name)}, "
                 f"but no {CHALLENGE_META_FILENAME} found. Skipping."
             )
             return
 
-        try:
-            meta = _read_challenge_metadata(challenge_dir, watch_root=self.watch_root)
-        except (json.JSONDecodeError, OSError, ValueError) as exc:
+        if snapshot.meta_error is not None:
             console.print(
                 f"[red]✗ Auto-Submit:[/red] Failed to read metadata in {_safe_markup_text(challenge_dir.name)}: "
-                f"{_safe_markup_text(redact_text(str(exc)))}"
+                f"{_safe_markup_text(snapshot.meta_error)}"
             )
             return
 
-        challenge_id = _parse_valid_challenge_id(meta)
+        challenge_id = snapshot.challenge_id
         if challenge_id is None:
             console.print(
                 f"[red]✗ Auto-Submit:[/red] Invalid or missing 'id' in {_safe_markup_text(CHALLENGE_META_FILENAME)}"
             )
             return
 
-        challenge_name = str(meta.get("name") or challenge_dir.name)
-        category = str(meta.get("category") or "")
-        points = meta.get("points", 0)
+        challenge_name = snapshot.challenge_name
+        category = snapshot.category
+        points = snapshot.points
+        file_sig = snapshot.file_signature
+        observed_at = snapshot.observed_at
         now = self._clock()
 
-        for flag in flags:
+        for flag in snapshot.flags:
             dedup_key: DedupKey = (self.event_identity, challenge_id, _flag_digest(flag))
             with self._state_lock:
                 if self._closing:
                     return
+                existing_entry = self._dedup.get(dedup_key)
+                if (
+                    existing_entry is not None
+                    and existing_entry.finalizing
+                    and existing_entry.state == WatcherSubmissionState.DEFINITE_TRANSIENT_REJECTION
+                    and now >= existing_entry.not_before
+                    and observed_at > existing_entry.updated_at
+                    and (
+                        file_sig is None
+                        or existing_entry.file_signature is None
+                        or file_sig != existing_entry.file_signature
+                    )
+                ):
+                    prev_obs = existing_entry.deferred_observed_at
+                    if prev_obs is None or observed_at >= prev_obs:
+                        existing_entry.deferred_flag_path = flag_path
+                        existing_entry.deferred_observed_at = observed_at
+                    continue
+
                 if not self._is_eligible_locked(
                     dedup_key,
                     observed_at=observed_at,
@@ -875,6 +1055,7 @@ class FlagFileHandler(FileSystemEventHandler):
                 not self._pending_paths
                 and not self._pending_submissions
                 and not self._active_tasks
+                and not self._ingest_tasks
             )
         if not task.cancelled():
             exc = task.exception()
@@ -918,21 +1099,24 @@ class FlagFileHandler(FileSystemEventHandler):
     ) -> Optional[WatcherSubmissionState]:
         """Validate metadata and execute a single normalized flag submission."""
         challenge_dir = flag_path.parent
-        meta_path = challenge_dir / CHALLENGE_META_FILENAME
-
-        if not os.path.lexists(meta_path):
-            console.print(
-                f"[yellow]⚠ Auto-Submit:[/yellow] Captured flag in {_safe_markup_text(challenge_dir.name)}, "
-                f"but no {CHALLENGE_META_FILENAME} found. Skipping."
-            )
-            return None
-
         try:
-            meta = _read_challenge_metadata(challenge_dir, watch_root=self.watch_root)
-        except (json.JSONDecodeError, OSError, ValueError) as exc:
+            present, meta = await self._run_bounded_read(
+                _read_metadata_if_present,
+                challenge_dir,
+                watch_root=self.watch_root,
+                timeout=self.limits.shutdown_timeout_seconds,
+            )
+        except (json.JSONDecodeError, OSError, ValueError, TimeoutError) as exc:
             console.print(
                 f"[red]✗ Auto-Submit:[/red] Failed to read metadata in {_safe_markup_text(challenge_dir.name)}: "
                 f"{_safe_markup_text(redact_text(str(exc)))}"
+            )
+            return None
+
+        if not present or meta is None:
+            console.print(
+                f"[yellow]⚠ Auto-Submit:[/yellow] Captured flag in {_safe_markup_text(challenge_dir.name)}, "
+                f"but no {CHALLENGE_META_FILENAME} found. Skipping."
             )
             return None
 
@@ -979,6 +1163,86 @@ class FlagFileHandler(FileSystemEventHandler):
             observed_at=obs_time,
         )
 
+    async def _run_bounded_daemon(
+        self,
+        thread_pool: Set[threading.Thread],
+        max_threads: int,
+        thread_name: str,
+        worker_label: str,
+        fn: Callable[..., Any],
+        *args: Any,
+        timeout: float,
+        **kwargs: Any,
+    ) -> Any:
+        """
+        Execute blocking filesystem I/O in a bounded daemon thread so stalled
+        operations cannot block the asyncio event loop or hold shutdown open.
+        """
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[Any] = loop.create_future()
+
+        def _worker() -> None:
+            current = threading.current_thread()
+            try:
+                res = fn(*args, **kwargs)
+            except BaseException as exc:
+                with self._state_lock:
+                    thread_pool.discard(current)
+                try:
+                    loop.call_soon_threadsafe(lambda e=exc: fut.set_exception(e) if not fut.done() else None)
+                except RuntimeError:
+                    pass
+            else:
+                with self._state_lock:
+                    thread_pool.discard(current)
+                try:
+                    loop.call_soon_threadsafe(lambda r=res: fut.set_result(r) if not fut.done() else None)
+                except RuntimeError:
+                    pass
+            finally:
+                with self._state_lock:
+                    thread_pool.discard(current)
+
+        thread = threading.Thread(target=_worker, name=thread_name, daemon=True)
+        with self._state_lock:
+            stale = [t for t in thread_pool if not t.is_alive()]
+            for t in stale:
+                thread_pool.discard(t)
+            if len(thread_pool) >= max_threads:
+                raise TimeoutError(f"{worker_label} worker capacity reached.")
+            thread_pool.add(thread)
+
+        try:
+            thread.start()
+        except Exception:
+            with self._state_lock:
+                thread_pool.discard(thread)
+            raise
+
+        try:
+            return await asyncio.wait_for(fut, timeout=max(0.0, timeout))
+        except asyncio.TimeoutError as exc:
+            raise TimeoutError(f"{worker_label} timed out after {timeout:.2f}s") from exc
+
+    async def _run_bounded_read(
+        self,
+        fn: Callable[..., Any],
+        *args: Any,
+        timeout: float,
+        **kwargs: Any,
+    ) -> Any:
+        """Execute blocking watcher file/metadata reads in a bounded daemon thread."""
+        return await self._run_bounded_daemon(
+            self._read_threads,
+            self._max_read_workers(),
+            "ctf-watch-read",
+            "Watcher read",
+            fn,
+            *args,
+            timeout=timeout,
+            **kwargs,
+        )
+
     async def _run_bounded_persistence(
         self,
         fn: Callable[..., Any],
@@ -990,47 +1254,16 @@ class FlagFileHandler(FileSystemEventHandler):
         Execute blocking local persistence in a bounded daemon thread so stalled
         file I/O cannot hold the default executor / `asyncio.run` open past shutdown.
         """
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future[Any] = loop.create_future()
-        max_threads = max(2, self.limits.max_in_flight_submissions * 2)
-
-        def _worker() -> None:
-            try:
-                res = fn(*args, **kwargs)
-            except BaseException as exc:
-                try:
-                    loop.call_soon_threadsafe(lambda e=exc: fut.set_exception(e) if not fut.done() else None)
-                except RuntimeError:
-                    pass
-            else:
-                try:
-                    loop.call_soon_threadsafe(lambda r=res: fut.set_result(r) if not fut.done() else None)
-                except RuntimeError:
-                    pass
-            finally:
-                with self._state_lock:
-                    self._persist_threads.discard(threading.current_thread())
-
-        thread = threading.Thread(target=_worker, name="ctf-watch-persist", daemon=True)
-        with self._state_lock:
-            stale = [t for t in self._persist_threads if not t.is_alive()]
-            for t in stale:
-                self._persist_threads.discard(t)
-            if len(self._persist_threads) >= max_threads:
-                raise TimeoutError("Local persistence worker capacity reached.")
-            self._persist_threads.add(thread)
-
-        try:
-            thread.start()
-        except Exception:
-            with self._state_lock:
-                self._persist_threads.discard(thread)
-            raise
-
-        try:
-            return await asyncio.wait_for(fut, timeout=max(0.0, timeout))
-        except asyncio.TimeoutError as exc:
-            raise TimeoutError(f"Local persistence timed out after {timeout:.2f}s") from exc
+        return await self._run_bounded_daemon(
+            self._persist_threads,
+            self._max_read_workers(),
+            "ctf-watch-persist",
+            "Local persistence",
+            fn,
+            *args,
+            timeout=timeout,
+            **kwargs,
+        )
 
     async def _execute_submission(
         self,
@@ -1055,11 +1288,22 @@ class FlagFileHandler(FileSystemEventHandler):
                     self._dedup.pop(dedup_key, None)
                 return WatcherSubmissionState.CANCELLED_BEFORE_SUBMISSION
 
-        # Revalidate local challenge identity BEFORE sending POST
+        # Revalidate local challenge identity BEFORE sending POST (off the event loop)
         try:
-            pre_meta = _read_challenge_metadata(challenge_dir, watch_root=self.watch_root)
+            pre_meta = await self._run_bounded_read(
+                _read_challenge_metadata,
+                challenge_dir,
+                watch_root=self.watch_root,
+                timeout=self.limits.shutdown_timeout_seconds,
+            )
             pre_id = _parse_valid_challenge_id(pre_meta)
-        except (json.JSONDecodeError, OSError, ValueError):
+        except asyncio.CancelledError:
+            with self._state_lock:
+                entry = self._dedup.get(dedup_key)
+                if entry is not None and entry.state == WatcherSubmissionState.VALIDATED_PENDING:
+                    self._dedup.pop(dedup_key, None)
+            raise
+        except (json.JSONDecodeError, OSError, ValueError, TimeoutError):
             pre_id = None
         if pre_id != challenge_id:
             with self._state_lock:
@@ -1207,7 +1451,17 @@ class FlagFileHandler(FileSystemEventHandler):
                 console.print("  [yellow]⚠ Could not persist local submission history (attempts.json).[/yellow]")
 
             final_state = self._classify_final_state(normalized, local_meta_ok=local_meta_ok, local_hist_ok=local_hist_ok)
+            requeue_deferred: Optional[Tuple[Path, float]] = None
             with self._state_lock:
+                prev_entry = self._dedup.get(dedup_key)
+                if (
+                    prev_entry is not None
+                    and prev_entry.deferred_flag_path is not None
+                    and prev_entry.deferred_observed_at is not None
+                    and final_state == WatcherSubmissionState.DEFINITE_TRANSIENT_REJECTION
+                    and not self._closing
+                ):
+                    requeue_deferred = (prev_entry.deferred_flag_path, prev_entry.deferred_observed_at)
                 self._dedup[dedup_key] = DedupEntry(
                     state=final_state,
                     updated_at=max(now, observed_at),
@@ -1219,6 +1473,8 @@ class FlagFileHandler(FileSystemEventHandler):
                     finalizing=False,
                 )
             finalized_normally = True
+            if requeue_deferred is not None:
+                self._requeue_deferred_observation(*requeue_deferred)
         finally:
             if not finalized_normally:
                 cancelled_meta_ok = (
@@ -1232,7 +1488,17 @@ class FlagFileHandler(FileSystemEventHandler):
                     local_meta_ok=cancelled_meta_ok,
                     local_hist_ok=cancelled_hist_ok,
                 )
+                requeue_deferred_fallback: Optional[Tuple[Path, float]] = None
                 with self._state_lock:
+                    prev_entry = self._dedup.get(dedup_key)
+                    if (
+                        prev_entry is not None
+                        and prev_entry.deferred_flag_path is not None
+                        and prev_entry.deferred_observed_at is not None
+                        and fallback_state == WatcherSubmissionState.DEFINITE_TRANSIENT_REJECTION
+                        and not self._closing
+                    ):
+                        requeue_deferred_fallback = (prev_entry.deferred_flag_path, prev_entry.deferred_observed_at)
                     self._dedup[dedup_key] = DedupEntry(
                         state=fallback_state,
                         updated_at=max(now, observed_at),
@@ -1243,6 +1509,8 @@ class FlagFileHandler(FileSystemEventHandler):
                         local_history_persisted=cancelled_hist_ok,
                         finalizing=False,
                     )
+                if requeue_deferred_fallback is not None:
+                    self._requeue_deferred_observation(*requeue_deferred_fallback)
 
         if outcome == SubmissionOutcome.CORRECT:
             webhook_url = self.config.discord_webhook_url
@@ -1256,6 +1524,7 @@ class FlagFileHandler(FileSystemEventHandler):
                         points=points,
                         flag=flag,
                         source="watch",
+                        include_flag=self.config.discord_include_flag,
                     )
                 except asyncio.CancelledError:
                     raise
@@ -1320,12 +1589,35 @@ class FlagFileHandler(FileSystemEventHandler):
             except RuntimeError:
                 pass
 
+    def _requeue_deferred_observation(self, flag_path: Path, observed_at: float) -> None:
+        """Re-enqueue one coalesced observation that arrived during finalization."""
+        path_key = str(flag_path)
+        enqueued = False
+        with self._state_lock:
+            if self._closing:
+                return
+            if path_key in self._pending_paths:
+                self._pending_paths[path_key] = max(self._pending_paths[path_key], observed_at)
+                self._pending_paths.move_to_end(path_key)
+                enqueued = True
+            elif len(self._pending_paths) < self.limits.max_pending_events:
+                self._pending_paths[path_key] = observed_at
+                self._pending_paths.move_to_end(path_key)
+                enqueued = True
+        if enqueued:
+            self._schedule_wakeup()
+
     async def wait_idle(self, timeout: float = 5.0) -> None:
-        """Wait until all queued paths, pending submissions, and active tasks settle."""
+        """Wait until all queued paths, ingestion tasks, pending submissions, and active tasks settle."""
         deadline = time.monotonic() + timeout
         while True:
             with self._state_lock:
-                has_work = bool(self._pending_paths or self._pending_submissions or self._active_tasks)
+                has_work = bool(
+                    self._pending_paths
+                    or self._ingest_tasks
+                    or self._pending_submissions
+                    or self._active_tasks
+                )
             if not has_work and (self._idle_event is None or self._idle_event.is_set()):
                 return
             remaining = deadline - time.monotonic()
@@ -1357,6 +1649,15 @@ class FlagFileHandler(FileSystemEventHandler):
                         task.cancel()
                 await asyncio.gather(*active, return_exceptions=True)
 
+        with self._state_lock:
+            ingest = list(self._ingest_tasks)
+
+        for task in ingest:
+            if not task.done():
+                task.cancel()
+        if ingest:
+            await asyncio.gather(*ingest, return_exceptions=True)
+
         if self._worker_task is not None and not self._worker_task.done():
             self._worker_task.cancel()
             try:
@@ -1366,15 +1667,20 @@ class FlagFileHandler(FileSystemEventHandler):
 
         while True:
             with self._state_lock:
-                alive = [t for t in self._persist_threads if t.is_alive()]
-                self._persist_threads.intersection_update(alive)
-            if not alive:
+                alive_persist = [t for t in self._persist_threads if t.is_alive()]
+                self._persist_threads.intersection_update(alive_persist)
+                alive_read = [t for t in self._read_threads if t.is_alive()]
+                self._read_threads.intersection_update(alive_read)
+            alive_count = len(alive_persist) + len(alive_read)
+            if alive_count == 0:
                 break
             remaining = deadline - time.monotonic()
             if remaining <= 0.0:
                 logger.warning(
-                    "WatchDaemon: %d local persistence worker(s) still blocked in OS I/O after %.2fs shutdown budget.",
-                    len(alive),
+                    "WatchDaemon: %d daemon worker(s) (%d read, %d persistence) still blocked in OS I/O after %.2fs shutdown budget.",
+                    alive_count,
+                    len(alive_read),
+                    len(alive_persist),
                     eff_timeout,
                 )
                 break

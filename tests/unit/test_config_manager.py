@@ -211,3 +211,96 @@ def test_resolve_config_invalid_workspace_int_does_not_fall_back_to_env(
     # Explicit --env selection still works
     explicit = load_from_env(env_file)
     assert explicit.ctf_url == "https://event-b.example.invalid"
+
+
+@pytest.mark.unit
+def test_config_source_precedence_and_pr9_review3_findings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Reproduce and verify PR #9 Review #3 configuration findings:
+    - 4905335706: Missing explicit --env fails without falling back to exported CTF_URL.
+    - 4905335712: Blank CTF_URL= in explicit .env fails without falling back to exported CTF_URL.
+    - 4905335714: Incomplete workspace with valid ctf_url does not silently switch to .env Event B.
+    - 4905335715: JSON null in .ctf_config.json raises WorkspaceConfigError.
+    """
+    from src.config_manager import resolve_event_url
+
+    monkeypatch.setenv("CTF_URL", "https://exported.example.invalid")
+    monkeypatch.setenv("CTF_TOKEN", "ctfd_exported_tok")
+
+    # 1. 4905335706: Missing explicit --env
+    missing_env = tmp_path / "does_not_exist.env"
+    with pytest.raises(FileNotFoundError):
+        resolve_event_url(env_path=missing_env)
+    with pytest.raises(FileNotFoundError):
+        resolve_config(env_path=missing_env)
+
+    # 2. 4905335712: Explicit .env with blank CTF_URL=
+    blank_env = tmp_path / "blank_url.env"
+    blank_env.write_text("CTF_URL=\nCTF_TOKEN=ctfd_env_tok\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="must not be empty"):
+        resolve_event_url(env_path=blank_env)
+    with pytest.raises(ValueError, match="Configuration validation failed"):
+        resolve_config(env_path=blank_env)
+
+    # 3. 4905335714: Workspace has valid ctf_url (Event A) but missing ctf_token; .env has Event B
+    ws_incomplete = tmp_path / "incomplete_ws"
+    ws_incomplete.mkdir()
+    (ws_incomplete / ".ctf_config.json").write_text(
+        json.dumps({"ctf_url": "https://event-a.example.invalid", "ctf_name": "EventA"}),
+        encoding="utf-8",
+    )
+    (ws_incomplete / ".env").write_text(
+        "CTF_URL=https://event-b.example.invalid\nCTF_TOKEN=ctfd_b_tok\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(ws_incomplete)
+    assert resolve_event_url() == "https://event-a.example.invalid"
+    with pytest.raises(WorkspaceConfigError):
+        resolve_config()
+
+    # 4. 4905335715: Workspace JSON literal null or non-object raises WorkspaceConfigError
+    (ws_incomplete / ".ctf_config.json").write_text("null", encoding="utf-8")
+    with pytest.raises(WorkspaceConfigError, match="expected JSON object, got null"):
+        resolve_event_url()
+    with pytest.raises(WorkspaceConfigError, match="expected JSON object, got null"):
+        resolve_config()
+
+    (ws_incomplete / ".ctf_config.json").write_text("[]", encoding="utf-8")
+    with pytest.raises(WorkspaceConfigError, match="expected JSON object, got list"):
+        resolve_event_url()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("field", "bad_val"),
+    [
+        ("poll_interval", "4"),
+        ("poll_interval", "3601"),
+        ("poll_interval", "abc"),
+        ("api_timeout", "0"),
+        ("api_timeout", "121"),
+        ("max_retries", "-1"),
+        ("max_retries", "11"),
+        ("log_level", "TRACE"),
+        ("flag_format", "INVALID"),
+        ("flag_format", "{}"),
+        ("discord_webhook_url", "http://discord.com/api/webhooks/1/a"),
+        ("discord_include_flag", "maybe"),
+    ],
+)
+def test_config_validation_rejects_invalid_env_and_workspace_values(
+    tmp_path: Path,
+    field: str,
+    bad_val: str,
+) -> None:
+    env_key = field.upper()
+    env_file = tmp_path / "bad.env"
+    env_file.write_text(
+        f"CTF_URL=https://ctf.example.invalid\nCTF_TOKEN=ctfd_tok\n{env_key}={bad_val}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError):
+        load_from_env(env_file)

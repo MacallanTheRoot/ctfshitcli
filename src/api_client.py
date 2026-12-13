@@ -26,7 +26,7 @@ import re
 import time
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from typing import Any, Dict, List, Optional, Type, Union
+from typing import Any, Dict, List, Optional, Tuple, Type, Union
 
 import aiohttp
 
@@ -266,6 +266,8 @@ class CTFdAPIClient:
                 timeout=timeout,
                 connector=connector,
             )
+            if hasattr(self.session, "_retry_connection"):
+                self.session._retry_connection = False  # type: ignore[attr-defined]
             logger.debug("API client connected")
 
     async def disconnect(self) -> None:
@@ -472,6 +474,7 @@ class CTFdAPIClient:
         params: Optional[Dict[str, Any]] = None,
         *,
         max_bytes: Optional[int] = None,
+        operation_timeout: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
         Execute HTTP request with retry logic, bounded response reading, and error handling.
@@ -508,7 +511,13 @@ class CTFdAPIClient:
         headers = self._get_headers()
         can_retry = method_upper in _IDEMPOTENT_METHODS
         max_attempts = (1 + self.max_retries) if can_retry else 1
-        deadline = time.monotonic() + self.operation_timeout
+        effective_op_timeout = self.operation_timeout
+        if operation_timeout is not None:
+            effective_op_timeout = min(
+                effective_op_timeout,
+                _validate_positive_number(operation_timeout, "operation_timeout"),
+            )
+        deadline = time.monotonic() + effective_op_timeout
         effective_max_bytes = max_bytes if max_bytes is not None else self.max_response_bytes
 
         for attempt in range(max_attempts):
@@ -528,7 +537,10 @@ class CTFdAPIClient:
 
             retry_delay: Optional[float] = None
             parsed_result: Optional[Dict[str, Any]] = None
-            try:
+
+            async def _execute_attempt() -> Tuple[Optional[Dict[str, Any]], Optional[float]]:
+                local_retry_delay: Optional[float] = None
+                local_parsed: Optional[Dict[str, Any]] = None
                 async with session.request(
                     method_upper,
                     url,
@@ -556,7 +568,7 @@ class CTFdAPIClient:
                     if response.status == 429:
                         retry_after_hdr = response.headers.get("Retry-After")
                         if can_retry and attempt < max_attempts - 1:
-                            retry_delay = self._compute_rate_limit_delay(
+                            local_retry_delay = self._compute_rate_limit_delay(
                                 attempt,
                                 retry_after=retry_after_hdr,
                                 remaining_budget=deadline - time.monotonic(),
@@ -592,8 +604,8 @@ class CTFdAPIClient:
                                     attempt + 1,
                                     max_attempts,
                                 )
-                                retry_delay = jitter
-                        if retry_delay is None:
+                                local_retry_delay = jitter
+                        if local_retry_delay is None:
                             raise ServerError(
                                 f"Server error ({response.status}). "
                                 "CTFd platform may be temporarily unavailable.",
@@ -650,7 +662,14 @@ class CTFdAPIClient:
                                 f"Expected JSON object from CTFd API, got {type(parsed).__name__}."
                             )
 
-                        parsed_result = parsed
+                        local_parsed = parsed
+                return local_parsed, local_retry_delay
+
+            try:
+                parsed_result, retry_delay = await asyncio.wait_for(
+                    _execute_attempt(),
+                    timeout=attempt_total,
+                )
 
                 if parsed_result is not None:
                     if time.monotonic() > deadline:
@@ -751,19 +770,25 @@ class CTFdAPIClient:
         )
         return self._validate_dict_list(data, "/api/v1/challenges")
 
-    async def get_challenge(self, challenge_id: int) -> Dict[str, Any]:
+    async def get_challenge(
+        self,
+        challenge_id: int,
+        *,
+        operation_timeout: Optional[float] = None,
+    ) -> Dict[str, Any]:
         """
         Fetch a specific challenge by ID (full details including files).
 
         Args:
             challenge_id: Challenge ID.
+            operation_timeout: Optional per-call deadline cap in seconds.
 
         Returns:
             Challenge object with full details (description, files, hints, etc.)
         """
         logger.debug("Fetching challenge %s", challenge_id)
         endpoint = f"/api/v1/challenges/{challenge_id}"
-        response = await self._request("GET", endpoint)
+        response = await self._request("GET", endpoint, operation_timeout=operation_timeout)
         return self._extract_envelope_data(
             response, expected_type=dict, endpoint=endpoint
         )
@@ -791,7 +816,11 @@ class CTFdAPIClient:
     # ── Flag Submission ───────────────────────────────────────────────────────
 
     async def submit_flag(
-        self, challenge_id: int, flag: str
+        self,
+        challenge_id: int,
+        flag: str,
+        *,
+        operation_timeout: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
         Submit a flag for a specific challenge.
@@ -802,6 +831,7 @@ class CTFdAPIClient:
         Args:
             challenge_id: Challenge ID.
             flag:         Flag string to submit.
+            operation_timeout: Optional per-call deadline cap in seconds.
 
         Returns:
             Response dict. Key fields:
@@ -821,6 +851,7 @@ class CTFdAPIClient:
                 "challenge_id": challenge_id,
                 "submission": flag,
             },
+            operation_timeout=operation_timeout,
         )
         return response
 

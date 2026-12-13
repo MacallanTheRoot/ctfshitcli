@@ -22,7 +22,7 @@ import traceback
 import weakref
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Iterator, List, Optional, Tuple
+from typing import Any, Iterable, Iterator, List, Optional, Set, Tuple
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 try:
@@ -118,10 +118,18 @@ def redact_value(value: object, *, empty_placeholder: str = "<not set>") -> str:
     return REDACTED_PLACEHOLDER
 
 
-def strip_control_chars(text: str) -> str:
+def strip_control_chars(text: str, *, preserve_whitespace: bool = False) -> str:
     """Strip C0, DEL, and C1 terminal control characters from text."""
+    raw = str(text)
+    if preserve_whitespace:
+        raw = raw.replace("\r\n", "\n")
+        return "".join(
+            ch
+            for ch in raw
+            if ch in ("\n", "\t") or not (ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F)
+        )
     return "".join(
-        ch for ch in str(text) if not (ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F)
+        ch for ch in raw if not (ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F)
     )
 
 
@@ -309,8 +317,11 @@ def directory_write_lock(
     resolved_dir = Path(directory).resolve()
     ref = _get_dir_thread_lock(resolved_dir)
     deadline: Optional[float] = None
+    allow_zero_probe = False
     if timeout is not None:
-        deadline = time.monotonic() + max(0.0, float(timeout))
+        timeout_val = max(0.0, float(timeout))
+        deadline = time.monotonic() + timeout_val
+        allow_zero_probe = timeout_val == 0.0
         if not ref.lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
             raise TimeoutError(f"Timed out acquiring directory thread lock for {resolved_dir}")
     else:
@@ -340,13 +351,13 @@ def directory_write_lock(
                         if exc.errno not in (errno.ENOSYS, errno.EOPNOTSUPP, errno.ENOTSUP, errno.EINVAL):
                             raise
                 else:
-                    first_attempt = True
                     while True:
-                        if not first_attempt and time.monotonic() >= deadline:
+                        if allow_zero_probe:
+                            allow_zero_probe = False
+                        elif time.monotonic() >= deadline:
                             raise TimeoutError(
                                 f"Timed out acquiring directory flock for {resolved_dir}"
                             )
-                        first_attempt = False
                         try:
                             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                             flock_acquired = True
@@ -536,6 +547,55 @@ def _open_temp_file_path(parent: Path, filename: str) -> Tuple[int, Path]:
     raise last_exc
 
 
+def _preflight_bounded_json(
+    data: Any,
+    *,
+    max_bytes: int,
+    ensure_ascii: bool,
+    label: object,
+) -> None:
+    """Reject oversized individual scalars/keys iteratively before `JSONEncoder.iterencode` allocates them."""
+    stack: List[Any] = [data]
+    visited = 0
+    seen_containers: Set[int] = set()
+    visit_limit = max(max_bytes, 65_536)
+    while stack:
+        node = stack.pop()
+        visited += 1
+        if visited > visit_limit:
+            raise ValueError(f"JSON payload exceeds size limit ({max_bytes} bytes): {label}")
+        if isinstance(node, str):
+            if len(node) + 2 > max_bytes:
+                raise ValueError(f"JSON payload exceeds size limit ({max_bytes} bytes): {label}")
+            scalar_bytes = 0
+            for i in range(0, len(node), 4096):
+                chunk = node[i : i + 4096]
+                if ensure_ascii:
+                    scalar_bytes += len(chunk.encode("ascii", errors="backslashreplace"))
+                else:
+                    scalar_bytes += len(chunk.encode("utf-8"))
+                if scalar_bytes + 2 > max_bytes:
+                    raise ValueError(f"JSON payload exceeds size limit ({max_bytes} bytes): {label}")
+        elif isinstance(node, int) and not isinstance(node, bool):
+            # Decimal representation of a non-bool integer uses at least ~0.301 * bit_length digits.
+            if node.bit_length() > max_bytes * 4:
+                raise ValueError(f"JSON payload exceeds size limit ({max_bytes} bytes): {label}")
+        elif isinstance(node, dict):
+            obj_id = id(node)
+            if obj_id in seen_containers:
+                raise ValueError(f"Circular reference in JSON payload: {label}")
+            seen_containers.add(obj_id)
+            for k, v in node.items():
+                stack.append(v)
+                stack.append(str(k) if not isinstance(k, str) else k)
+        elif isinstance(node, (list, tuple)):
+            obj_id = id(node)
+            if obj_id in seen_containers:
+                raise ValueError(f"Circular reference in JSON payload: {label}")
+            seen_containers.add(obj_id)
+            stack.extend(node)
+
+
 def encode_bounded_json(
     data: Any,
     *,
@@ -547,11 +607,13 @@ def encode_bounded_json(
     """
     Incrementally encode `data` as JSON, stopping as soon as UTF-8 output exceeds `max_bytes`.
 
-    Avoids allocating a complete oversized JSON string before checking the byte budget
+    Avoids allocating a complete oversized JSON string or scalar before checking the byte budget
     and translates excessive nesting (`RecursionError`) into `ValueError`.
     """
     if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
         raise ValueError(f"max_bytes must be a positive integer, got {max_bytes!r}")
+
+    _preflight_bounded_json(data, max_bytes=max_bytes, ensure_ascii=ensure_ascii, label=label)
 
     encoder = json.JSONEncoder(indent=indent, ensure_ascii=ensure_ascii)
     chunks: List[str] = []

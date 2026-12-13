@@ -9,8 +9,22 @@ import logging
 import os
 import stat
 from pathlib import Path
+from typing import Optional
 
-from src.security import write_text_file_atomic, write_text_file_exclusive
+from src.security import _get_process_umask, write_text_file_atomic, write_text_file_exclusive
+
+
+def sanitize_tar_member_mode(member_mode: int, *, umask: Optional[int] = None) -> int:
+    """
+    Compute a safe POSIX file mode from a TAR member's mode bits.
+
+    Preserves legitimate owner/group/other read and execute bits (`0o755`)
+    masked by process umask while stripping setuid (`0o4000`), setgid (`0o2000`),
+    sticky (`0o1000`), and group/other write (`0o022`) bits.
+    """
+    effective_umask = _get_process_umask() if umask is None else (umask & 0o777)
+    base = (int(member_mode) & 0o755) | 0o600
+    return (base & ~effective_umask) | 0o600 if (base & 0o600) else (base & ~effective_umask)
 
 logger = logging.getLogger(__name__)
 
@@ -1656,9 +1670,13 @@ def _safe_dest_path(base_dir: Path, member_name: str) -> Path:
     return dest
 
 
-def _safe_extract_zip(zf: zipfile.ZipFile, base_dir: Path) -> list:
+def _safe_extract_zip(zf: zipfile.ZipFile, base_dir: Path, *, max_members: int = 1000, max_bytes: int = 256 * 1024 * 1024) -> list:
     extracted = []
-    for info in zf.infolist():
+    total_bytes = 0
+    infos = zf.infolist()
+    if len(infos) > max_members:
+        raise ValueError(f"Archive exceeds member limit ({len(infos)} > {max_members})")
+    for info in infos:
         mode = info.external_attr >> 16
         if mode and (mode & 0o170000) == 0o120000:
             raise ValueError(f"Refusing symlink in archive: {info.filename!r}")
@@ -1666,16 +1684,41 @@ def _safe_extract_zip(zf: zipfile.ZipFile, base_dir: Path) -> list:
         if info.is_dir():
             dest.mkdir(parents=True, exist_ok=True)
             continue
+        if os.path.lexists(dest):
+            raise FileExistsError(f"Refusing to overwrite existing destination file: {dest}")
         dest.parent.mkdir(parents=True, exist_ok=True)
         with zf.open(info, "r") as src, open(dest, "wb") as dst:
-            shutil.copyfileobj(src, dst)
+            while True:
+                chunk = src.read(65536)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > max_bytes:
+                    raise ValueError(f"Extracted archive exceeds byte limit ({max_bytes})")
+                dst.write(chunk)
         extracted.append(info.filename)
     return extracted
 
 
-def _safe_extract_tar(tf: tarfile.TarFile, base_dir: Path) -> list:
+def _safe_chmod_tar_dest(dest: Path, member_mode: int) -> None:
+    if os.name == "posix" and (member_mode & 0o111):
+        current_umask = os.umask(0o077)
+        os.umask(current_umask)
+        safe_mode = (((member_mode & 0o755) | 0o600) & ~current_umask) | 0o600
+        os.chmod(dest, safe_mode)
+
+
+def _safe_extract_tar(tf: tarfile.TarFile, base_dir: Path, *, max_members: int = 1000, max_bytes: int = 256 * 1024 * 1024) -> list:
     extracted = []
-    for member in tf.getmembers():
+    total_bytes = 0
+    count = 0
+    while True:
+        member = tf.next()
+        if member is None:
+            break
+        count += 1
+        if count > max_members:
+            raise ValueError(f"Archive exceeds member limit ({max_members})")
         if member.issym() or member.islnk() or member.isdev() or member.isfifo():
             raise ValueError(f"Refusing special member in archive: {member.name!r}")
         dest = _safe_dest_path(base_dir, member.name)
@@ -1684,12 +1727,22 @@ def _safe_extract_tar(tf: tarfile.TarFile, base_dir: Path) -> list:
             continue
         if not member.isreg():
             continue
+        if os.path.lexists(dest):
+            raise FileExistsError(f"Refusing to overwrite existing destination file: {dest}")
         dest.parent.mkdir(parents=True, exist_ok=True)
         src = tf.extractfile(member)
         if src is None:
             continue
         with src, open(dest, "wb") as dst:
-            shutil.copyfileobj(src, dst)
+            while True:
+                chunk = src.read(65536)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > max_bytes:
+                    raise ValueError(f"Extracted archive exceeds byte limit ({max_bytes})")
+                dst.write(chunk)
+        _safe_chmod_tar_dest(dest, member.mode)
         extracted.append(member.name)
     return extracted
 
@@ -1934,6 +1987,12 @@ def generate_script(script_name: str, dest_dir: Path, *, force: bool = False) ->
         raise ValueError(f"Script '{script_name}' not found.")
 
     dest_dir = Path(dest_dir)
+    if os.path.lexists(dest_dir):
+        st_dir = os.lstat(dest_dir)
+        if stat.S_ISLNK(st_dir.st_mode) or not stat.S_ISDIR(st_dir.st_mode):
+            raise ValueError(f"Refusing unsafe non-directory destination: {dest_dir}")
+    else:
+        dest_dir.mkdir(parents=True, exist_ok=True)
     file_path = dest_dir / f"{script_name}.py"
 
     if os.path.lexists(file_path):

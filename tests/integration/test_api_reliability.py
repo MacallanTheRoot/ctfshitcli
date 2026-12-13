@@ -413,3 +413,69 @@ async def test_non_idempotent_post_never_follows_redirects_or_retries_on_errors(
     async with CTFdAPIClient(f"http://127.0.0.1:{closed_port}", "ctfd_synthetic", max_retries=3) as client:
         with pytest.raises(AmbiguousRequestError):
             await client.submit_flag(1, "flag{secret}")
+
+
+@pytest.mark.integration
+async def test_api_disconnect_before_headers_single_retry_budget_owner() -> None:
+    """PR #8 4900135131: aiohttp internal retry is disabled so CTFdAPIClient owns 1 + max_retries."""
+    conn_count = 0
+
+    async def _drop_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal conn_count
+        conn_count += 1
+        await reader.read(1024)
+        writer.close()
+        await writer.wait_closed()
+
+    server = await asyncio.start_server(_drop_conn, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+        async with CTFdAPIClient(base_url, "ctfd_tok", max_retries=0) as c0:
+            with pytest.raises(AmbiguousRequestError):
+                await c0.get_challenges()
+        assert conn_count == 1
+
+        conn_count = 0
+        async with CTFdAPIClient(base_url, "ctfd_tok", max_retries=1) as c1:
+            with pytest.raises(AmbiguousRequestError):
+                await c1.get_challenges()
+        assert conn_count == 2
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+@pytest.mark.integration
+async def test_api_unrounded_deadline_enforced_through_eof() -> None:
+    """PR #8 4900135125: Operation deadline applies through body EOF and cleanup."""
+    async def _slow_eof(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        await reader.read(1024)
+        writer.write(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n"
+            b"10\r\n{\"success\":true}\r\n"
+        )
+        await writer.drain()
+        await asyncio.sleep(0.35)
+        try:
+            writer.write(b"0\r\n\r\n")
+            await writer.drain()
+        except OSError:
+            pass
+        writer.close()
+
+    server = await asyncio.start_server(_slow_eof, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        async with CTFdAPIClient(
+            f"http://127.0.0.1:{port}",
+            "ctfd_tok",
+            timeout=1.0,
+            operation_timeout=0.08,
+            max_retries=0,
+        ) as client:
+            with pytest.raises(AmbiguousRequestError):
+                await client.get_challenges()
+    finally:
+        server.close()
+        await server.wait_closed()

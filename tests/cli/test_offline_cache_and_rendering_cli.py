@@ -213,8 +213,8 @@ def test_offline_list_malformed_url_handling(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
-    Malformed URL candidates must fall back to valid candidates or fail with a configuration
-    error rather than silently disabling event identity checks (4903462299).
+    Malformed workspace URL must fail closed with Configuration Error rather than
+    silently falling back to a different event in .env or disabling identity checks (T3.7).
     """
     ws = tmp_path / "bad_url_ws"
     ws.mkdir()
@@ -231,12 +231,12 @@ def test_offline_list_malformed_url_handling(
     monkeypatch.delenv("CTF_URL", raising=False)
     monkeypatch.chdir(ws)
 
-    # 1. Malformed workspace URL falls back to valid .env (event B) and rejects event A cache
-    res_fallback = cli_runner.invoke(cli, ["list", "--offline"])
-    assert res_fallback.exit_code == 1
-    assert "Offline Cache Error" in strip_ansi(res_fallback.output)
+    # 1. Malformed workspace URL must NOT silently switch to .env Event B
+    res_bad_ws = cli_runner.invoke(cli, ["list", "--offline"])
+    assert res_bad_ws.exit_code == 1
+    assert "Configuration Error" in strip_ansi(res_bad_ws.output)
 
-    # 2. Malformed workspace URL with NO valid fallback reports Configuration Error
+    # 2. Malformed workspace URL with no .env also reports Configuration Error
     (ws / ".env").unlink()
     res_bad_only = cli_runner.invoke(cli, ["list", "--offline"])
     assert res_bad_only.exit_code == 1

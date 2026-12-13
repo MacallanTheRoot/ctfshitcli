@@ -31,9 +31,9 @@ from src.security import REDACTED_PLACEHOLDER, redact_value, sanitize_url, strip
 console = Console(highlight=False)
 
 
-def _safe_markup_text(value: object) -> str:
+def _safe_markup_text(value: object, *, preserve_newlines: bool = False) -> str:
     """Strip terminal control characters and escape Rich markup tags in untrusted text."""
-    return escape(strip_control_chars(str(value)))
+    return escape(strip_control_chars(str(value), preserve_whitespace=preserve_newlines))
 
 
 # ─── Challenges ───────────────────────────────────────────────────────────────
@@ -227,7 +227,7 @@ def render_flag_result(
         icon, title, style = "⚠", "[yellow]Submission Error[/yellow]", "yellow"
 
     safe_name = _safe_markup_text(challenge_name)
-    safe_message = _safe_markup_text(message)
+    safe_message = _safe_markup_text(message, preserve_newlines=True)
     content = (
         f"[bold]Challenge:[/bold] [cyan]#{challenge_id}[/cyan] — {safe_name}\n"
         f"[bold]Result:[/bold]    {safe_message}"
@@ -252,7 +252,7 @@ def render_error(message: str, details: Optional[str] = None) -> None:
     """Render an error panel."""
     content = f"[bold white]{_safe_markup_text(message)}[/bold white]"
     if details:
-        content += f"\n[dim]{_safe_markup_text(details)}[/dim]"
+        content += f"\n[dim]{_safe_markup_text(details, preserve_newlines=True)}[/dim]"
     console.print(
         Panel(content, title="[bold red]✗  Error[/bold red]", style="red",
               expand=False, padding=(0, 2))
@@ -263,7 +263,7 @@ def render_success(message: str, details: Optional[str] = None) -> None:
     """Render a success panel."""
     content = f"[bold white]{_safe_markup_text(message)}[/bold white]"
     if details:
-        content += f"\n[dim]{_safe_markup_text(details)}[/dim]"
+        content += f"\n[dim]{_safe_markup_text(details, preserve_newlines=True)}[/dim]"
     console.print(
         Panel(content, title="[bold green]✔  Success[/bold green]", style="green",
               expand=False, padding=(0, 2))
@@ -274,7 +274,7 @@ def render_info(message: str, details: Optional[str] = None) -> None:
     """Render an info panel."""
     content = f"[bold white]{_safe_markup_text(message)}[/bold white]"
     if details:
-        content += f"\n[dim]{_safe_markup_text(details)}[/dim]"
+        content += f"\n[dim]{_safe_markup_text(details, preserve_newlines=True)}[/dim]"
     console.print(
         Panel(content, title="[bold blue]ℹ  Info[/bold blue]", style="blue",
               expand=False, padding=(0, 2))
@@ -285,7 +285,7 @@ def render_warning(message: str, details: Optional[str] = None) -> None:
     """Render a warning panel."""
     content = f"[bold white]{_safe_markup_text(message)}[/bold white]"
     if details:
-        content += f"\n[dim]{_safe_markup_text(details)}[/dim]"
+        content += f"\n[dim]{_safe_markup_text(details, preserve_newlines=True)}[/dim]"
     console.print(
         Panel(content, title="[bold yellow]⚠  Warning[/bold yellow]", style="yellow",
               expand=False, padding=(0, 2))

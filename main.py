@@ -87,7 +87,7 @@ from src.workspace_manager import (
     init_workspace,
     update_workspace_config,
 )
-from src.writeup_exporter import export_writeups
+from src.writeup_exporter import export_writeups_detailed
 
 # ── Logging ───────────────────────────────────────────────────────────────────
 
@@ -180,7 +180,6 @@ def cli(ctx: click.Context, env: Optional[Path], log_level: str) -> None:
     ctx.obj["env"] = env
     ctx.obj["log_level"] = log_level
     if ctx.invoked_subcommand is None:
-        _print_banner()
         console.print(ctx.get_help())
 
 
@@ -342,7 +341,7 @@ def cmd_list(ctx, category, flat, no_cache, offline):
 
         try:
             expected_origin = _resolve_offline_expected_origin(ctx.obj, root)
-        except ValueError as e:
+        except (FileNotFoundError, ValueError) as e:
             render_error("Configuration Error", str(e))
             sys.exit(1)
         inspection = inspect_cache(root, expected_origin=expected_origin)
@@ -949,8 +948,7 @@ def cmd_config(ctx):
             return 0
         render_error(
             "Invalid Token",
-            "Token is invalid or expired.\n"
-            "[dim]Update it with:[/dim] [bold cyan]ctf set token <new_token>[/bold cyan]"
+            "Token is invalid or expired.\nUpdate it with: ctf set token --prompt",
         )
         return 1
 
@@ -1073,6 +1071,20 @@ def cmd_set(ctx, key, value, prompt):
         f"\n[bold green]✔[/bold green]  [bold]{canonical}[/bold] "
         f"updated → [cyan]{display}[/cyan]\n"
     )
+    if canonical == "ctf_url":
+        ws_root = find_workspace_root()
+        if ws_root is not None:
+            try:
+                new_origin = canonical_event_origin(str(written))
+                insp = inspect_cache(ws_root, expected_origin=new_origin)
+                if insp.status == "identity_mismatch":
+                    render_warning(
+                        "Offline Cache Mismatch",
+                        "Existing ctf_cache.db belongs to a different event origin and will not be reused for this URL. "
+                        "Run 'ctf sync --offline' if you intend to replace it for the new event.",
+                    )
+            except ValueError:
+                pass
     console.print(
         "[dim]Run [bold]ctf config[/bold] to verify, "
         "or [bold]ctf list[/bold] to test the connection.[/dim]\n"
@@ -1237,11 +1249,17 @@ def cmd_export_writeups(out):
         render_error("No Workspace", "Run 'ctf init' first.")
         sys.exit(1)
 
-    success, count, stats = export_writeups(root, Path(out))
-    if success:
-        console.print(f"\n[green]✔ Writeups exported: {count} challenges[/green]")
+    result = export_writeups_detailed(root, Path(out))
+    for warn in result.warnings[:5]:
+        render_warning("Export Warning", warn)
+    if result.success:
+        console.print(f"\n[green]✔ Writeups exported: {result.exported_count} challenges[/green]")
+        sys.exit(0)
+    if result.status == "no_solved":
+        render_info("No Solved Challenges", result.error or "No solved challenges found to export.")
     else:
-        sys.exit(1)
+        render_error("Export Failed", result.error or "Writeup export failed.")
+    sys.exit(1)
 
 
 @cli.command("watch")
@@ -1379,29 +1397,27 @@ def cmd_script_list():
 def cmd_script_generate(script_name, out, force):
     """Generate a specific CTF solution script in the current directory."""
     from src.script_manager import generate_script
-    
+
     dest = (out or Path.cwd())
-    dest.mkdir(parents=True, exist_ok=True)
-    
     try:
         file_path = generate_script(script_name, dest, force=force)
         render_success("Script Generated", f"Saved to {file_path}")
-        return 0
+        sys.exit(0)
     except FileExistsError as e:
         render_error("File Exists", str(e))
-        return 1
+        sys.exit(1)
     except ValueError as e:
         render_error("Generation Failed", str(e))
         # Provide helpful hint
         from src.script_manager import get_available_scripts
         available = []
         for cat_scripts in get_available_scripts().values():
-             available.extend(cat_scripts.keys())
+            available.extend(cat_scripts.keys())
         console.print(f"[dim]Available scripts: {', '.join(available)}[/dim]")
-        return 1
+        sys.exit(1)
     except Exception as e:
         render_error("Error", f"Failed to generate script: {e}")
-        return 1
+        sys.exit(1)
 
 
 @cli.group("ai")
@@ -1432,7 +1448,10 @@ def cmd_ai_analyze(ctx, dry_run, yes):
         except WorkspaceConfigError as e:
             render_error("Configuration Invalid", str(e))
             sys.exit(1)
-        except (FileNotFoundError, ValueError):
+        except (FileNotFoundError, ValueError) as e:
+            if env_path is not None:
+                render_error("Configuration Invalid", str(e))
+                sys.exit(1)
             config = None
     else:
         config = _load_config(ctx.obj)

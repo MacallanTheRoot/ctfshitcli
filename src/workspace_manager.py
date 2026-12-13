@@ -431,6 +431,17 @@ def init_workspace(
     if not ctf_url:
         raise ValueError("CTF URL must not be empty.")
 
+    from src.config_manager import (
+        validate_ctf_name_value,
+        validate_ctf_token_value,
+        validate_ctf_url_value,
+    )
+
+    ctf_url_clean = validate_ctf_url_value(ctf_url)
+    ctf_url = ctf_url.strip().rstrip("/") or ctf_url_clean
+    ctf_token = validate_ctf_token_value(ctf_token)
+    ctf_name = validate_ctf_name_value(ctf_name)
+
     if os.path.lexists(flags_csv):
         st_flags = os.lstat(flags_csv)
         if stat.S_ISLNK(st_flags.st_mode) or not stat.S_ISREG(st_flags.st_mode):
@@ -916,6 +927,7 @@ CONFIG_KEY_ALIASES: dict = {
     "log_level":     "log_level",
     "discord":       "discord_webhook_url",
     "discord_webhook_url": "discord_webhook_url",
+    "discord_include_flag": "discord_include_flag",
     "llm":           "llm_api_key",
     "llm_api_key":   "llm_api_key",
     "flag_format":   "flag_format",
@@ -923,6 +935,46 @@ CONFIG_KEY_ALIASES: dict = {
 
 # Fields that should be cast to int before writing
 _INT_FIELDS = {"api_timeout", "max_retries", "poll_interval"}
+
+
+def _validate_and_coerce_workspace_setting(canonical: str, value: object) -> object:
+    """Validate and coerce a workspace configuration setting before persisting."""
+    from src.config_manager import (
+        validate_config_int_value,
+        validate_ctf_name_value,
+        validate_ctf_token_value,
+        validate_ctf_url_value,
+        validate_discord_include_flag_value,
+        validate_discord_webhook_value,
+        validate_flag_format_value,
+        validate_llm_api_key_value,
+        validate_log_level_value,
+    )
+
+    if canonical == "ctf_url":
+        validate_ctf_url_value(value)
+        return str(value).strip()
+    if canonical == "ctf_token":
+        return validate_ctf_token_value(value)
+    if canonical == "ctf_name":
+        return validate_ctf_name_value(value)
+    if canonical == "api_timeout":
+        return validate_config_int_value(value, "api_timeout", min_value=1, max_value=120)
+    if canonical == "max_retries":
+        return validate_config_int_value(value, "max_retries", min_value=0, max_value=10)
+    if canonical == "poll_interval":
+        return validate_config_int_value(value, "poll_interval", min_value=5, max_value=3600)
+    if canonical == "log_level":
+        return validate_log_level_value(value)
+    if canonical == "discord_webhook_url":
+        return validate_discord_webhook_value(value)
+    if canonical == "discord_include_flag":
+        return validate_discord_include_flag_value(value)
+    if canonical == "llm_api_key":
+        return validate_llm_api_key_value(value)
+    if canonical == "flag_format":
+        return validate_flag_format_value(value)
+    return str(value).strip()
 
 
 def update_workspace_config(
@@ -956,16 +1008,8 @@ def update_workspace_config(
             f"Valid keys: {', '.join(valid)}"
         )
 
-    # Coerce type
-    if canonical in _INT_FIELDS:
-        try:
-            coerced = int(value)
-        except ValueError:
-            raise ValueError(
-                f"Key '{canonical}' requires an integer value, got: {value!r}"
-            )
-    else:
-        coerced = str(value).strip()
+    # Coerce and validate before touching workspace files
+    coerced = _validate_and_coerce_workspace_setting(canonical, value)
 
     # Locate workspace
     root = workspace_root or find_workspace_root()
@@ -978,7 +1022,7 @@ def update_workspace_config(
     if not os.path.lexists(config_path):
         raise FileNotFoundError(f"{WORKSPACE_CONFIG_FILENAME} not found at {root}")
 
-    # Read → patch → write (rejects symlinks/non-regular files, enforces 0o600)
+    # Read → validate → patch → write (rejects symlinks/non-regular files, enforces 0o600)
     with directory_write_lock(root):
         try:
             data = read_safe_json_file(config_path, max_bytes=MAX_CONFIG_JSON_BYTES)
@@ -989,6 +1033,38 @@ def update_workspace_config(
 
         old_value = data.get(canonical, "<not set>")
         data[canonical] = coerced
+
+        from src.config_manager import (
+            _parse_config_int,
+            validate_ctf_name_value,
+            validate_ctf_token_value,
+            validate_ctf_url_value,
+            validate_discord_include_flag_value,
+            validate_discord_webhook_value,
+            validate_flag_format_value,
+            validate_llm_api_key_value,
+            validate_log_level_value,
+        )
+
+        if "ctf_url" in data:
+            validate_ctf_url_value(data["ctf_url"])
+        if "ctf_token" in data:
+            validate_ctf_token_value(data["ctf_token"])
+        if "ctf_name" in data:
+            validate_ctf_name_value(data["ctf_name"])
+        _parse_config_int(data, "poll_interval", 30, min_value=5, max_value=3600)
+        _parse_config_int(data, "api_timeout", 15, min_value=1, max_value=120)
+        _parse_config_int(data, "max_retries", 3, min_value=0, max_value=10)
+        if "log_level" in data:
+            validate_log_level_value(data["log_level"])
+        if "discord_webhook_url" in data:
+            validate_discord_webhook_value(data["discord_webhook_url"])
+        if data.get("discord_include_flag") is not None:
+            validate_discord_include_flag_value(data["discord_include_flag"])
+        if "llm_api_key" in data:
+            validate_llm_api_key_value(data["llm_api_key"])
+        if "flag_format" in data:
+            validate_flag_format_value(data["flag_format"])
 
         write_secure_json_file(config_path, data, mode=0o600, max_bytes=MAX_CONFIG_JSON_BYTES)
 

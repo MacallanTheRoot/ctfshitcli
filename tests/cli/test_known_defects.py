@@ -103,33 +103,13 @@ async def test_def004_api_client_max_retries_zero_executes_initial_request(
     assert len(mock_ctfd_server.requests) == 1
 
 
-@pytest.mark.known_defect
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "DEF-005: cmd_script_generate returns 1 from Click callback instead of raising sys.exit(1), "
-        "causing Click to exit 0 on unknown script names. "
-        "Intended: exit non-zero (1) on unknown script. "
-        "Remediation: Phase 3. Removal: unmark xfail when cmd_script_generate exits non-zero."
-    ),
-)
+@pytest.mark.cli
 def test_def005_script_generate_unknown_exits_nonzero(cli_runner: CliRunner) -> None:
     res = cli_runner.invoke(cli, ["script", "generate", "nonexistent_script_name"])
     assert res.exit_code != 0
 
 
-@pytest.mark.known_defect
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "DEF-006: Invoking root `ctf` with no subcommand prints the banner twice "
-        "(once in cli() and once inside CSCGroup.get_help()). "
-        "Intended: print banner exactly once. "
-        "Remediation: Phase 3. Removal: unmark xfail when duplicate banner call is removed."
-    ),
-)
+@pytest.mark.cli
 def test_def006_root_no_args_prints_single_banner(cli_runner: CliRunner) -> None:
     res = cli_runner.invoke(cli, [])
     assert res.exit_code == 0

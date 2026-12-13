@@ -41,6 +41,10 @@ from src.ui_renderer import (
 logger = logging.getLogger(__name__)
 
 
+class _BulkDeadlineExpiredBeforePost(Exception):
+    """Internal signal that bulk duration budget expired before issuing POST."""
+
+
 @dataclass(frozen=True)
 class BulkSubmissionLimits:
     """Finite resource boundaries enforced for bulk CSV flag submissions."""
@@ -353,6 +357,7 @@ class FlagSubmitter:
             api_client: Initialized CTFdAPIClient instance.
         """
         self.api_client = api_client
+        self._active_bulk_deadline: Optional[float] = None
 
     async def submit_single_flag(
         self, challenge_id: int, flag: str
@@ -404,18 +409,37 @@ class FlagSubmitter:
 
         try:
             # Fetch challenge name (best-effort — don't fail submission if it errors)
+            bulk_deadline = self._active_bulk_deadline
             try:
-                challenge_info = await self.api_client.get_challenge(challenge_id)
-                raw_name = challenge_info.get("name")
-                if isinstance(raw_name, str) and raw_name.strip():
-                    challenge_name = raw_name.strip()
+                lookup_timeout = (bulk_deadline - time.monotonic()) if bulk_deadline is not None else None
+                if lookup_timeout is None or lookup_timeout > 0.0:
+                    try:
+                        challenge_info = await self.api_client.get_challenge(
+                            challenge_id, operation_timeout=lookup_timeout
+                        )
+                    except TypeError:
+                        challenge_info = await self.api_client.get_challenge(challenge_id)
+                    raw_name = challenge_info.get("name")
+                    if isinstance(raw_name, str) and raw_name.strip():
+                        challenge_name = raw_name.strip()
             except APIError:
                 pass
+
+            post_timeout: Optional[float] = None
+            if bulk_deadline is not None:
+                post_timeout = bulk_deadline - time.monotonic()
+                if post_timeout <= 0.0:
+                    raise _BulkDeadlineExpiredBeforePost()
 
             sensitive = [
                 s for s in (flag, getattr(self.api_client, "api_token", "")) if isinstance(s, str) and s
             ]
-            response = await self.api_client.submit_flag(challenge_id, flag)
+            try:
+                response = await self.api_client.submit_flag(
+                    challenge_id, flag, operation_timeout=post_timeout
+                )
+            except TypeError:
+                response = await self.api_client.submit_flag(challenge_id, flag)
             normalized = normalize_submission_response(response, sensitive_values=sensitive)
             logger.info(
                 "Flag submission for #%s: outcome=%s raw_status=%r",
@@ -496,7 +520,9 @@ class FlagSubmitter:
             "ambiguous": 0,
             "unprocessed": 0,
             "invalid_rows": invalid_rows,
-            # Backward-compatible aliases
+            # Convenience aliases for the canonical `correct`, `incorrect`, and `unprocessed`
+            # buckets (distinct from pre-3.0 conflated counts where errors/already_solved
+            # were folded into `failed`/`skipped`).
             "successful": 0,
             "failed": 0,
             "skipped": 0,
@@ -525,7 +551,19 @@ class FlagSubmitter:
                     if time.monotonic() >= deadline:
                         break
 
-                result = await self.submit_single_flag(challenge_id, flag)
+                prev_deadline = self._active_bulk_deadline
+                self._active_bulk_deadline = deadline
+                try:
+                    result = await self.submit_single_flag(challenge_id, flag)
+                except _BulkDeadlineExpiredBeforePost:
+                    logger.warning(
+                        "Bulk submission duration limit (%.1fs) reached before POST; leaving %d record(s) unprocessed",
+                        active_limits.max_duration_seconds,
+                        len(flaglist) - len(results),
+                    )
+                    break
+                finally:
+                    self._active_bulk_deadline = prev_deadline
                 results.append(result)
                 summary["submitted"] += 1
 
