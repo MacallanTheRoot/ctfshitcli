@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Tuple
+from typing import Set, Tuple
 
 import click
 
@@ -42,10 +42,14 @@ TOP_LEVEL_COMMANDS: Tuple[click.Command, ...] = (
 
 def register_commands(root_cli: click.Group) -> None:
     """Register all top-level CLI commands and subgroups exactly once on root_cli."""
+    seen_names: Set[str] = set()
     for command in TOP_LEVEL_COMMANDS:
         name = command.name
         if not name:
             raise ValueError(f"CLI command {command!r} is missing a registered name.")
-        if name in root_cli.commands:
+        if name in root_cli.commands or name in seen_names:
             raise ValueError(f"Duplicate CLI command registration attempted for {name!r}.")
+        seen_names.add(name)
+
+    for command in TOP_LEVEL_COMMANDS:
         root_cli.add_command(command)

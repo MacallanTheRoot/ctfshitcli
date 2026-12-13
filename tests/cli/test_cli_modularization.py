@@ -90,9 +90,15 @@ def test_all_18_commands_and_6_subcommands_registered_with_module_ownership() ->
 
 @pytest.mark.cli
 def test_register_commands_rejects_duplicate_registration() -> None:
-    """register_commands() fails closed when a command is already registered."""
+    """register_commands() validates all names atomically before mutating root_cli."""
     with pytest.raises(ValueError, match="Duplicate CLI command registration"):
         register_commands(cli)
+
+    fresh_group = click.Group()
+    fresh_group.add_command(click.Command("ai"))
+    with pytest.raises(ValueError, match="Duplicate CLI command registration"):
+        register_commands(fresh_group)
+    assert list(fresh_group.commands.keys()) == ["ai"]
 
 
 @pytest.mark.cli
@@ -111,7 +117,8 @@ def test_command_modules_import_without_cli_root_or_cwd_side_effects(tmp_path: P
         "import importlib, sys; "
         f"mods = {modules!r}; "
         "[importlib.import_module(m) for m in mods]; "
-        "assert 'ctfshitcli.cli' not in sys.modules, 'circular or eager import of ctfshitcli.cli'"
+        "sys.exit('circular or eager import of ctfshitcli.cli') "
+        "if 'ctfshitcli.cli' in sys.modules else None"
     )
     proc = subprocess.run(
         [sys.executable, "-c", probe],
