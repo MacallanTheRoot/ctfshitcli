@@ -21,13 +21,13 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from click.testing import CliRunner
 
-from main import cli
-from src.api_client import CTFdAPIClient, ResponseValidationError
-from src.config_manager import resolve_config
-from src.offline_cache import OfflineCache
-from src.submission_history import log_attempt
-from src.watch_daemon import FlagFileHandler
-from src.workspace_manager import add_challenge, update_challenge_meta
+from ctfshitcli.api_client import CTFdAPIClient, ResponseValidationError
+from ctfshitcli.cli import cli
+from ctfshitcli.config_manager import resolve_config
+from ctfshitcli.offline_cache import OfflineCache
+from ctfshitcli.submission_history import log_attempt
+from ctfshitcli.watch_daemon import FlagFileHandler
+from ctfshitcli.workspace_manager import add_challenge, update_challenge_meta
 from tests.fixtures.helpers import strip_ansi
 from tests.fixtures.mock_ctfd_server import MockCTFdServer
 

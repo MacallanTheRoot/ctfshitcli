@@ -23,7 +23,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from src.security import (
+from ctfshitcli.security import (
     ensure_contained_path,
     read_safe_json_at_fd,
     read_safe_json_file,

@@ -13,8 +13,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from src.config_manager import resolve_config
-from src.security import (
+from ctfshitcli.config_manager import resolve_config
+from ctfshitcli.security import (
     directory_write_lock,
     read_safe_json_at_fd,
     read_safe_json_file,
@@ -24,14 +24,14 @@ from src.security import (
     write_text_file_atomic,
     write_text_file_exclusive,
 )
-from src.submission_history import ATTEMPTS_FILENAME, load_attempts, log_attempt
-from src.watch_daemon import FlagFileHandler
-from src.workspace_manager import (
+from ctfshitcli.submission_history import ATTEMPTS_FILENAME, load_attempts, log_attempt
+from ctfshitcli.watch_daemon import FlagFileHandler
+from ctfshitcli.workspace_manager import (
     CHALLENGE_META_FILENAME,
     add_challenge,
     update_challenge_meta,
 )
-from src.writeup_exporter import export_writeups
+from ctfshitcli.writeup_exporter import export_writeups
 
 
 @pytest.mark.unit
@@ -41,7 +41,7 @@ def test_failed_temp_open_does_not_unlink_unowned_existing_temp_file(tmp_path: P
     unowned_tmp = tmp_path / ".ctf-tmp-deadbeefdeadbeef.tmp"
     unowned_tmp.write_text("UNOWNED_DO_NOT_DELETE", encoding="utf-8")
 
-    with patch("src.security.secrets.token_hex", return_value="deadbeefdeadbeef"):
+    with patch("ctfshitcli.security.secrets.token_hex", return_value="deadbeefdeadbeef"):
         with pytest.raises(OSError):
             write_secure_json_file(target, {"keep": 2})
 
@@ -256,7 +256,7 @@ def test_failure_injection_across_serialization_write_flush_fchmod_and_fallback(
         def fileno(self) -> int:
             return self._fd
 
-    with patch("src.security.os.fdopen", side_effect=lambda fd, *a, **kw: _FailingHandle(fd)):
+    with patch("ctfshitcli.security.os.fdopen", side_effect=lambda fd, *a, **kw: _FailingHandle(fd)):
         with pytest.raises(OSError, match="flush failed mid-write"):
             write_text_file_atomic(target, '{"initial": false}')
     assert target.read_bytes() == original_bytes
@@ -265,8 +265,8 @@ def test_failure_injection_across_serialization_write_flush_fchmod_and_fallback(
     # 4. Non-POSIX fallback path (supports_dir_fd=False) for log_attempt and write_secure_json_file
     chal_dir = tmp_path / "fallback_chal"
     chal_dir.mkdir()
-    with patch("src.submission_history.supports_dir_fd", return_value=False), patch(
-        "src.security.supports_dir_fd", return_value=False
+    with patch("ctfshitcli.submission_history.supports_dir_fd", return_value=False), patch(
+        "ctfshitcli.security.supports_dir_fd", return_value=False
     ):
         assert log_attempt(chal_dir, 99, "fb", "flag{fb}", "correct", "OK") is True
         write_secure_json_file(target, {"fallback": True})
@@ -318,7 +318,7 @@ def test_exclusive_write_link_eopnotsupp_fallback_and_partial_cleanup(tmp_path: 
 
     # 1. Path-based exclusive fallback succeeds when os.link raises EOPNOTSUPP
     path_target = tmp_path / "exclusive_path.txt"
-    with patch("src.security.os.link", side_effect=_eopnotsupp):
+    with patch("ctfshitcli.security.os.link", side_effect=_eopnotsupp):
         assert write_text_file_exclusive(path_target, "complete content") is True
         assert write_text_file_exclusive(path_target, "should not overwrite") is False
     assert link_calls["count"] >= 1
@@ -343,9 +343,9 @@ def test_exclusive_write_link_eopnotsupp_fallback_and_partial_cleanup(tmp_path: 
         fake_supports = set(os.supports_dir_fd)
         fake_supports.add(_eopnotsupp)
         try:
-            with patch("src.security.os.link", _eopnotsupp), patch(
-                "src.security.os.supports_dir_fd", fake_supports
-            ), patch("src.security.os.fsync", side_effect=_fail_dest_fsync):
+            with patch("ctfshitcli.security.os.link", _eopnotsupp), patch(
+                "ctfshitcli.security.os.supports_dir_fd", fake_supports
+            ), patch("ctfshitcli.security.os.fsync", side_effect=_fail_dest_fsync):
                 with pytest.raises(OSError, match="fsync failed on fallback dest"):
                     write_regular_file_at_fd(dir_fd, "partial_fd.txt", "partial", exclusive=True)
         finally:
@@ -370,7 +370,7 @@ def test_post_commit_dir_fsync_einval_does_not_fail_or_rollback(tmp_path: Path) 
             raise OSError(errno.EINVAL, "directory fsync unsupported")
         real_fsync(fd)
 
-    with patch("src.security.os.fsync", side_effect=_fail_dir_fsync):
+    with patch("ctfshitcli.security.os.fsync", side_effect=_fail_dir_fsync):
         write_text_file_atomic(target, '{"step": 2}')
 
     if os.name == "posix":
@@ -388,7 +388,7 @@ def test_read_safe_json_rejects_fifo_oversize_recursion_and_supports_fallback(tm
 
     deep = tmp_path / "deep.json"
     deep.write_text('{"ok": true}', encoding="utf-8")
-    with patch("src.security.json.loads", side_effect=RecursionError("max recursion")):
+    with patch("ctfshitcli.security.json.loads", side_effect=RecursionError("max recursion")):
         with pytest.raises(ValueError, match="nesting too deep"):
             read_safe_json_file(deep)
 
@@ -407,7 +407,7 @@ def test_read_safe_json_rejects_fifo_oversize_recursion_and_supports_fallback(tm
 
     small = tmp_path / "small.json"
     small.write_text('{"ok": 1}', encoding="utf-8")
-    with patch("src.security.getattr", side_effect=lambda obj, name, default=None: 0 if name == "O_NOFOLLOW" else getattr(obj, name, default)):
+    with patch("ctfshitcli.security.getattr", side_effect=lambda obj, name, default=None: 0 if name == "O_NOFOLLOW" else getattr(obj, name, default)):
         assert read_safe_json_file(small, max_bytes=1024) == {"ok": 1}
 
 
@@ -431,7 +431,7 @@ def test_long_filename_export_write_size_limits_and_enolck_propagation(
     assert log_attempt(chal_dir, 1, "c", "flag{1}", "incorrect", "No") is True
     attempts_path = chal_dir / ATTEMPTS_FILENAME
     before_attempts = attempts_path.read_bytes()
-    with patch("src.submission_history.MAX_ATTEMPTS_JSON_BYTES", len(before_attempts) + 5):
+    with patch("ctfshitcli.submission_history.MAX_ATTEMPTS_JSON_BYTES", len(before_attempts) + 5):
         assert log_attempt(chal_dir, 1, "c", "flag{2}", "correct", "Yes") is False
     assert attempts_path.read_bytes() == before_attempts
 
@@ -449,7 +449,7 @@ def test_long_filename_export_write_size_limits_and_enolck_propagation(
 
     # 5. ENOLCK from fcntl.flock must propagate rather than silently proceeding unlocked
     if os.name == "posix":
-        with patch("src.security.fcntl.flock", side_effect=OSError(errno.ENOLCK, "no locks available")):
+        with patch("ctfshitcli.security.fcntl.flock", side_effect=OSError(errno.ENOLCK, "no locks available")):
             with pytest.raises(OSError) as exc_info:
                 with directory_write_lock(tmp_path):
                     pass
@@ -463,15 +463,15 @@ def test_long_filename_export_write_size_limits_and_enolck_propagation(
             nonlocal flock_calls
             flock_calls += 1
 
-        with patch("src.security.time.monotonic", side_effect=lambda: next(times, 100.2)):
-            with patch("src.security.fcntl.flock", side_effect=_counting_flock):
+        with patch("ctfshitcli.security.time.monotonic", side_effect=lambda: next(times, 100.2)):
+            with patch("ctfshitcli.security.fcntl.flock", side_effect=_counting_flock):
                 with pytest.raises(TimeoutError, match="directory flock"):
                     with directory_write_lock(tmp_path, timeout=0.05):
                         pass
         assert flock_calls == 0
 
         # timeout=0 still performs one immediate nonblocking flock probe
-        with patch("src.security.fcntl.flock", side_effect=_counting_flock):
+        with patch("ctfshitcli.security.fcntl.flock", side_effect=_counting_flock):
             with directory_write_lock(tmp_path, timeout=0.0):
                 pass
         assert flock_calls == 2  # LOCK_EX|LOCK_NB + LOCK_UN

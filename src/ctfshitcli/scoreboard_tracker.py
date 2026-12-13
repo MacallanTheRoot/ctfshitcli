@@ -7,8 +7,8 @@ import asyncio
 import logging
 from typing import Any, Callable, Dict, List, Optional, Set
 
-from src.api_client import CTFdAPIClient, APIError
-from src.ui_renderer import render_alert, render_scoreboard_table
+from ctfshitcli.api_client import CTFdAPIClient, APIError
+from ctfshitcli.ui_renderer import render_alert, render_scoreboard_table
 
 logger = logging.getLogger(__name__)
 

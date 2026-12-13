@@ -85,7 +85,7 @@ jobs:
 
       - name: Compilation and AST check
         run: |
-          python -B -c "import ast, pathlib; files=sorted({*pathlib.Path('.').glob('*.py'), *pathlib.Path('src').rglob('*.py'), *pathlib.Path('tests').rglob('*.py'), *pathlib.Path('scripts').rglob('*.py')}); assert pathlib.Path('main.py') in files and pathlib.Path('csl_ctf_entry.py') in files; [ast.parse(f.read_text(encoding='utf-8'), filename=str(f)) for f in files]; print(f'AST OK: {len(files)} files')"
+          python -B -c "import ast, pathlib; files=sorted({*pathlib.Path('.').glob('*.py'), *pathlib.Path('src').rglob('*.py'), *pathlib.Path('tests').rglob('*.py'), *pathlib.Path('scripts').rglob('*.py')}); assert pathlib.Path('src/ctfshitcli/cli.py') in files and pathlib.Path('src/ctfshitcli/__init__.py') in files and pathlib.Path('src/csl_ctf_entry.py') in files and pathlib.Path('main.py') in files; [ast.parse(f.read_text(encoding='utf-8'), filename=str(f)) for f in files]; print(f'AST OK: {len(files)} files')"
 
       - name: Run quality-tool unit tests
         run: pytest -v tests/unit/test_diagnostics_baseline.py
@@ -126,7 +126,7 @@ jobs:
       - name: Run pytest with branch coverage
         run: |
           mkdir -p /tmp/coverage
-          pytest --cov=main --cov=csl_ctf_entry --cov=src --cov-branch \
+          pytest --cov=ctfshitcli --cov=csl_ctf_entry --cov-branch \
             --cov-report=term-missing \
             --cov-report=xml:/tmp/coverage/coverage.xml \
             --cov-report=json:/tmp/coverage/coverage.json \
@@ -168,7 +168,7 @@ jobs:
           python -m build --outdir /tmp/dist
           twine check /tmp/dist/*
 
-      - name: Verify wheel excludes tests, scripts, quality, and .github
+      - name: Verify wheel excludes tests, scripts, quality, .github, src, and main.py
         run: |
           python - <<'PY'
           import pathlib, zipfile
@@ -176,10 +176,12 @@ jobs:
           assert len(wheels) == 1, f"Expected 1 wheel, got {wheels}"
           with zipfile.ZipFile(wheels[0]) as zf:
               names = zf.namelist()
-          forbidden = ("tests/", "scripts/", "quality/", ".github/")
+          forbidden = ("tests/", "scripts/", "quality/", ".github/", "src/", "main.py")
           leaked = [n for n in names if n.startswith(forbidden)]
           assert not leaked, f"Forbidden paths in wheel: {leaked}"
-          print(f"Wheel OK: {len(names)} entries, 0 leaked dev paths")
+          assert "ctfshitcli/__init__.py" in names and "ctfshitcli/cli.py" in names
+          assert "csl_ctf_entry.py" in names
+          print(f"Wheel OK: {len(names)} entries, 0 leaked dev/legacy paths")
           PY
 
       - name: Clean-install wheel and sdist smoke tests
@@ -194,10 +196,12 @@ jobs:
 
           mkdir -p /tmp/smoke
           cd /tmp/smoke
-          /tmp/venv-wheel/bin/python -B -c "import importlib.metadata as m, inspect, csl_ctf_entry; assert m.version('csl-ctfshitcli') == '3.0.0'; assert 'site-packages' in inspect.getfile(csl_ctf_entry)"
+          /tmp/venv-wheel/bin/python -B -c "import importlib.metadata as m, inspect, ctfshitcli, ctfshitcli.cli, csl_ctf_entry; assert m.version('csl-ctfshitcli') == '3.0.0'; assert ctfshitcli.__version__ == '3.0.0'; assert 'site-packages' in inspect.getfile(ctfshitcli); assert 'site-packages' in inspect.getfile(csl_ctf_entry); assert csl_ctf_entry._bootstrap() is ctfshitcli.cli"
+          /tmp/venv-wheel/bin/python -m ctfshitcli --help > /dev/null
           /tmp/venv-wheel/bin/ctf --help > /dev/null
           /tmp/venv-wheel/bin/ctf init https://ctf.example.invalid -t ctfd_dummy_0000 --name "CI Smoke"
           cd ci-smoke
           /tmp/venv-wheel/bin/ctf add web/smoke-chal --id 1 --points 100
           /tmp/venv-wheel/bin/ctf script list > /dev/null
           /tmp/venv-sdist/bin/ctf --help > /dev/null
+          /tmp/venv-sdist/bin/python -m ctfshitcli --help > /dev/null

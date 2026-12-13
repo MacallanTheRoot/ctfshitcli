@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 from aiohttp import web
 
-from src.discord_notifier import send_flag_notification
+from ctfshitcli.discord_notifier import send_flag_notification
 
 
 @pytest.mark.unit
@@ -41,7 +41,7 @@ async def test_discord_notifier_privacy_redaction_and_bounds(
 
     try:
         with monkeypatch.context() as mp:
-            mp.setattr("src.discord_notifier.validate_discord_webhook_url", lambda u: u)
+            mp.setattr("ctfshitcli.discord_notifier.validate_discord_webhook_url", lambda u: u)
 
             # 1. include_flag=False omits flag from outbound embed; sanitizes backticks/spoiler/controls
             await send_flag_notification(
@@ -93,7 +93,7 @@ async def test_discord_notifier_propagates_cancellation_and_rejects_oversized_pa
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     with monkeypatch.context() as mp:
-        mp.setattr("src.discord_notifier.DISCORD_MAX_PAYLOAD_BYTES", 64)
+        mp.setattr("ctfshitcli.discord_notifier.DISCORD_MAX_PAYLOAD_BYTES", 64)
         called = False
 
         def _forbid(*_a: Any, **_kw: Any) -> Any:
@@ -101,7 +101,7 @@ async def test_discord_notifier_propagates_cancellation_and_rejects_oversized_pa
             called = True
             raise AssertionError("Session must not open for oversized payload")
 
-        mp.setattr("src.discord_notifier.aiohttp.ClientSession", _forbid)
+        mp.setattr("ctfshitcli.discord_notifier.aiohttp.ClientSession", _forbid)
         await send_flag_notification(
             webhook_url="https://discord.com/api/webhooks/123456/secret",
             challenge_name="A" * 100,
@@ -118,7 +118,7 @@ async def test_discord_notifier_propagates_cancellation_and_rejects_oversized_pa
         raise asyncio.CancelledError()
 
     with monkeypatch.context() as mp:
-        mp.setattr("src.discord_notifier.asyncio.wait_for", _cancel_wait_for)
+        mp.setattr("ctfshitcli.discord_notifier.asyncio.wait_for", _cancel_wait_for)
         with pytest.raises(asyncio.CancelledError):
             await send_flag_notification(
                 webhook_url="https://discord.com/api/webhooks/123456/secret",
@@ -150,9 +150,9 @@ async def test_discord_notifier_redacts_flag_in_challenge_name_on_timeout(
     flag_val = "flag{canary_in_name_secret}"
     try:
         with caplog.at_level(logging.WARNING):
-            monkeypatch.setattr("src.discord_notifier.DISCORD_REQUEST_TIMEOUT_SECONDS", 0.05)
+            monkeypatch.setattr("ctfshitcli.discord_notifier.DISCORD_REQUEST_TIMEOUT_SECONDS", 0.05)
             monkeypatch.setattr(
-                "src.discord_notifier.validate_discord_webhook_url",
+                "ctfshitcli.discord_notifier.validate_discord_webhook_url",
                 lambda _u: f"http://127.0.0.1:{port}/api/webhooks/123456/tok",
             )
             await send_flag_notification(

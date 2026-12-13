@@ -9,8 +9,8 @@ from pathlib import Path
 
 import pytest
 
-from src.api_client import APIError, CTFdAPIClient
-from src.file_downloader import (
+from ctfshitcli.api_client import APIError, CTFdAPIClient
+from ctfshitcli.file_downloader import (
     _extract_archive,
     _extract_filename,
     _resolve_file_url,

@@ -32,7 +32,7 @@ from rich.panel import Panel
 from rich.status import Status
 from rich.table import Table
 
-from src.security import (
+from ctfshitcli.security import (
     HttpOrigin,
     ensure_contained_path,
     parse_http_origin,

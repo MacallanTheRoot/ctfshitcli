@@ -11,8 +11,8 @@ from unittest.mock import patch
 import pytest
 from click.testing import CliRunner
 
-from main import cli
-from src.workspace_manager import WORKSPACE_CONFIG_FILENAME, init_workspace
+from ctfshitcli.cli import cli
+from ctfshitcli.workspace_manager import WORKSPACE_CONFIG_FILENAME, init_workspace
 
 
 def _make_unsafe_target(ws: Path, target_kind: str, sentinel: Path, tmp_path: Path) -> Path:
@@ -172,7 +172,7 @@ def test_forced_reinit_preserves_existing_valid_flags_and_notes_and_cleans_new_a
     # 2. If config write fails on fresh init, newly created aux files are cleaned up
     ws2 = tmp_path / "ws_write_fail"
     ws2.mkdir()
-    with patch("src.workspace_manager.write_secure_json_file", side_effect=OSError("disk full")):
+    with patch("ctfshitcli.workspace_manager.write_secure_json_file", side_effect=OSError("disk full")):
         with pytest.raises(OSError, match="disk full"):
             init_workspace(ws2, "https://ctf.example.invalid", "ctfd_tok_fail", "Fail Event")
 

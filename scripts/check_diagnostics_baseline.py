@@ -24,7 +24,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 DiagnosticKey = Tuple[str, str, str, str]
 
 _SUPPORTED_TOOLS = ("ruff", "pyright")
-_DEFAULT_TARGETS = ["main.py", "csl_ctf_entry.py", "src", "tests", "scripts"]
+_DEFAULT_TARGETS = ["src", "main.py", "tests", "scripts"]
 _WS_RE = re.compile(r"\s+")
 
 

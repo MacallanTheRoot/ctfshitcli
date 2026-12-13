@@ -493,3 +493,22 @@ def test_invalid_pyright_tool_json_returns_two(tmp_path: Path, bad_pyright_paylo
         ["--tool", "pyright", "--baseline", str(baseline), "--repo-root", str(tmp_path), "--input-json", str(bad_tool)]
     )
     assert rc == 2
+
+
+@pytest.mark.unit
+def test_committed_baseline_uses_migrated_namespace_paths_and_preserves_counts() -> None:
+    """Committed diagnostics baseline must use migrated `src/ctfshitcli/` paths without inflating totals."""
+    repo_root = Path(__file__).resolve().parents[2]
+    baseline_path = repo_root / "quality" / "diagnostics_baseline.json"
+
+    ruff_counts = load_baseline(baseline_path, "ruff")
+    pyright_counts = load_baseline(baseline_path, "pyright")
+
+    assert 0 <= sum(ruff_counts.values()) <= 46
+    assert 0 <= sum(pyright_counts.values()) <= 15
+
+    all_paths = {path for (_tool, path, _rule, _msg) in (*ruff_counts.keys(), *pyright_counts.keys())}
+    assert "main.py" not in all_paths
+    assert "csl_ctf_entry.py" not in all_paths
+    for p in all_paths:
+        assert p.startswith("src/ctfshitcli/") or p == "src/csl_ctf_entry.py", f"Unmigrated baseline path: {p}"

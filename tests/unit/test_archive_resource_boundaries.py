@@ -10,7 +10,7 @@ from typing import Optional
 
 import pytest
 
-from src.archive_security import (
+from ctfshitcli.archive_security import (
     ArchiveLimits,
     ArchiveSecurityError,
     extract_archive_safely,
@@ -130,6 +130,6 @@ def test_archive_rejects_fifo_nonblocking_and_symlink_when_o_nofollow_unavailabl
             return 0
         return real_getattr(obj, name, *default)
 
-    monkeypatch.setattr("src.archive_security.getattr", _no_o_nofollow, raising=False)
+    monkeypatch.setattr("ctfshitcli.archive_security.getattr", _no_o_nofollow, raising=False)
     with pytest.raises(ArchiveSecurityError, match="symlink"):
         extract_archive_safely(sym_zip, dest)

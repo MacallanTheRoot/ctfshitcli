@@ -11,13 +11,13 @@ from typing import Literal
 
 import pytest
 
-from src.archive_security import (
+from ctfshitcli.archive_security import (
     ArchiveLimits,
     ArchiveSecurityError,
     extract_archive_safely,
     validate_archive_member_path,
 )
-from src.file_downloader import _extract_archive
+from ctfshitcli.file_downloader import _extract_archive
 
 
 def _write_zip(path: Path, builder) -> Path:
@@ -340,7 +340,7 @@ def test_wrong_zip_password_streamed_limit_and_non_dir_fd_fallback(
     monkeypatch.undo()
 
     # Streamed byte-limit check via _write_staged_stream with small chunked stream exceeding limit
-    from src.archive_security import _write_staged_stream
+    from ctfshitcli.archive_security import _write_staged_stream
 
     stage_file = dest / "stream_limit.bin"
     with pytest.raises(ArchiveSecurityError, match="Streamed member exceeds"):
@@ -355,7 +355,7 @@ def test_wrong_zip_password_streamed_limit_and_non_dir_fd_fallback(
         )
 
     # Non-dir_fd fallback succeeds for valid archive and rejects collision
-    monkeypatch.setattr("src.archive_security.supports_dir_fd", lambda: False)
+    monkeypatch.setattr("ctfshitcli.archive_security.supports_dir_fd", lambda: False)
     fallback_dest = tmp_path / "fb_dest"
     fallback_dest.mkdir()
     res = extract_archive_safely(zpath, fallback_dest, delete_after=False)

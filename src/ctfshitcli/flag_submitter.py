@@ -20,15 +20,15 @@ import stat
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from src.api_client import APIError, CTFdAPIClient
-from src.security import redact_text
-from src.submission_outcomes import (
+from ctfshitcli.api_client import APIError, CTFdAPIClient
+from ctfshitcli.security import redact_text
+from ctfshitcli.submission_outcomes import (
     NormalizedSubmissionOutcome,
     SubmissionOutcome,
     classify_submission_exception,
     normalize_submission_response,
 )
-from src.ui_renderer import (
+from ctfshitcli.ui_renderer import (
     _safe_markup_text,
     clear_line,
     console,

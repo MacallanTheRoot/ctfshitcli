@@ -13,16 +13,16 @@ from unittest.mock import patch
 import aiohttp
 import pytest
 
-from main import _setup_logging
-from src.config_manager import (
+from ctfshitcli.cli import _setup_logging
+from ctfshitcli.config_manager import (
     CTFdConfig,
     load_from_env,
     load_from_workspace,
     resolve_config,
 )
-from src.discord_notifier import send_flag_notification
-from src.ui_renderer import console, render_config_panel
-from src.workspace_manager import (
+from ctfshitcli.discord_notifier import send_flag_notification
+from ctfshitcli.ui_renderer import console, render_config_panel
+from ctfshitcli.workspace_manager import (
     WORKSPACE_CONFIG_FILENAME,
     init_workspace,
     update_workspace_config,
@@ -140,7 +140,7 @@ def test_setup_logging_redacts_child_loggers_deferred_formatting_and_exceptions(
         webhook = "https://discord.com/api/webhooks/999888777666555444/CanaryChildSecret"
         url_secret = "https://user:CanaryPass99@ctf.example.invalid/api?token=CanaryQueryTok&page=2"
 
-        child_logger = logging.getLogger("src.workspace_manager.test_child")
+        child_logger = logging.getLogger("ctfshitcli.workspace_manager.test_child")
         child_logger.debug("Authorization: Token %s", tok)
         child_logger.info("Using Gemini key %s and webhook %s", ai_key, webhook)
         child_logger.warning("Connecting to %s", url_secret)
@@ -244,7 +244,7 @@ def test_load_from_env_validation_error_redacts_secrets(tmp_path: Path) -> None:
 @pytest.mark.parametrize("secret", ["s1", "ctfd_canary_panel_token_0123456789"])
 def test_render_config_panel_redacts_short_and_long_tokens(secret: str) -> None:
     cfg = CTFdConfig(ctf_url="https://ctf.example.invalid", ctf_token=secret)
-    from src.config_manager import ConfigManager
+    from ctfshitcli.config_manager import ConfigManager
 
     mgr = ConfigManager(cfg)
     with console.capture() as cap:
@@ -270,7 +270,7 @@ async def test_discord_notifier_network_error_redacts_webhook_url(
         def post(self, *args: object, **kwargs: object) -> object:
             raise aiohttp.ClientError(f"Cannot connect to {webhook}")
 
-    with patch("src.discord_notifier.aiohttp.ClientSession", return_value=_FailingSession()):
+    with patch("ctfshitcli.discord_notifier.aiohttp.ClientSession", return_value=_FailingSession()):
         with caplog.at_level(logging.WARNING):
             await send_flag_notification(
                 webhook_url=webhook,

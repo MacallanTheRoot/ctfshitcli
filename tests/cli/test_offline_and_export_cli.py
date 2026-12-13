@@ -7,9 +7,9 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
-from main import cli
-from src.offline_cache import OfflineCache
-from src.workspace_manager import add_challenge, update_challenge_meta
+from ctfshitcli.cli import cli
+from ctfshitcli.offline_cache import OfflineCache
+from ctfshitcli.workspace_manager import add_challenge, update_challenge_meta
 from tests.fixtures.helpers import strip_ansi
 
 

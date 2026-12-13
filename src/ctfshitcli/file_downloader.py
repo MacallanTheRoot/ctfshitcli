@@ -40,13 +40,13 @@ from rich.progress import (
     TransferSpeedColumn,
 )
 
-from src.api_client import APIError, CTFdAPIClient
-from src.archive_security import (
+from ctfshitcli.api_client import APIError, CTFdAPIClient
+from ctfshitcli.archive_security import (
     ArchiveLimits,
     is_supported_archive,
     extract_archive_safely,
 )
-from src.security import (
+from ctfshitcli.security import (
     HttpOrigin,
     ensure_contained_path,
     is_loopback_host,

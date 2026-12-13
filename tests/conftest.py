@@ -11,7 +11,7 @@ from typing import Any, AsyncIterator, Dict
 import pytest
 from click.testing import CliRunner
 
-from src.workspace_manager import init_workspace
+from ctfshitcli.workspace_manager import init_workspace
 from tests.fixtures.mock_ctfd_server import MockCTFdServer
 from tests.fixtures.mock_gemini_server import MockGeminiServer
 

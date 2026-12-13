@@ -18,7 +18,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from src.security import (
+from ctfshitcli.security import (
     directory_write_lock,
     encode_bounded_json,
     ensure_contained_path,
@@ -431,7 +431,7 @@ def init_workspace(
     if not ctf_url:
         raise ValueError("CTF URL must not be empty.")
 
-    from src.config_manager import (
+    from ctfshitcli.config_manager import (
         validate_ctf_name_value,
         validate_ctf_token_value,
         validate_ctf_url_value,
@@ -939,7 +939,7 @@ _INT_FIELDS = {"api_timeout", "max_retries", "poll_interval"}
 
 def _validate_and_coerce_workspace_setting(canonical: str, value: object) -> object:
     """Validate and coerce a workspace configuration setting before persisting."""
-    from src.config_manager import (
+    from ctfshitcli.config_manager import (
         validate_config_int_value,
         validate_ctf_name_value,
         validate_ctf_token_value,
@@ -1034,7 +1034,7 @@ def update_workspace_config(
         old_value = data.get(canonical, "<not set>")
         data[canonical] = coerced
 
-        from src.config_manager import (
+        from ctfshitcli.config_manager import (
             _parse_config_int,
             validate_ctf_name_value,
             validate_ctf_token_value,

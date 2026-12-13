@@ -30,7 +30,7 @@ from typing import Any, Dict, List, Optional, Tuple, Type, Union
 
 import aiohttp
 
-from src.security import redact_text, sanitize_url
+from ctfshitcli.security import redact_text, sanitize_url
 
 logger = logging.getLogger(__name__)
 _IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})

@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
-from src.security import ensure_contained_path, supports_dir_fd
+from ctfshitcli.security import ensure_contained_path, supports_dir_fd
 
 logger = logging.getLogger(__name__)
 

@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from src.offline_cache import (
+from ctfshitcli.offline_cache import (
     CacheIdentityMismatchError,
     CacheLimits,
     CacheLockedError,
@@ -344,7 +344,7 @@ def test_cache_concurrent_create_preserves_other_cache_and_enforces_wal_storage_
             return False
         return real_lexists(p)  # type: ignore[arg-type]
 
-    monkeypatch.setattr("src.offline_cache.os.path.lexists", _stale_absent)
+    monkeypatch.setattr("ctfshitcli.offline_cache.os.path.lexists", _stale_absent)
     with pytest.raises(CacheIdentityMismatchError):
         with OfflineCache(race_ws, expected_origin="https://event-a.example:443"):
             pass
@@ -466,7 +466,7 @@ def test_cache_residual_snapshot_origin_steps_unicode_utf8_and_cursor_cleanup(tm
         cache._conn.execute("UPDATE challenges SET name = CAST(X'FFFE' AS TEXT) WHERE id = 1;")
         cache._conn.execute("COMMIT;")
 
-    from src.offline_cache import CacheCorruptError
+    from ctfshitcli.offline_cache import CacheCorruptError
 
     with OfflineCache(ws_utf8, read_only=True) as ro_utf8:
         with pytest.raises(CacheCorruptError, match="corrupt"):

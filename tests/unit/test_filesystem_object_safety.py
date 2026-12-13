@@ -9,8 +9,8 @@ from unittest.mock import patch
 
 import pytest
 
-from src.security import supports_dir_fd, write_regular_file_at_fd
-from src.workspace_manager import (
+from ctfshitcli.security import supports_dir_fd, write_regular_file_at_fd
+from ctfshitcli.workspace_manager import (
     CHALLENGE_META_FILENAME,
     WORKSPACE_CONFIG_FILENAME,
     add_challenge,

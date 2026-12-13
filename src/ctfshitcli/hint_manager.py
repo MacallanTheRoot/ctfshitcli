@@ -17,8 +17,8 @@ from typing import Any, Dict, List, Optional
 from rich.panel import Panel
 from rich.table import Table
 
-from src.api_client import CTFdAPIClient, APIError, NotFoundError
-from src.ui_renderer import _safe_markup_text, console, render_error, render_success, render_warning
+from ctfshitcli.api_client import CTFdAPIClient, APIError, NotFoundError
+from ctfshitcli.ui_renderer import _safe_markup_text, console, render_error, render_success, render_warning
 
 logger = logging.getLogger(__name__)
 
@@ -34,7 +34,7 @@ def render_hints_table(hints: List[Dict[str, Any]], challenge_name: str) -> None
         challenge_name: Name of the challenge (for table title).
     """
     if not hints:
-        from src.ui_renderer import render_info
+        from ctfshitcli.ui_renderer import render_info
         render_info("No Hints", f"Challenge '{challenge_name}' has no hints.")
         return
 

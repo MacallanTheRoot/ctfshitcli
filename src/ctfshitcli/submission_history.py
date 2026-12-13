@@ -34,7 +34,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from rich.table import Table
 
-from src.security import (
+from ctfshitcli.security import (
     directory_write_lock,
     encode_bounded_json,
     read_safe_json_at_fd,
@@ -44,8 +44,8 @@ from src.security import (
     write_regular_file_at_fd,
     write_text_file_atomic,
 )
-from src.submission_outcomes import SubmissionOutcome
-from src.ui_renderer import _safe_markup_text, console, render_info
+from ctfshitcli.submission_outcomes import SubmissionOutcome
+from ctfshitcli.ui_renderer import _safe_markup_text, console, render_info
 
 logger = logging.getLogger(__name__)
 

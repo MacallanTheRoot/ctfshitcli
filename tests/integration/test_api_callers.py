@@ -8,11 +8,11 @@ from typing import List
 
 import pytest
 
-from src.api_client import CTFdAPIClient
-from src.challenge_scraper import ChallengeScraper
-from src.flag_submitter import FlagSubmitter
-from src.hint_manager import HintManager
-from src.scoreboard_tracker import RankingChange, ScoreboardTracker
+from ctfshitcli.api_client import CTFdAPIClient
+from ctfshitcli.challenge_scraper import ChallengeScraper
+from ctfshitcli.flag_submitter import FlagSubmitter
+from ctfshitcli.hint_manager import HintManager
+from ctfshitcli.scoreboard_tracker import RankingChange, ScoreboardTracker
 from tests.fixtures.mock_ctfd_server import MockCTFdServer
 
 

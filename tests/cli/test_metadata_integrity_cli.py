@@ -9,8 +9,8 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
-from main import cli
-from src.workspace_manager import CHALLENGE_META_FILENAME, init_workspace, update_challenge_meta
+from ctfshitcli.cli import cli
+from ctfshitcli.workspace_manager import CHALLENGE_META_FILENAME, init_workspace, update_challenge_meta
 from tests.fixtures.mock_ctfd_server import MockCTFdServer
 
 

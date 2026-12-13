@@ -12,9 +12,9 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
-from main import cli
-from src import ui_renderer
-from src.offline_cache import OfflineCache, canonical_event_origin, get_cache_path
+from ctfshitcli import ui_renderer
+from ctfshitcli.cli import cli
+from ctfshitcli.offline_cache import OfflineCache, canonical_event_origin, get_cache_path
 from tests.fixtures.helpers import strip_ansi
 from tests.fixtures.mock_ctfd_server import MockCTFdServer
 
@@ -157,7 +157,7 @@ def test_cli_sync_and_offline_list_roundtrip_and_sync_failure_preserves_cache(
     locker = sqlite3.connect(get_cache_path(ws), isolation_level=None)
     locker.execute("BEGIN EXCLUSIVE;")
     try:
-        monkeypatch.setattr("src.offline_cache.CacheLimits.busy_timeout_ms", 20)
+        monkeypatch.setattr("ctfshitcli.offline_cache.CacheLimits.busy_timeout_ms", 20)
         res_locked = cli_runner.invoke(cli, ["sync", "--offline"])
         assert res_locked.exit_code == 1
         assert "Sync Failed" in strip_ansi(res_locked.output)

@@ -10,15 +10,15 @@ import aiohttp
 import pytest
 from click.testing import CliRunner
 
-from main import cli
-from src.api_client import APIError, CTFdAPIClient
-from src.file_downloader import (
+from ctfshitcli.api_client import APIError, CTFdAPIClient
+from ctfshitcli.cli import cli
+from ctfshitcli.file_downloader import (
     _extract_filename,
     download_challenge_files,
     download_file,
     validate_attachment_destination,
 )
-from src.workspace_manager import init_workspace
+from ctfshitcli.workspace_manager import init_workspace
 from tests.fixtures.mock_ctfd_server import MockCTFdServer
 
 
@@ -76,7 +76,7 @@ async def test_streaming_unknown_and_invalid_content_length_and_temp_cleanup(
     mock_ctfd_server: MockCTFdServer,
     tmp_path: Path,
 ) -> None:
-    from src.file_downloader import _parse_content_length
+    from ctfshitcli.file_downloader import _parse_content_length
 
     assert _parse_content_length(None) is None
     assert _parse_content_length("not-a-number") is None

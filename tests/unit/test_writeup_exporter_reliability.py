@@ -10,8 +10,8 @@ from unittest.mock import patch
 
 import pytest
 
-from src.workspace_manager import add_challenge
-from src.writeup_exporter import (
+from ctfshitcli.workspace_manager import add_challenge
+from ctfshitcli.writeup_exporter import (
     WriteupExportLimits,
     export_writeups,
     export_writeups_detailed,
@@ -200,7 +200,7 @@ def test_writeup_export_protects_workspace_files_inputs_and_publication_failure(
     # 4. Publication failure preserves existing output
     out = temp_workspace / "pub_fail.md"
     out.write_text("PRIOR_CONTENT", encoding="utf-8")
-    with patch("src.writeup_exporter.write_text_file_safe_atomic", side_effect=OSError("disk full")):
+    with patch("ctfshitcli.writeup_exporter.write_text_file_safe_atomic", side_effect=OSError("disk full")):
         res_fail = export_writeups_detailed(temp_workspace, out)
     assert res_fail.success is False and res_fail.status == "write_failed"
     assert out.read_text(encoding="utf-8") == "PRIOR_CONTENT"
@@ -256,7 +256,7 @@ def test_writeup_export_coderabbit_hardening_regressions(
     assert res_sur.skipped_metadata_errors == 1
 
     # 4. Post-open read OSError returns unreadable_sources warning instead of aborting (4905761062)
-    with patch("src.writeup_exporter._read_regular_utf8_from_fd", side_effect=OSError("EIO")):
+    with patch("ctfshitcli.writeup_exporter._read_regular_utf8_from_fd", side_effect=OSError("EIO")):
         res_eio = export_writeups_detailed(temp_workspace, out_ok)
     assert res_eio.success is True
     assert res_eio.unreadable_sources >= 1

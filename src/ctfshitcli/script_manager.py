@@ -11,7 +11,7 @@ import stat
 from pathlib import Path
 from typing import Optional
 
-from src.security import _get_process_umask, write_text_file_atomic, write_text_file_exclusive
+from ctfshitcli.security import _get_process_umask, write_text_file_atomic, write_text_file_exclusive
 
 
 def sanitize_tar_member_mode(member_mode: int, *, umask: Optional[int] = None) -> int:

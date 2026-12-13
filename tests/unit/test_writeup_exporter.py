@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from src.workspace_manager import add_challenge, update_challenge_meta
-from src.writeup_exporter import export_writeups
+from ctfshitcli.workspace_manager import add_challenge, update_challenge_meta
+from ctfshitcli.writeup_exporter import export_writeups
 
 
 @pytest.mark.unit

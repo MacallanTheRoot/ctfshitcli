@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
-from src.security import parse_http_origin
+from ctfshitcli.security import parse_http_origin
 
 logger = logging.getLogger(__name__)
 

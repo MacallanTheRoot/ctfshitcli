@@ -8,14 +8,14 @@ from pathlib import Path
 
 import pytest
 
-from src.ai_assistant import (
+from ctfshitcli.ai_assistant import (
     AIAnalysisManifest,
     AIResourceLimits,
     _GeminiEndpoint,
     analyze_challenge_with_llm,
     prepare_analysis_manifest,
 )
-from src.security import parse_http_origin
+from ctfshitcli.security import parse_http_origin
 from tests.fixtures.mock_gemini_server import MockGeminiServer
 
 
@@ -374,7 +374,7 @@ async def test_provider_post_redirect_oversized_gen_deadline_malformed_json_and_
     mock_gemini_server: MockGeminiServer,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    from src.ai_assistant import _DEFAULT_GEMINI_ENDPOINT
+    from ctfshitcli.ai_assistant import _DEFAULT_GEMINI_ENDPOINT
 
     assert _DEFAULT_GEMINI_ENDPOINT.origin.scheme == "https"
     assert _DEFAULT_GEMINI_ENDPOINT.origin.host == "generativelanguage.googleapis.com"
