@@ -30,6 +30,30 @@ from typing import Any, Dict, List, Optional, Tuple, Type, Union
 
 import aiohttp
 
+from ctfshitcli.exceptions import (
+    AmbiguousRequestError as AmbiguousRequestError,
+)
+from ctfshitcli.exceptions import (
+    APIError as APIError,
+)
+from ctfshitcli.exceptions import (
+    AuthenticationError as AuthenticationError,
+)
+from ctfshitcli.exceptions import (
+    NotFoundError as NotFoundError,
+)
+from ctfshitcli.exceptions import (
+    RateLimitError as RateLimitError,
+)
+from ctfshitcli.exceptions import (
+    ResponseSizeError as ResponseSizeError,
+)
+from ctfshitcli.exceptions import (
+    ResponseValidationError as ResponseValidationError,
+)
+from ctfshitcli.exceptions import (
+    ServerError as ServerError,
+)
 from ctfshitcli.security import redact_text, sanitize_url
 
 logger = logging.getLogger(__name__)
@@ -48,62 +72,7 @@ _JSON_DEPTH_TOKEN_RE = re.compile(r'\\.|["{}\[\]]')
 _RETRY_AFTER_NUMERIC_RE = re.compile(r"^(\d+)(?:\.(\d{1,6}))?$")
 
 
-# ─── Exceptions ──────────────────────────────────────────────────────────────
-
-class APIError(Exception):
-    """Base exception for API errors."""
-
-    def __init__(self, message: str = "", *, status_code: Optional[int] = None):
-        super().__init__(message)
-        self.status_code = status_code
-
-
-class AuthenticationError(APIError):
-    """Raised when authentication fails (HTTP 401)."""
-
-    def __init__(self, message: str = "", *, status_code: Optional[int] = 401):
-        super().__init__(message, status_code=status_code)
-
-
-class NotFoundError(APIError):
-    """Raised when resource not found (HTTP 404)."""
-
-    def __init__(self, message: str = "", *, status_code: Optional[int] = 404):
-        super().__init__(message, status_code=status_code)
-
-
-class RateLimitError(APIError):
-    """Raised when rate limited (HTTP 429)."""
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        retry_after: Optional[float] = None,
-        status_code: Optional[int] = 429,
-    ):
-        super().__init__(message, status_code=status_code)
-        self.retry_after = retry_after
-
-
-class ServerError(APIError):
-    """Raised when server error occurs (HTTP 5xx)."""
-
-    def __init__(self, message: str, *, status_code: Optional[int] = None):
-        super().__init__(message)
-        self.status_code = status_code
-
-
-class ResponseValidationError(APIError):
-    """Raised when an API response is empty, malformed, oversized, or has an invalid schema."""
-
-
-class ResponseSizeError(ResponseValidationError):
-    """Raised when an API response exceeds its configured byte budget."""
-
-
-class AmbiguousRequestError(APIError):
-    """Raised when a transport, timeout, or deadline failure leaves remote state uncertain."""
+# ─── Exceptions (re-exported from ctfshitcli.exceptions) ──────────────────────
 
 
 # ─── Helpers ─────────────────────────────────────────────────────────────────

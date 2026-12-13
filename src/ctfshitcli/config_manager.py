@@ -28,6 +28,7 @@ from urllib.parse import urlparse
 from dotenv import dotenv_values
 from pydantic import BaseModel, Field, field_validator
 
+from ctfshitcli.exceptions import WorkspaceConfigError as WorkspaceConfigError
 from ctfshitcli.security import (
     parse_http_origin,
     read_safe_json_file,
@@ -43,8 +44,7 @@ MAX_WORKSPACE_CONFIG_BYTES = 1 * 1024 * 1024
 _VALID_LOG_LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "ERROR"})
 
 
-class WorkspaceConfigError(ValueError):
-    """Raised when a workspace .ctf_config.json setting is invalid and must not silently fall back."""
+# WorkspaceConfigError is re-exported from ctfshitcli.exceptions
 
 
 def _has_control_chars(value: str) -> bool:

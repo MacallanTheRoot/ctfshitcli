@@ -41,6 +41,10 @@ from rich.progress import (
 )
 
 from ctfshitcli.api_client import APIError, CTFdAPIClient
+from ctfshitcli.exceptions import (
+    DownloadResourceLimitError as DownloadResourceLimitError,
+    DownloadSecurityError as DownloadSecurityError,
+)
 from ctfshitcli.archive_security import (
     ArchiveLimits,
     is_supported_archive,
@@ -83,12 +87,7 @@ PROTECTED_ATTACHMENT_NAMES: frozenset[str] = frozenset(
 )
 
 
-class DownloadSecurityError(APIError):
-    """Raised when an attachment URL, redirect, or destination violates security policy."""
-
-
-class DownloadResourceLimitError(DownloadSecurityError):
-    """Raised when an attachment download exceeds configured byte, file, or timeout limits."""
+# DownloadSecurityError and DownloadResourceLimitError are re-exported from ctfshitcli.exceptions
 
 
 @dataclass(frozen=True)

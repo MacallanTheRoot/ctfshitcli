@@ -21,9 +21,9 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from ctfshitcli.api_client import APIError, CTFdAPIClient
+from ctfshitcli.models import FlagSubmissionResult as FlagSubmissionResult
 from ctfshitcli.security import redact_text
 from ctfshitcli.submission_outcomes import (
-    NormalizedSubmissionOutcome,
     SubmissionOutcome,
     classify_submission_exception,
     normalize_submission_response,
@@ -81,141 +81,7 @@ class BulkSubmissionLimits:
             )
 
 
-class FlagSubmissionResult:
-    """Represents the normalized result of a flag submission."""
-
-    def __init__(
-        self,
-        challenge_id: int,
-        challenge_name: str,
-        flag: str,
-        success: bool,
-        correct: Optional[bool] = None,
-        message: str = "",
-        error: Optional[str] = None,
-        status: str = "",
-        *,
-        outcome: Optional[SubmissionOutcome] = None,
-        raw_status: Optional[str] = None,
-        remote_response_received: bool = False,
-        definite_rejection: bool = False,
-        indeterminate: bool = False,
-        local_history_persisted: Optional[bool] = None,
-        local_metadata_persisted: Optional[bool] = None,
-        local_persistence_errors: Optional[List[str]] = None,
-    ):
-        """
-        Initialize submission result.
-
-        Args:
-            challenge_id:             Challenge ID.
-            challenge_name:           Challenge name.
-            flag:                     Flag that was submitted.
-            success:                  Whether the HTTP request succeeded.
-            correct:                  Whether the flag was confirmed correct (None if unknown).
-            message:                  Human-readable message from CTFd.
-            error:                    Error string if submission raised or was invalid.
-            status:                   Canonical or raw status string.
-            outcome:                  Normalized SubmissionOutcome enum value.
-            raw_status:               Raw status string from server if any.
-            remote_response_received: Whether a valid HTTP/API response was received.
-            definite_rejection:       Whether the attempt was definitely rejected.
-            indeterminate:            Whether remote state is unknown/ambiguous.
-        """
-        if outcome is None:
-            norm = (status or "").strip().lower()
-            if norm == "correct" and correct is True:
-                resolved_outcome = SubmissionOutcome.CORRECT
-            elif norm == "already_solved":
-                resolved_outcome = SubmissionOutcome.ALREADY_SOLVED
-            elif norm == "incorrect":
-                resolved_outcome = SubmissionOutcome.INCORRECT
-            elif norm == "paused":
-                resolved_outcome = SubmissionOutcome.PAUSED
-            elif norm in ("ratelimited", "rate_limited"):
-                resolved_outcome = SubmissionOutcome.RATELIMITED
-            elif norm == "unknown":
-                resolved_outcome = SubmissionOutcome.UNKNOWN
-            elif error or norm == "error":
-                resolved_outcome = SubmissionOutcome.ERROR
-            elif correct is True and success:
-                resolved_outcome = SubmissionOutcome.CORRECT
-            elif correct is False and success:
-                resolved_outcome = SubmissionOutcome.INCORRECT
-            else:
-                resolved_outcome = SubmissionOutcome.UNKNOWN
-        else:
-            resolved_outcome = outcome
-
-        if correct is None and resolved_outcome != SubmissionOutcome.UNKNOWN:
-            resolved_correct: Optional[bool] = resolved_outcome == SubmissionOutcome.CORRECT
-        else:
-            resolved_correct = correct
-
-        self.challenge_id = challenge_id
-        self.challenge_name = challenge_name
-        self.flag = flag
-        self.success = success
-        self.correct = resolved_correct
-        self.message = message
-        self.error = error
-        self.outcome = resolved_outcome
-        self.raw_status = raw_status if raw_status is not None else (status or None)
-        self.status = resolved_outcome.value
-        self.remote_response_received = remote_response_received
-        self.definite_rejection = definite_rejection
-        self.indeterminate = indeterminate
-        self.local_history_persisted = local_history_persisted
-        self.local_metadata_persisted = local_metadata_persisted
-        self.local_persistence_errors = list(local_persistence_errors or [])
-
-    @property
-    def accepted(self) -> bool:
-        return self.outcome == SubmissionOutcome.CORRECT
-
-    @property
-    def already_solved(self) -> bool:
-        return self.outcome == SubmissionOutcome.ALREADY_SOLVED
-
-    @property
-    def terminal(self) -> bool:
-        return self.outcome in (SubmissionOutcome.CORRECT, SubmissionOutcome.ALREADY_SOLVED)
-
-    @classmethod
-    def from_normalized(
-        cls,
-        *,
-        challenge_id: int,
-        challenge_name: str,
-        flag: str,
-        normalized: NormalizedSubmissionOutcome,
-    ) -> "FlagSubmissionResult":
-        correct_flag: Optional[bool]
-        if normalized.outcome == SubmissionOutcome.CORRECT:
-            correct_flag = True
-        elif normalized.outcome == SubmissionOutcome.UNKNOWN:
-            correct_flag = None
-        else:
-            correct_flag = False
-
-        return cls(
-            challenge_id=challenge_id,
-            challenge_name=challenge_name,
-            flag=flag,
-            success=normalized.remote_response_received and not normalized.indeterminate and normalized.outcome != SubmissionOutcome.ERROR,
-            correct=correct_flag,
-            message=normalized.message,
-            error=normalized.error,
-            status=normalized.outcome.value,
-            outcome=normalized.outcome,
-            raw_status=normalized.raw_status,
-            remote_response_received=normalized.remote_response_received,
-            definite_rejection=normalized.definite_rejection,
-            indeterminate=normalized.indeterminate,
-        )
-
-    def __repr__(self) -> str:
-        return f"<FlagResult #{self.challenge_id}: {self.outcome.value}>"
+# FlagSubmissionResult is re-exported from ctfshitcli.models
 
 
 def _read_bounded_csv_text(csv_file_path: Path, limits: BulkSubmissionLimits) -> str:

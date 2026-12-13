@@ -18,6 +18,24 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
+from ctfshitcli.exceptions import (
+    CacheCorruptError as CacheCorruptError,
+)
+from ctfshitcli.exceptions import (
+    CacheIdentityMismatchError as CacheIdentityMismatchError,
+)
+from ctfshitcli.exceptions import (
+    CacheLockedError as CacheLockedError,
+)
+from ctfshitcli.exceptions import (
+    CacheResourceLimitError as CacheResourceLimitError,
+)
+from ctfshitcli.exceptions import (
+    CacheValidationError as CacheValidationError,
+)
+from ctfshitcli.exceptions import (
+    OfflineCacheError as OfflineCacheError,
+)
 from ctfshitcli.security import parse_http_origin
 
 logger = logging.getLogger(__name__)
@@ -93,28 +111,7 @@ ON CONFLICT(id) DO UPDATE SET
 """
 
 
-class OfflineCacheError(Exception):
-    """Base exception for offline cache errors."""
-
-
-class CacheValidationError(OfflineCacheError, ValueError):
-    """Raised when incoming or stored cache data violates schema or type contracts."""
-
-
-class CacheIdentityMismatchError(OfflineCacheError, ValueError):
-    """Raised when the cache event identity conflicts with the active workspace/event."""
-
-
-class CacheResourceLimitError(OfflineCacheError, ValueError):
-    """Raised when cache input, output, or storage exceeds configured resource limits."""
-
-
-class CacheLockedError(OfflineCacheError, OSError):
-    """Raised when SQLite database access fails due to locking or busy timeout."""
-
-
-class CacheCorruptError(OfflineCacheError, ValueError):
-    """Raised when the SQLite database file or schema is corrupt or incompatible."""
+# OfflineCacheError and subclasses are re-exported from ctfshitcli.exceptions
 
 
 @dataclass(frozen=True)
