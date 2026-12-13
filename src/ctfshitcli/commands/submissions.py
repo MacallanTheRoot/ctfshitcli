@@ -82,9 +82,13 @@ def cmd_submit(ctx, flag, challenge_id):
             submitter = FlagSubmitter(api)
             status_ctx = Status(f"[cyan]Submitting flag for #{target.challenge_id}…[/cyan]", console=console)
             status_ctx.__enter__()
+            status_closed = False
 
             def _on_remote_result(sub) -> None:
-                status_ctx.__exit__(None, None, None)
+                nonlocal status_closed
+                if not status_closed:
+                    status_ctx.__exit__(None, None, None)
+                    status_closed = True
                 submitter.display_single_result(sub)
 
             try:
@@ -96,9 +100,10 @@ def cmd_submit(ctx, flag, challenge_id):
                     flag_format=config.flag_format,
                     on_remote_result=_on_remote_result,
                 )
-            except BaseException:
-                status_ctx.__exit__(None, None, None)
-                raise
+            finally:
+                if not status_closed:
+                    status_ctx.__exit__(None, None, None)
+                    status_closed = True
 
         for warn in result.local_warnings:
             if "attempts.json" in warn:
