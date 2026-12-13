@@ -59,10 +59,15 @@ def test_setup_logging_reuses_single_ctf_file_handler(tmp_path: Path, monkeypatc
 def test_python_m_ctfshitcli_and_root_main_cli_work_without_duplicate_banner(tmp_path: Path) -> None:
     """Both `python -m ctfshitcli` and repo-root `python main.py` preserve single banner and help."""
     repo_root = Path(__file__).resolve().parents[2]
+    env = os.environ.copy()
+    repo_src = str(repo_root / "src")
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = os.pathsep.join([repo_src, existing_pp]) if existing_pp else repo_src
 
     proc_mod = subprocess.run(
         [sys.executable, "-m", "ctfshitcli"],
         cwd=str(tmp_path),
+        env=env,
         capture_output=True,
         text=True,
         timeout=15,
@@ -73,6 +78,7 @@ def test_python_m_ctfshitcli_and_root_main_cli_work_without_duplicate_banner(tmp
     proc_help = subprocess.run(
         [sys.executable, "-m", "ctfshitcli", "--help"],
         cwd=str(tmp_path),
+        env=env,
         capture_output=True,
         text=True,
         timeout=15,
