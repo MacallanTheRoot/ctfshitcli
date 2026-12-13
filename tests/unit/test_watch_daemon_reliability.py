@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import threading
+import time
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -571,11 +573,186 @@ async def test_watcher_builtin_scanner_linear_on_incomplete_and_pre_post_and_loc
                 loop_ticked = True
 
             t_tick = asyncio.create_task(_ticker())
-            state_lock = await handler_lock._submit_async(c_lock / "flag.txt", "flag{locked}")
-            await t_tick
-            assert loop_ticked is True
-            assert state_lock == WatcherSubmissionState.LOCAL_PERSISTENCE_FAILURE
-            assert mock_lock_api.await_count == 1
+            try:
+                state_lock = await handler_lock._submit_async(c_lock / "flag.txt", "flag{locked}")
+                assert loop_ticked is True
+                assert state_lock == WatcherSubmissionState.LOCAL_PERSISTENCE_FAILURE
+                assert mock_lock_api.await_count == 1
+            finally:
+                if not t_tick.done():
+                    t_tick.cancel()
+                    try:
+                        await t_tick
+                    except asyncio.CancelledError:
+                        pass
+                else:
+                    await t_tick
         finally:
             fcntl.flock(dir_fd, fcntl.LOCK_UN)
             os.close(dir_fd)
+
+
+def test_coderabbit_review2_watcher_regressions(
+    temp_workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Focused regressions for CodeRabbit Review #2 findings:
+      - 4903462316 / 4903462320: U+2028 preservation & default empty-payload parity
+      - 4903462333 / 4903462310: Float challenge IDs rejected in locked persistence guards
+      - 4903462307: Contested flock deadline checked before retrying after sleep
+      - 4903462325: Key remains ineligible while persistence finalization is active
+      - 4903462330: Stalled persistence worker does not hold asyncio.run past shutdown budget
+    """
+    from src.config_manager import ConfigManager, CTFdConfig
+    from src.security import directory_write_lock
+    from src.submission_history import load_attempts_result, log_attempt
+    from src.watch_daemon import compile_flag_extractor
+    from src.workspace_manager import add_challenge, update_challenge_meta
+
+    monkeypatch.chdir(temp_workspace)
+
+    # 1. Scanner U+2028 & empty-payload parity (4903462316 / 4903462320)
+    cfg_default = ConfigManager(CTFdConfig(ctf_url="https://ctf.example", ctf_token="t"))
+    _, extract_default = compile_flag_extractor(cfg_default)
+    assert extract_default("CTF{a\u2028b}")[0] == ["CTF{a\u2028b}"]
+    assert extract_default("flag{}")[0] == ["flag{}"]
+    assert extract_default("CTF{a\nb}")[0] == []
+
+    cfg_prefix = ConfigManager(CTFdConfig(ctf_url="https://ctf.example", ctf_token="t", flag_format="CTF{}"))
+    _, extract_prefix = compile_flag_extractor(cfg_prefix)
+    assert extract_prefix("CTF{a\u2028b}")[0] == ["CTF{a\u2028b}"]
+    assert extract_prefix("CTF{}")[0] == []
+    assert extract_prefix("CTF{a\rb}")[0] == []
+
+    # 2. Float ID 70.0 rejected by locked metadata & history guards (4903462333 / 4903462310)
+    c_float = add_challenge("web/float_id", challenge_id=70, points=100, workspace_root=temp_workspace)["root"]
+    meta_file = c_float / ".challenge.json"
+    meta_obj = json.loads(meta_file.read_text(encoding="utf-8"))
+    meta_obj["id"] = 70.0
+    meta_file.write_text(json.dumps(meta_obj), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="identity mismatch"):
+        update_challenge_meta(c_float, expected_challenge_id=70, solved=True)
+    assert log_attempt(c_float, 70, "float_id", "flag{x}", "correct", "OK", expected_challenge_id=70) is False
+    assert json.loads(meta_file.read_text(encoding="utf-8"))["solved"] is False
+    assert load_attempts_result(c_float).status == "missing"
+
+    # 3. Contested flock deadline checked before retrying after sleep overshoot (4903462307)
+    if os.name == "posix":
+        import fcntl
+
+        lock_dir = add_challenge("web/flock_deadline", challenge_id=72, points=100, workspace_root=temp_workspace)["root"]
+        with directory_write_lock(lock_dir, timeout=0.0):
+            pass
+
+        dir_fd = os.open(lock_dir, os.O_RDONLY | os.O_DIRECTORY)
+        fcntl.flock(dir_fd, fcntl.LOCK_EX)
+        orig_sleep = time.sleep
+
+        def _overshoot_sleep(_sec: float) -> None:
+            orig_sleep(0.03)
+            fcntl.flock(dir_fd, fcntl.LOCK_UN)
+
+        with monkeypatch.context() as mp:
+            try:
+                mp.setattr("src.security.time.sleep", _overshoot_sleep)
+                with pytest.raises(TimeoutError, match="directory flock"):
+                    with directory_write_lock(lock_dir, timeout=0.01):
+                        pass
+            finally:
+                try:
+                    fcntl.flock(dir_fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                os.close(dir_fd)
+
+    # 4. Rate-limit finalization keeps key ineligible until history write finishes (4903462325)
+    c_rl = add_challenge("web/rl_finalize", challenge_id=73, points=100, workspace_root=temp_workspace)["root"]
+    (c_rl / "flag.txt").write_text("flag{rl}", encoding="utf-8")
+    hist_entered = threading.Event()
+    hist_release = threading.Event()
+    now_val = [100.0]
+
+    def _blocking_log_attempt(**_kwargs: Any) -> bool:
+        hist_entered.set()
+        hist_release.wait(timeout=2.0)
+        return True
+
+    with monkeypatch.context() as mp:
+        async def _run_finalizing_test() -> None:
+            mock_rl = AsyncMock(
+                return_value={
+                    "success": True,
+                    "data": {"status": "ratelimited", "message": "Slow down (1s)"},
+                }
+            )
+            handler = _make_handler(
+                temp_workspace,
+                mock_rl,
+                limits=WatcherLimits(
+                    debounce_seconds=0.0,
+                    shutdown_timeout_seconds=1.0,
+                    default_ratelimit_cooldown_seconds=0.5,
+                ),
+                clock=lambda: now_val[0],
+            )
+            mp.setattr("src.watch_daemon.log_attempt", _blocking_log_attempt)
+
+            task_a = asyncio.create_task(
+                handler._submit_async(c_rl / "flag.txt", "flag{rl}", file_signature=(1, 1, 1, 1, 8), observed_at=100.0)
+            )
+            while not hist_entered.is_set():
+                await asyncio.sleep(0.005)
+
+            # Even if cooldown has elapsed while attempt A is still finalizing local history,
+            # edit B with a new signature must NOT be admitted yet.
+            now_val[0] = 102.0
+            state_during = await handler._submit_async(
+                c_rl / "flag.txt", "flag{rl}", file_signature=(1, 1, 2, 2, 9), observed_at=102.0
+            )
+            assert state_during is None
+            entry_mid = handler.get_dedup_state(73, "flag{rl}")
+            assert entry_mid is not None and entry_mid.finalizing is True
+
+            hist_release.set()
+            state_a = await task_a
+            assert state_a == WatcherSubmissionState.DEFINITE_TRANSIENT_REJECTION
+            entry_done = handler.get_dedup_state(73, "flag{rl}")
+            assert entry_done is not None and entry_done.finalizing is False
+            assert mock_rl.await_count == 1
+            await handler.shutdown(timeout=0.5)
+
+        asyncio.run(_run_finalizing_test())
+
+    # 5. Stalled persistence worker does not keep asyncio.run open past shutdown budget (4903462330)
+    c_stall = add_challenge("web/stall_io", challenge_id=74, points=100, workspace_root=temp_workspace)["root"]
+    (c_stall / "flag.txt").write_text("flag{stall}", encoding="utf-8")
+    stall_release = threading.Event()
+
+    def _stalled_update(*_args: Any, **_kwargs: Any) -> bool:
+        stall_release.wait(timeout=1.0)
+        return True
+
+    async def _run_stalled_persistence(mp: pytest.MonkeyPatch) -> WatcherSubmissionState:
+        mock_ok = AsyncMock(return_value={"success": True, "data": {"status": "correct", "message": "OK"}})
+        handler = _make_handler(
+            temp_workspace,
+            mock_ok,
+            limits=WatcherLimits(debounce_seconds=0.0, shutdown_timeout_seconds=0.05),
+        )
+        mp.setattr("src.watch_daemon.update_challenge_meta", _stalled_update)
+        state = await handler._submit_async(c_stall / "flag.txt", "flag{stall}")
+        await handler.shutdown(timeout=0.05)
+        assert mock_ok.await_count == 1
+        return state  # type: ignore[return-value]
+
+    with monkeypatch.context() as mp:
+        try:
+            t0 = time.monotonic()
+            res_state = asyncio.run(_run_stalled_persistence(mp))
+            elapsed = time.monotonic() - t0
+            assert res_state == WatcherSubmissionState.LOCAL_PERSISTENCE_FAILURE
+            assert elapsed < 0.25
+        finally:
+            stall_release.set()

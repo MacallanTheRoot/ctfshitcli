@@ -315,10 +315,7 @@ def _resolve_offline_expected_origin(ctx_obj: dict, workspace_root: Path) -> Opt
     raw_url = resolve_event_url(env_path=ctx_obj.get("env"), workspace_root=workspace_root)
     if not raw_url:
         return None
-    try:
-        return canonical_event_origin(raw_url)
-    except ValueError:
-        return None
+    return canonical_event_origin(raw_url)
 
 
 @cli.command("list")
@@ -343,7 +340,11 @@ def cmd_list(ctx, category, flat, no_cache, offline):
             render_error("No Cache", "Run 'ctf sync --offline' first.")
             sys.exit(1)
 
-        expected_origin = _resolve_offline_expected_origin(ctx.obj, root)
+        try:
+            expected_origin = _resolve_offline_expected_origin(ctx.obj, root)
+        except ValueError as e:
+            render_error("Configuration Error", str(e))
+            sys.exit(1)
         inspection = inspect_cache(root, expected_origin=expected_origin)
         if inspection.status == "missing":
             render_error("No Cache", "Run 'ctf sync --offline' first.")
@@ -360,8 +361,7 @@ def cmd_list(ctx, category, flat, no_cache, offline):
 
         try:
             with OfflineCache(root, read_only=True, expected_origin=expected_origin) as cache:
-                challenges = cache.get_challenges(category)
-                cache_meta = cache.get_metadata()
+                challenges, cache_meta = cache.get_challenges_with_metadata(category)
         except (OfflineCacheError, OSError) as e:
             render_error("Offline Cache Error", str(e))
             sys.exit(1)

@@ -6,6 +6,7 @@ import os
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -374,3 +375,36 @@ def test_cache_concurrent_create_preserves_other_cache_and_enforces_wal_storage_
     finally:
         reader.execute("ROLLBACK;")
         reader.close()
+
+
+def test_get_challenges_with_metadata_reads_single_snapshot(tmp_path: Path) -> None:
+    """Concurrent sync commit between row read and metadata read must not produce a torn snapshot (4903462304)."""
+    ws = tmp_path / "snapshot_ws"
+    ws.mkdir()
+    with OfflineCache(ws) as cache:
+        cache.replace_snapshot(
+            [{"id": 1, "name": "Alpha", "category": "web", "value": 100, "solved_by_me": False}],
+            solved_team_ids=None,
+        )
+
+    with OfflineCache(ws, read_only=True) as ro_cache:
+        orig_get_meta = ro_cache.get_metadata
+        synced = False
+
+        def _interleaved_get_meta() -> Any:
+            nonlocal synced
+            if not synced:
+                synced = True
+                with OfflineCache(ws) as writer:
+                    writer.replace_snapshot(
+                        [{"id": 1, "name": "Alpha", "category": "web", "value": 100, "solved_by_me": False}],
+                        solved_team_ids={1},
+                    )
+            return orig_get_meta()
+
+        ro_cache.get_metadata = _interleaved_get_meta  # type: ignore[method-assign]
+        rows, meta = ro_cache.get_challenges_with_metadata()
+
+    assert len(rows) == 1
+    assert rows[0]["solved_by_team"] is None
+    assert meta.team_state == "unavailable"

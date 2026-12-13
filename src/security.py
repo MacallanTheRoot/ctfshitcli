@@ -340,7 +340,13 @@ def directory_write_lock(
                         if exc.errno not in (errno.ENOSYS, errno.EOPNOTSUPP, errno.ENOTSUP, errno.EINVAL):
                             raise
                 else:
+                    first_attempt = True
                     while True:
+                        if not first_attempt and time.monotonic() >= deadline:
+                            raise TimeoutError(
+                                f"Timed out acquiring directory flock for {resolved_dir}"
+                            )
+                        first_attempt = False
                         try:
                             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                             flock_acquired = True

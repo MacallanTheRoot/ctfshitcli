@@ -205,3 +205,39 @@ def test_offline_list_resolves_env_fallback_and_exported_ctf_url_without_token(
     res_match = cli_runner.invoke(cli, ["--env", str(empty_env), "list", "--offline"])
     assert res_match.exit_code == 0
     assert "ChalA" in strip_ansi(res_match.output)
+
+
+def test_offline_list_malformed_url_handling(
+    cli_runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Malformed URL candidates must fall back to valid candidates or fail with a configuration
+    error rather than silently disabling event identity checks (4903462299).
+    """
+    ws = tmp_path / "bad_url_ws"
+    ws.mkdir()
+    (ws / ".ctf_config.json").write_text(json.dumps({"ctf_url": "not-a-url"}), encoding="utf-8")
+    (ws / ".env").write_text("CTF_URL=https://event-b.example\n", encoding="utf-8")
+
+    origin_a = canonical_event_origin("https://event-a.example")
+    with OfflineCache(ws, expected_origin=origin_a) as cache:
+        cache.replace_snapshot(
+            [{"id": 1, "name": "ChalA", "category": "web", "value": 100, "solved_by_me": False}],
+            event_origin=origin_a,
+        )
+
+    monkeypatch.delenv("CTF_URL", raising=False)
+    monkeypatch.chdir(ws)
+
+    # 1. Malformed workspace URL falls back to valid .env (event B) and rejects event A cache
+    res_fallback = cli_runner.invoke(cli, ["list", "--offline"])
+    assert res_fallback.exit_code == 1
+    assert "Offline Cache Error" in strip_ansi(res_fallback.output)
+
+    # 2. Malformed workspace URL with NO valid fallback reports Configuration Error
+    (ws / ".env").unlink()
+    res_bad_only = cli_runner.invoke(cli, ["list", "--offline"])
+    assert res_bad_only.exit_code == 1
+    assert "Configuration Error" in strip_ansi(res_bad_only.output)

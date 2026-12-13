@@ -833,7 +833,12 @@ def update_challenge_meta(
                     raise ValueError(f"Invalid {CHALLENGE_META_FILENAME}: expected JSON object.")
                 if expected_challenge_id is not None:
                     actual_id = data.get("id")
-                    if isinstance(actual_id, bool) or actual_id != expected_challenge_id:
+                    if (
+                        not isinstance(actual_id, int)
+                        or isinstance(actual_id, bool)
+                        or actual_id <= 0
+                        or actual_id != expected_challenge_id
+                    ):
                         raise ValueError(
                             f"Challenge identity mismatch in {CHALLENGE_META_FILENAME}: "
                             f"expected {expected_challenge_id}, got {actual_id!r}"
@@ -868,7 +873,12 @@ def update_challenge_meta(
                 raise ValueError(f"Invalid {CHALLENGE_META_FILENAME}: expected JSON object.")
             if expected_challenge_id is not None:
                 actual_id = data.get("id")
-                if isinstance(actual_id, bool) or actual_id != expected_challenge_id:
+                if (
+                    not isinstance(actual_id, int)
+                    or isinstance(actual_id, bool)
+                    or actual_id <= 0
+                    or actual_id != expected_challenge_id
+                ):
                     raise ValueError(
                         f"Challenge identity mismatch in {CHALLENGE_META_FILENAME}: "
                         f"expected {expected_challenge_id}, got {actual_id!r}"

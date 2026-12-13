@@ -132,6 +132,7 @@ class DedupEntry:
     remote_outcome: Optional[SubmissionOutcome] = None
     local_metadata_persisted: Optional[bool] = None
     local_history_persisted: Optional[bool] = None
+    finalizing: bool = False
 
 
 @dataclass(frozen=True)
@@ -204,6 +205,8 @@ def _scan_builtin_prefix_flags(
     *,
     max_flag_chars: int,
     max_matches: int,
+    allow_empty_payload: bool = False,
+    line_separators: str = "\r\n",
 ) -> Tuple[List[str], bool]:
     """
     Guaranteed O(n) single-pass scanner for `<prefix>{...}` flags across lines.
@@ -218,7 +221,12 @@ def _scan_builtin_prefix_flags(
     results: List[str] = []
     truncated = False
 
-    for line in content.splitlines():
+    if line_separators == "\n":
+        segments = content.split("\n")
+    else:
+        segments = re.split(r"[\r\n]+", content)
+
+    for line in segments:
         if "}" not in line:
             continue
         pos = 0
@@ -231,7 +239,7 @@ def _scan_builtin_prefix_flags(
                 next_close = line.find("}", next_close + 1)
             if next_close == -1:
                 break
-            if next_close == match.end():
+            if next_close == match.end() and not allow_empty_payload:
                 pos = next_close + 1
                 continue
             cand_len = next_close + 1 - match.start()
@@ -317,6 +325,8 @@ def compile_flag_extractor(
                 (prefix,),
                 max_flag_chars=effective_limits.max_flag_chars,
                 max_matches=effective_limits.max_matches_per_event,
+                allow_empty_payload=False,
+                line_separators="\r\n",
             )
 
         return display_pattern, _extract_prefix
@@ -328,6 +338,8 @@ def compile_flag_extractor(
                 ("flag", "CTF"),
                 max_flag_chars=effective_limits.max_flag_chars,
                 max_matches=effective_limits.max_matches_per_event,
+                allow_empty_payload=True,
+                line_separators="\n",
             )
 
         return DEFAULT_PATTERN, _extract_default
@@ -567,6 +579,7 @@ class FlagFileHandler(FileSystemEventHandler):
         self._pending_submissions: Deque[_PendingSubmission] = deque()
         self._dedup: Dict[DedupKey, DedupEntry] = {}
         self._active_tasks: Set[asyncio.Task[Any]] = set()
+        self._persist_threads: Set[threading.Thread] = set()
         self._worker_task: Optional[asyncio.Task[Any]] = None
         self._wakeup_event: Optional[asyncio.Event] = None
         self._idle_event: Optional[asyncio.Event] = None
@@ -707,6 +720,7 @@ class FlagFileHandler(FileSystemEventHandler):
             key
             for key, entry in self._dedup.items()
             if entry.state == WatcherSubmissionState.DEFINITE_TRANSIENT_REJECTION
+            and not entry.finalizing
             and now >= entry.not_before
         ]
         for key in expired_keys:
@@ -724,6 +738,8 @@ class FlagFileHandler(FileSystemEventHandler):
         entry = self._dedup.get(dedup_key)
         if entry is None:
             return self._can_insert_dedup_locked(now)
+        if entry.finalizing:
+            return False
 
         if entry.state == WatcherSubmissionState.DEFINITE_TRANSIENT_REJECTION:
             if now < entry.not_before:
@@ -963,6 +979,59 @@ class FlagFileHandler(FileSystemEventHandler):
             observed_at=obs_time,
         )
 
+    async def _run_bounded_persistence(
+        self,
+        fn: Callable[..., Any],
+        *args: Any,
+        timeout: float,
+        **kwargs: Any,
+    ) -> Any:
+        """
+        Execute blocking local persistence in a bounded daemon thread so stalled
+        file I/O cannot hold the default executor / `asyncio.run` open past shutdown.
+        """
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[Any] = loop.create_future()
+        max_threads = max(2, self.limits.max_in_flight_submissions * 2)
+
+        def _worker() -> None:
+            try:
+                res = fn(*args, **kwargs)
+            except BaseException as exc:
+                try:
+                    loop.call_soon_threadsafe(lambda e=exc: fut.set_exception(e) if not fut.done() else None)
+                except RuntimeError:
+                    pass
+            else:
+                try:
+                    loop.call_soon_threadsafe(lambda r=res: fut.set_result(r) if not fut.done() else None)
+                except RuntimeError:
+                    pass
+            finally:
+                with self._state_lock:
+                    self._persist_threads.discard(threading.current_thread())
+
+        thread = threading.Thread(target=_worker, name="ctf-watch-persist", daemon=True)
+        with self._state_lock:
+            stale = [t for t in self._persist_threads if not t.is_alive()]
+            for t in stale:
+                self._persist_threads.discard(t)
+            if len(self._persist_threads) >= max_threads:
+                raise TimeoutError("Local persistence worker capacity reached.")
+            self._persist_threads.add(thread)
+
+        try:
+            thread.start()
+        except Exception:
+            with self._state_lock:
+                self._persist_threads.discard(thread)
+            raise
+
+        try:
+            return await asyncio.wait_for(fut, timeout=max(0.0, timeout))
+        except asyncio.TimeoutError as exc:
+            raise TimeoutError(f"Local persistence timed out after {timeout:.2f}s") from exc
+
     async def _execute_submission(
         self,
         *,
@@ -1056,92 +1125,124 @@ class FlagFileHandler(FileSystemEventHandler):
                 remote_outcome=outcome,
                 local_metadata_persisted=None,
                 local_history_persisted=None,
+                finalizing=True,
             )
 
         local_meta_ok: Optional[bool] = None
         local_hist_ok: Optional[bool] = None
         persist_timeout = self.limits.shutdown_timeout_seconds
-
-        if outcome == SubmissionOutcome.CORRECT:
-            console.print(f"  [bold green]✔ Correct![/bold green] {_safe_markup_text(normalized.message)}")
-            try:
-                local_meta_ok = await asyncio.to_thread(
-                    update_challenge_meta,
-                    challenge_dir,
-                    expected_challenge_id=challenge_id,
-                    lock_timeout=persist_timeout,
-                    solved=True,
-                    flag=flag,
-                )
-                if not local_meta_ok:
-                    console.print("  [yellow]⚠ Could not update .challenge.json: file not found.[/yellow]")
-            except (OSError, ValueError, TimeoutError) as exc:
-                local_meta_ok = False
-                logger.error("WatchDaemon: Failed to update .challenge.json: %s", redact_text(str(exc)))
-                console.print(
-                    f"  [yellow]⚠ Could not update .challenge.json:[/yellow] {_safe_markup_text(redact_text(str(exc)))}"
-                )
-
-        elif outcome == SubmissionOutcome.ALREADY_SOLVED:
-            console.print(f"  [bold yellow]★ Already Solved![/bold yellow] {_safe_markup_text(normalized.message)}")
-            try:
-                local_meta_ok = await asyncio.to_thread(
-                    update_challenge_meta,
-                    challenge_dir,
-                    expected_challenge_id=challenge_id,
-                    lock_timeout=persist_timeout,
-                    solved=True,
-                )
-                if not local_meta_ok:
-                    console.print("  [yellow]⚠ Could not update .challenge.json: file not found.[/yellow]")
-            except (OSError, ValueError, TimeoutError) as exc:
-                local_meta_ok = False
-                logger.error("WatchDaemon: Failed to update .challenge.json: %s", redact_text(str(exc)))
-
-        elif outcome == SubmissionOutcome.INCORRECT:
-            console.print(f"  [bold red]✗ Incorrect.[/bold red] {_safe_markup_text(normalized.message)}")
-
-        elif outcome in (SubmissionOutcome.PAUSED, SubmissionOutcome.RATELIMITED):
-            label = "Competition Paused" if outcome == SubmissionOutcome.PAUSED else "Rate Limited"
-            console.print(f"  [yellow]⏳ {label}:[/yellow] {_safe_markup_text(normalized.message)}")
-
-        elif outcome == SubmissionOutcome.ERROR:
-            console.print(f"  [red]✗ API Error:[/red] {_safe_markup_text(normalized.message)}")
-
-        else:
-            console.print(f"  [yellow]? Outcome Unknown:[/yellow] {_safe_markup_text(normalized.message)}")
+        finalized_normally = False
 
         try:
-            local_hist_ok = await asyncio.to_thread(
-                log_attempt,
-                challenge_dir=challenge_dir,
-                challenge_id=challenge_id,
-                challenge_name=challenge_name,
-                flag=flag,
-                result=outcome.value,
-                message=normalized.message or normalized.error or "",
-                source="watch",
-                expected_challenge_id=challenge_id,
-                lock_timeout=persist_timeout,
-            )
-        except Exception as exc:
-            local_hist_ok = False
-            logger.error("WatchDaemon: Failed to persist attempts.json: %s", redact_text(str(exc)))
+            if outcome == SubmissionOutcome.CORRECT:
+                console.print(f"  [bold green]✔ Correct![/bold green] {_safe_markup_text(normalized.message)}")
+                try:
+                    local_meta_ok = await self._run_bounded_persistence(
+                        update_challenge_meta,
+                        challenge_dir,
+                        expected_challenge_id=challenge_id,
+                        lock_timeout=persist_timeout,
+                        timeout=persist_timeout,
+                        solved=True,
+                        flag=flag,
+                    )
+                    if not local_meta_ok:
+                        console.print("  [yellow]⚠ Could not update .challenge.json: file not found.[/yellow]")
+                except (OSError, ValueError, TimeoutError) as exc:
+                    local_meta_ok = False
+                    logger.error("WatchDaemon: Failed to update .challenge.json: %s", redact_text(str(exc)))
+                    console.print(
+                        f"  [yellow]⚠ Could not update .challenge.json:[/yellow] {_safe_markup_text(redact_text(str(exc)))}"
+                    )
 
-        if not local_hist_ok:
-            console.print("  [yellow]⚠ Could not persist local submission history (attempts.json).[/yellow]")
+            elif outcome == SubmissionOutcome.ALREADY_SOLVED:
+                console.print(f"  [bold yellow]★ Already Solved![/bold yellow] {_safe_markup_text(normalized.message)}")
+                try:
+                    local_meta_ok = await self._run_bounded_persistence(
+                        update_challenge_meta,
+                        challenge_dir,
+                        expected_challenge_id=challenge_id,
+                        lock_timeout=persist_timeout,
+                        timeout=persist_timeout,
+                        solved=True,
+                    )
+                    if not local_meta_ok:
+                        console.print("  [yellow]⚠ Could not update .challenge.json: file not found.[/yellow]")
+                except (OSError, ValueError, TimeoutError) as exc:
+                    local_meta_ok = False
+                    logger.error("WatchDaemon: Failed to update .challenge.json: %s", redact_text(str(exc)))
 
-        final_state = self._classify_final_state(normalized, local_meta_ok=local_meta_ok, local_hist_ok=local_hist_ok)
-        with self._state_lock:
-            self._dedup[dedup_key] = DedupEntry(
-                state=final_state,
-                updated_at=max(now, observed_at),
-                not_before=not_before,
-                file_signature=file_signature,
-                remote_outcome=outcome,
-                local_metadata_persisted=local_meta_ok,
-                local_history_persisted=local_hist_ok,
-            )
+            elif outcome == SubmissionOutcome.INCORRECT:
+                console.print(f"  [bold red]✗ Incorrect.[/bold red] {_safe_markup_text(normalized.message)}")
+
+            elif outcome in (SubmissionOutcome.PAUSED, SubmissionOutcome.RATELIMITED):
+                label = "Competition Paused" if outcome == SubmissionOutcome.PAUSED else "Rate Limited"
+                console.print(f"  [yellow]⏳ {label}:[/yellow] {_safe_markup_text(normalized.message)}")
+
+            elif outcome == SubmissionOutcome.ERROR:
+                console.print(f"  [red]✗ API Error:[/red] {_safe_markup_text(normalized.message)}")
+
+            else:
+                console.print(f"  [yellow]? Outcome Unknown:[/yellow] {_safe_markup_text(normalized.message)}")
+
+            try:
+                local_hist_ok = await self._run_bounded_persistence(
+                    log_attempt,
+                    challenge_dir=challenge_dir,
+                    challenge_id=challenge_id,
+                    challenge_name=challenge_name,
+                    flag=flag,
+                    result=outcome.value,
+                    message=normalized.message or normalized.error or "",
+                    source="watch",
+                    expected_challenge_id=challenge_id,
+                    lock_timeout=persist_timeout,
+                    timeout=persist_timeout,
+                )
+            except Exception as exc:
+                local_hist_ok = False
+                logger.error("WatchDaemon: Failed to persist attempts.json: %s", redact_text(str(exc)))
+
+            if not local_hist_ok:
+                console.print("  [yellow]⚠ Could not persist local submission history (attempts.json).[/yellow]")
+
+            final_state = self._classify_final_state(normalized, local_meta_ok=local_meta_ok, local_hist_ok=local_hist_ok)
+            with self._state_lock:
+                self._dedup[dedup_key] = DedupEntry(
+                    state=final_state,
+                    updated_at=max(now, observed_at),
+                    not_before=not_before,
+                    file_signature=file_signature,
+                    remote_outcome=outcome,
+                    local_metadata_persisted=local_meta_ok,
+                    local_history_persisted=local_hist_ok,
+                    finalizing=False,
+                )
+            finalized_normally = True
+        finally:
+            if not finalized_normally:
+                cancelled_meta_ok = (
+                    False
+                    if (outcome in (SubmissionOutcome.CORRECT, SubmissionOutcome.ALREADY_SOLVED) and local_meta_ok is None)
+                    else local_meta_ok
+                )
+                cancelled_hist_ok = False if local_hist_ok is None else local_hist_ok
+                fallback_state = self._classify_final_state(
+                    normalized,
+                    local_meta_ok=cancelled_meta_ok,
+                    local_hist_ok=cancelled_hist_ok,
+                )
+                with self._state_lock:
+                    self._dedup[dedup_key] = DedupEntry(
+                        state=fallback_state,
+                        updated_at=max(now, observed_at),
+                        not_before=not_before,
+                        file_signature=file_signature,
+                        remote_outcome=outcome,
+                        local_metadata_persisted=cancelled_meta_ok,
+                        local_history_persisted=cancelled_hist_ok,
+                        finalizing=False,
+                    )
 
         if outcome == SubmissionOutcome.CORRECT:
             webhook_url = self.config.discord_webhook_url
@@ -1204,6 +1305,7 @@ class FlagFileHandler(FileSystemEventHandler):
                 remote_outcome=entry.remote_outcome,
                 local_metadata_persisted=entry.local_metadata_persisted,
                 local_history_persisted=entry.local_history_persisted,
+                finalizing=entry.finalizing,
             )
 
     def begin_shutdown(self) -> None:
@@ -1237,6 +1339,7 @@ class FlagFileHandler(FileSystemEventHandler):
     async def shutdown(self, timeout: Optional[float] = None) -> None:
         """Drain or cancel tracked submission and worker tasks within `timeout`."""
         eff_timeout = self.limits.shutdown_timeout_seconds if timeout is None else timeout
+        deadline = time.monotonic() + max(0.0, eff_timeout)
         self.begin_shutdown()
 
         with self._state_lock:
@@ -1246,7 +1349,7 @@ class FlagFileHandler(FileSystemEventHandler):
             try:
                 await asyncio.wait_for(
                     asyncio.gather(*active, return_exceptions=True),
-                    timeout=eff_timeout,
+                    timeout=max(0.0, deadline - time.monotonic()),
                 )
             except asyncio.TimeoutError:
                 for task in active:
@@ -1260,6 +1363,22 @@ class FlagFileHandler(FileSystemEventHandler):
                 await self._worker_task
             except asyncio.CancelledError:
                 pass
+
+        while True:
+            with self._state_lock:
+                alive = [t for t in self._persist_threads if t.is_alive()]
+                self._persist_threads.intersection_update(alive)
+            if not alive:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                logger.warning(
+                    "WatchDaemon: %d local persistence worker(s) still blocked in OS I/O after %.2fs shutdown budget.",
+                    len(alive),
+                    eff_timeout,
+                )
+                break
+            await asyncio.sleep(min(0.01, remaining))
 
 
 async def start_watch_daemon(

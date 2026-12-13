@@ -161,7 +161,14 @@ def log_attempt(
                 with directory_write_lock(chal_dir, dir_fd=dir_fd, timeout=lock_timeout):
                     if expected_challenge_id is not None:
                         meta = read_safe_json_at_fd(dir_fd, ".challenge.json", max_bytes=MAX_META_JSON_BYTES)
-                        if not isinstance(meta, dict) or isinstance(meta.get("id"), bool) or meta.get("id") != expected_challenge_id:
+                        actual_id = meta.get("id") if isinstance(meta, dict) else None
+                        if (
+                            not isinstance(meta, dict)
+                            or not isinstance(actual_id, int)
+                            or isinstance(actual_id, bool)
+                            or actual_id <= 0
+                            or actual_id != expected_challenge_id
+                        ):
                             logger.warning(
                                 "Skipping %s write in %s: challenge identity mismatch",
                                 ATTEMPTS_FILENAME,
@@ -204,7 +211,14 @@ def log_attempt(
             with directory_write_lock(chal_dir, timeout=lock_timeout):
                 if expected_challenge_id is not None:
                     meta = read_safe_json_file(chal_dir / ".challenge.json", max_bytes=MAX_META_JSON_BYTES)
-                    if not isinstance(meta, dict) or isinstance(meta.get("id"), bool) or meta.get("id") != expected_challenge_id:
+                    actual_id = meta.get("id") if isinstance(meta, dict) else None
+                    if (
+                        not isinstance(meta, dict)
+                        or not isinstance(actual_id, int)
+                        or isinstance(actual_id, bool)
+                        or actual_id <= 0
+                        or actual_id != expected_challenge_id
+                    ):
                         logger.warning(
                             "Skipping %s write in %s: challenge identity mismatch",
                             ATTEMPTS_FILENAME,
