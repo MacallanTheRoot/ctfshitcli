@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
-from main import cli
+from ctfshitcli.cli import cli
 from tests.fixtures.helpers import strip_ansi
 from tests.fixtures.mock_gemini_server import MockGeminiServer
 
@@ -71,9 +71,8 @@ def test_ai_analyze_non_interactive_without_yes_exits_nonzero_without_hanging(
     (chal / ".challenge.json").write_text(json.dumps({"id": 1, "name": "demo"}), encoding="utf-8")
     (chal / "app.py").write_text("x = 1\n", encoding="utf-8")
 
-    repo_root = Path(__file__).resolve().parents[2]
     proc = subprocess.run(
-        [sys.executable, str(repo_root / "main.py"), "ai", "analyze"],
+        [sys.executable, "-m", "ctfshitcli", "ai", "analyze"],
         cwd=str(chal),
         stdin=subprocess.DEVNULL,
         capture_output=True,
@@ -109,8 +108,8 @@ async def test_ai_analyze_yes_flag_and_interactive_confirmation(
     monkeypatch: pytest.MonkeyPatch,
     mock_gemini_server: MockGeminiServer,
 ) -> None:
-    from src import ai_assistant
-    from src.security import parse_http_origin
+    from ctfshitcli import ai_assistant
+    from ctfshitcli.security import parse_http_origin
 
     ws = tmp_path / "ws"
     ws.mkdir()

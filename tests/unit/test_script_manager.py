@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from src.script_manager import generate_script, get_available_scripts, sanitize_tar_member_mode
+from ctfshitcli.script_manager import generate_script, get_available_scripts, sanitize_tar_member_mode
 
 
 @pytest.mark.unit

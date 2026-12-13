@@ -14,9 +14,9 @@ from unittest.mock import patch
 import pytest
 from click.testing import CliRunner
 
-from main import cli
-from src import hint_manager, submission_history, ui_renderer
-from src.submission_outcomes import (
+from ctfshitcli import hint_manager, submission_history, ui_renderer
+from ctfshitcli.cli import cli
+from ctfshitcli.submission_outcomes import (
     EXIT_AMBIGUOUS,
     EXIT_API_ERROR,
     EXIT_NOT_ACCEPTED,
@@ -24,7 +24,7 @@ from src.submission_outcomes import (
     EXIT_RATE_LIMITED_OR_PAUSED,
     bulk_exit_code,
 )
-from src.workspace_manager import init_workspace
+from ctfshitcli.workspace_manager import init_workspace
 from tests.fixtures.helpers import strip_ansi
 from tests.fixtures.mock_ctfd_server import MockCTFdServer
 
@@ -58,7 +58,6 @@ def test_def005_script_generate_all_paths_and_subprocess_exit_codes(
     cli_runner: CliRunner,
     tmp_path: Path,
 ) -> None:
-    repo_root = Path(__file__).resolve().parents[2]
     out_dir = tmp_path / "scripts_out"
     out_dir.mkdir()
     unrelated = out_dir / "keep_me.txt"
@@ -72,7 +71,7 @@ def test_def005_script_generate_all_paths_and_subprocess_exit_codes(
 
     # 2. Standalone subprocess check for unknown script
     proc_unk = subprocess.run(
-        [sys.executable, str(repo_root / "main.py"), "script", "generate", "nonexistent_script_name"],
+        [sys.executable, "-m", "ctfshitcli", "script", "generate", "nonexistent_script_name"],
         cwd=str(tmp_path),
         capture_output=True,
         text=True,
@@ -109,7 +108,7 @@ def test_def005_script_generate_all_paths_and_subprocess_exit_codes(
         assert outside.read_text(encoding="utf-8") == "# outside\n"
 
     # 7. Failed output publication -> exit 1 (use an unused script name)
-    with patch("src.script_manager.write_text_file_exclusive", side_effect=OSError("disk full")):
+    with patch("ctfshitcli.script_manager.write_text_file_exclusive", side_effect=OSError("disk full")):
         res_io = cli_runner.invoke(cli, ["script", "generate", "xor_bruteforce", "--out", str(out_dir)])
         assert res_io.exit_code == 1
 

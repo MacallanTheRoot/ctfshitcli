@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Dict, Optional, Sequence
 
-from src.api_client import (
+from ctfshitcli.api_client import (
     AmbiguousRequestError,
     APIError,
     AuthenticationError,
@@ -21,7 +21,7 @@ from src.api_client import (
     ResponseValidationError,
     ServerError,
 )
-from src.security import redact_text
+from ctfshitcli.security import redact_text
 
 EXIT_OK = 0
 EXIT_NOT_ACCEPTED = 1

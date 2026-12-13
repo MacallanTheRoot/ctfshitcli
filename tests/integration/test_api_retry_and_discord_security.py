@@ -11,9 +11,9 @@ import aiohttp
 import pytest
 from aiohttp import web
 
-from src.api_client import APIError, CTFdAPIClient, RateLimitError, ServerError
-from src.config_manager import CTFdConfig
-from src.discord_notifier import send_flag_notification
+from ctfshitcli.api_client import APIError, CTFdAPIClient, RateLimitError, ServerError
+from ctfshitcli.config_manager import CTFdConfig
+from ctfshitcli.discord_notifier import send_flag_notification
 from tests.fixtures.mock_ctfd_server import MockCTFdServer
 
 # ── SEC-07: Discord webhook validation, redirect rejection, allowed_mentions ──
@@ -75,7 +75,7 @@ async def test_sec07_notifier_rejects_invalid_url_before_session(
         raise AssertionError("ClientSession must not be created for invalid webhook URL")
 
     with monkeypatch.context() as mp:
-        mp.setattr("src.discord_notifier.aiohttp.ClientSession", _forbid_session)
+        mp.setattr("ctfshitcli.discord_notifier.aiohttp.ClientSession", _forbid_session)
         with caplog.at_level(logging.WARNING):
             await send_flag_notification(
                 webhook_url="http://169.254.169.254/latest/meta-data",
@@ -113,7 +113,7 @@ async def test_sec07_notifier_sends_allowed_mentions_and_rejects_redirects(
         with monkeypatch.context() as mp:
             # Allow test to route validated Discord URL to local loopback server
             mp.setattr(
-                "src.discord_notifier.validate_discord_webhook_url",
+                "ctfshitcli.discord_notifier.validate_discord_webhook_url",
                 lambda u: u,
             )
             post_kwargs: list[dict[str, Any]] = []
@@ -130,7 +130,7 @@ async def test_sec07_notifier_sends_allowed_mentions_and_rejects_redirects(
                 sess.post = _recording_post  # type: ignore[method-assign]
                 return sess
 
-            mp.setattr("src.discord_notifier.aiohttp.ClientSession", _wrapped_session)
+            mp.setattr("ctfshitcli.discord_notifier.aiohttp.ClientSession", _wrapped_session)
 
             await send_flag_notification(
                 webhook_url=f"http://127.0.0.1:{port}/api/webhooks/123456/tok_abc",
@@ -171,7 +171,7 @@ async def test_sec09_post_requests_do_not_retry_on_5xx_429_or_connection_error(
         sleeps.append(delay)
 
     with monkeypatch.context() as mp:
-        mp.setattr("src.api_client.asyncio.sleep", _fast_sleep)
+        mp.setattr("ctfshitcli.api_client.asyncio.sleep", _fast_sleep)
 
         mock_ctfd_server.queue_response("POST", "/api/v1/challenges/attempt", 500, {"message": "Err"})
         mock_ctfd_server.queue_response("POST", "/api/v1/unlocks", 429, {"message": "Slow"}, headers={"Retry-After": "5"})
@@ -208,7 +208,7 @@ async def test_sec09_get_429_honors_and_rejects_excessive_retry_after(
         sleeps.append(delay)
 
     with monkeypatch.context() as mp:
-        mp.setattr("src.api_client.asyncio.sleep", _record_sleep)
+        mp.setattr("ctfshitcli.api_client.asyncio.sleep", _record_sleep)
 
         mock_ctfd_server.queue_response("GET", "/api/v1/challenges", 429, {"message": "Wait"}, headers={"Retry-After": "7"})
         mock_ctfd_server.queue_response("GET", "/api/v1/challenges", 429, {"message": "WaitLong"}, headers={"Retry-After": "9999"})

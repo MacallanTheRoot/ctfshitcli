@@ -9,8 +9,8 @@ from typing import Any
 
 import pytest
 
-from src import submission_history, ui_renderer
-from src.api_client import (
+from ctfshitcli import submission_history, ui_renderer
+from ctfshitcli.api_client import (
     AmbiguousRequestError,
     APIError,
     AuthenticationError,
@@ -20,7 +20,7 @@ from src.api_client import (
     ResponseValidationError,
     ServerError,
 )
-from src.submission_outcomes import (
+from ctfshitcli.submission_outcomes import (
     EXIT_AMBIGUOUS,
     EXIT_API_ERROR,
     EXIT_NOT_ACCEPTED,
@@ -32,7 +32,7 @@ from src.submission_outcomes import (
     normalize_submission_response,
     submit_exit_code,
 )
-from src.workspace_manager import add_challenge
+from ctfshitcli.workspace_manager import add_challenge
 from tests.fixtures.helpers import strip_ansi
 
 

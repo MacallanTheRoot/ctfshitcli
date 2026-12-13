@@ -8,7 +8,7 @@ from typing import Any, Iterator
 
 import pytest
 
-from src import security, submission_history, workspace_manager
+from ctfshitcli import security, submission_history, workspace_manager
 
 
 @pytest.mark.unit

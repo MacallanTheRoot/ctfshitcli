@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from src.config_manager import (
+from ctfshitcli.config_manager import (
     ConfigManager,
     CTFdConfig,
     WorkspaceConfigError,
@@ -225,7 +225,7 @@ def test_config_source_precedence_and_pr9_review3_findings(
     - 4905335714: Incomplete workspace with valid ctf_url does not silently switch to .env Event B.
     - 4905335715: JSON null in .ctf_config.json raises WorkspaceConfigError.
     """
-    from src.config_manager import resolve_event_url
+    from ctfshitcli.config_manager import resolve_event_url
 
     monkeypatch.setenv("CTF_URL", "https://exported.example.invalid")
     monkeypatch.setenv("CTF_TOKEN", "ctfd_exported_tok")

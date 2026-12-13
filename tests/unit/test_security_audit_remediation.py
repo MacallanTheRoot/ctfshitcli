@@ -11,13 +11,13 @@ from typing import Any
 import pytest
 from rich.console import Console
 
-from src import ui_renderer
-from src.ai_assistant import AIAnalysisError, prepare_analysis_manifest, render_analysis_preview
-from src.hint_manager import HintManager, render_hint_unlocked, render_hints_table
-from src.script_manager import generate_script
-from src.security import parse_http_origin, supports_dir_fd
-from src.submission_history import render_submission_history as render_history_table
-from src.workspace_manager import _solve_web_template
+from ctfshitcli import ui_renderer
+from ctfshitcli.ai_assistant import AIAnalysisError, prepare_analysis_manifest, render_analysis_preview
+from ctfshitcli.hint_manager import HintManager, render_hint_unlocked, render_hints_table
+from ctfshitcli.script_manager import generate_script
+from ctfshitcli.security import parse_http_origin, supports_dir_fd
+from ctfshitcli.submission_history import render_submission_history as render_history_table
+from ctfshitcli.workspace_manager import _solve_web_template
 from tests.fixtures.helpers import strip_ansi
 
 # ── SEC-04-FU1: Mixed-radix IPv4 hostname rejection ───────────────────────────
@@ -118,7 +118,7 @@ def test_pr5_res3_root_identity_mismatch_fails_closed(
     root_resolved = chal.resolve()
     orig_stat = real_lstat(root_resolved)
 
-    from src import ai_assistant
+    from ctfshitcli import ai_assistant
 
     # 1. POSIX dir_fd path when both fd capabilities are supported
     if supports_dir_fd() and ai_assistant._SUPPORTS_SCANDIR_FD:
@@ -180,7 +180,7 @@ def test_pr6_4898168410_overlapping_configured_secret_and_flag_redaction(tmp_pat
         assert "inner" not in rel
         assert "[REDACTED]" in rel
 
-    from src import ai_assistant
+    from ctfshitcli import ai_assistant
 
     with ai_assistant.console.capture() as cap:
         render_analysis_preview(manifest, dry_run=True)

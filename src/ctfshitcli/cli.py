@@ -17,14 +17,14 @@ from typing import Optional
 
 from rich.markup import escape
 
-from src.security import (
+from ctfshitcli.security import (
     CredentialRedactionFilter,
     RedactingFormatter,
     is_sensitive_config_key,
     redact_value,
     sanitize_url,
 )
-from src.submission_outcomes import (
+from ctfshitcli.submission_outcomes import (
     EXIT_API_ERROR,
     EXIT_NOT_ACCEPTED,
     SubmissionOutcome,
@@ -51,20 +51,20 @@ def _slugify(text: str) -> str:
 
 import click
 
-from src.api_client import APIError, CTFdAPIClient
-from src.challenge_scraper import ChallengeScraper
-from src.config_manager import ConfigManager, WorkspaceConfigError, load_from_env, resolve_config, resolve_event_url
-from src.flag_submitter import FlagSubmitter
-from src.hint_manager import HintManager
-from src.offline_cache import (
+from ctfshitcli.api_client import APIError, CTFdAPIClient
+from ctfshitcli.challenge_scraper import ChallengeScraper
+from ctfshitcli.config_manager import ConfigManager, WorkspaceConfigError, load_from_env, resolve_config, resolve_event_url
+from ctfshitcli.flag_submitter import FlagSubmitter
+from ctfshitcli.hint_manager import HintManager
+from ctfshitcli.offline_cache import (
     OfflineCache,
     OfflineCacheError,
     canonical_event_origin,
     inspect_cache,
 )
-from src.scoreboard_tracker import ScoreboardTracker, default_change_callback
-from src.submission_history import find_attempts_result_for_challenge, render_submission_history
-from src.ui_renderer import (
+from ctfshitcli.scoreboard_tracker import ScoreboardTracker, default_change_callback
+from ctfshitcli.submission_history import find_attempts_result_for_challenge, render_submission_history
+from ctfshitcli.ui_renderer import (
     _safe_markup_text,
     console,
     print_header,
@@ -78,8 +78,8 @@ from src.ui_renderer import (
     render_warning,
     render_workspace_init,
 )
-from src.watch_daemon import start_watch_daemon
-from src.workspace_manager import (
+from ctfshitcli.watch_daemon import start_watch_daemon
+from ctfshitcli.workspace_manager import (
     CONFIG_KEY_ALIASES,
     add_challenge,
     detect_challenge_context,
@@ -87,7 +87,7 @@ from src.workspace_manager import (
     init_workspace,
     update_workspace_config,
 )
-from src.writeup_exporter import export_writeups_detailed
+from ctfshitcli.writeup_exporter import export_writeups_detailed
 
 # ── Logging ───────────────────────────────────────────────────────────────────
 
@@ -496,8 +496,8 @@ def cmd_pull(
     if max_file_mb > max_total_mb:
         raise click.UsageError("--max-file-mb cannot exceed --max-total-mb.", ctx=ctx)
 
-    from src.archive_security import ArchiveLimits
-    from src.file_downloader import DownloadBudget, DownloadLimits
+    from ctfshitcli.archive_security import ArchiveLimits
+    from ctfshitcli.file_downloader import DownloadBudget, DownloadLimits
 
     download_limits = DownloadLimits(
         max_file_bytes=max_file_mb * 1024 * 1024,
@@ -534,7 +534,7 @@ def cmd_pull(
                 TextColumn,
             )
 
-            from src.file_downloader import download_challenge_files
+            from ctfshitcli.file_downloader import download_challenge_files
 
             # Workspace root is required for add_challenge to know where to write
             workspace_root = find_workspace_root()
@@ -705,8 +705,8 @@ def cmd_pull(
     dest = (out or Path.cwd())
 
     async def _run():
-        from src.file_downloader import download_challenge_files
-        from src.ui_renderer import render_download_summary
+        from ctfshitcli.file_downloader import download_challenge_files
+        from ctfshitcli.ui_renderer import render_download_summary
         async with _make_client(config) as api:
             try:
                 downloaded = await download_challenge_files(
@@ -803,7 +803,7 @@ def cmd_submit(ctx, flag, challenge_id):
         submitter.display_single_result(result)
 
         if local_dir_matches:
-            from src.submission_history import log_attempt
+            from ctfshitcli.submission_history import log_attempt
             persisted_hist = log_attempt(
                 challenge_dir=Path.cwd(),
                 challenge_id=cid,
@@ -821,7 +821,7 @@ def cmd_submit(ctx, flag, challenge_id):
                 )
 
             if result.outcome in (SubmissionOutcome.CORRECT, SubmissionOutcome.ALREADY_SOLVED):
-                from src.workspace_manager import update_challenge_meta
+                from ctfshitcli.workspace_manager import update_challenge_meta
                 try:
                     if result.outcome == SubmissionOutcome.CORRECT:
                         updated = update_challenge_meta(solved=True, flag=flag)
@@ -1213,7 +1213,7 @@ def cmd_submissions(ctx, challenge_id):
         sys.exit(1)
 
     if valid_cwd_id == cid:
-        from src.submission_history import load_attempts_result
+        from ctfshitcli.submission_history import load_attempts_result
 
         load_res = load_attempts_result(Path.cwd())
         res = (Path.cwd(), load_res)
@@ -1308,8 +1308,8 @@ def cmd_sync(ctx, offline):
         import sqlite3
         from rich.status import Status
 
-        from src.api_client import AuthenticationError
-        from src.challenge_scraper import ChallengeScraper
+        from ctfshitcli.api_client import AuthenticationError
+        from ctfshitcli.challenge_scraper import ChallengeScraper
 
         async with _make_client(config) as api:
             scraper = ChallengeScraper(api)
@@ -1365,7 +1365,7 @@ def cmd_script_list():
     """List available CTF solution scripts."""
     from rich.table import Table as RTable
 
-    from src.script_manager import get_available_scripts
+    from ctfshitcli.script_manager import get_available_scripts
     
     scripts_by_category = get_available_scripts()
     
@@ -1396,7 +1396,7 @@ def cmd_script_list():
 @click.option("--force", "-f", is_flag=True, help="Overwrite existing script file.")
 def cmd_script_generate(script_name, out, force):
     """Generate a specific CTF solution script in the current directory."""
-    from src.script_manager import generate_script
+    from ctfshitcli.script_manager import generate_script
 
     dest = (out or Path.cwd())
     try:
@@ -1409,7 +1409,7 @@ def cmd_script_generate(script_name, out, force):
     except ValueError as e:
         render_error("Generation Failed", str(e))
         # Provide helpful hint
-        from src.script_manager import get_available_scripts
+        from ctfshitcli.script_manager import get_available_scripts
         available = []
         for cat_scripts in get_available_scripts().values():
             available.extend(cat_scripts.keys())
@@ -1478,7 +1478,7 @@ def cmd_ai_analyze(ctx, dry_run, yes):
     cwd = Path.cwd()
 
     async def _run():
-        from src.ai_assistant import analyze_challenge_with_llm
+        from ctfshitcli.ai_assistant import analyze_challenge_with_llm
 
         success = await analyze_challenge_with_llm(
             cwd,
@@ -1493,5 +1493,10 @@ def cmd_ai_analyze(ctx, dry_run, yes):
     sys.exit(asyncio.run(_run()))
 
 
-if __name__ == "__main__":
+def main() -> None:
+    """Installed entry point — called by the `ctf` console script."""
     cli(prog_name="ctf")
+
+
+if __name__ == "__main__":
+    main()

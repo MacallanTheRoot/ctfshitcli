@@ -8,11 +8,11 @@ from pathlib import Path
 
 import pytest
 
-from src.api_client import CTFdAPIClient
-from src.config_manager import ConfigManager, CTFdConfig
-from src.submission_history import load_attempts_result
-from src.watch_daemon import WatcherLimits, start_watch_daemon
-from src.workspace_manager import add_challenge, init_workspace
+from ctfshitcli.api_client import CTFdAPIClient
+from ctfshitcli.config_manager import ConfigManager, CTFdConfig
+from ctfshitcli.submission_history import load_attempts_result
+from ctfshitcli.watch_daemon import WatcherLimits, start_watch_daemon
+from ctfshitcli.workspace_manager import add_challenge, init_workspace
 from tests.fixtures.mock_ctfd_server import MockCTFdServer
 
 

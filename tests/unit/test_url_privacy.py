@@ -10,12 +10,12 @@ import pytest
 from click.testing import CliRunner
 from rich.console import Console
 
-import src.ui_renderer as ui_renderer
-from main import cli
-from src.config_manager import ConfigManager, CTFdConfig
-from src.security import redact_text, sanitize_url
-from src.ui_renderer import render_config_panel, render_workspace_init
-from src.workspace_manager import WORKSPACE_CONFIG_FILENAME, update_workspace_config
+import ctfshitcli.ui_renderer as ui_renderer
+from ctfshitcli.cli import cli
+from ctfshitcli.config_manager import ConfigManager, CTFdConfig
+from ctfshitcli.security import redact_text, sanitize_url
+from ctfshitcli.ui_renderer import render_config_panel, render_workspace_init
+from ctfshitcli.workspace_manager import WORKSPACE_CONFIG_FILENAME, update_workspace_config
 
 
 def _assert_no_canary(text: str, *canaries: str) -> None:

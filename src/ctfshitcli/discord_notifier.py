@@ -23,7 +23,7 @@ from typing import Any, Optional
 
 import aiohttp
 
-from src.security import (
+from ctfshitcli.security import (
     encode_bounded_json,
     redact_text,
     strip_control_chars,

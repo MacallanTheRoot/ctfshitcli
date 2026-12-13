@@ -8,7 +8,7 @@ from typing import List
 
 import pytest
 
-from src.api_client import (
+from ctfshitcli.api_client import (
     AmbiguousRequestError,
     APIError,
     AuthenticationError,
@@ -166,7 +166,7 @@ async def test_retryable_429_and_500_sequences(
         sleeps.append(delay)
         await real_sleep(0)
 
-    monkeypatch.setattr("src.api_client.asyncio.sleep", fast_sleep)
+    monkeypatch.setattr("ctfshitcli.api_client.asyncio.sleep", fast_sleep)
 
     # 429 then 200 succeeds
     mock_ctfd_server.queue_response("GET", "/api/v1/challenges", 429, {"message": "Slow down"})
@@ -233,7 +233,7 @@ async def test_connection_refused_and_timeout_raise_api_error(
     async def fast_sleep(_delay: float) -> None:
         await real_sleep(0)
 
-    monkeypatch.setattr("src.api_client.asyncio.sleep", fast_sleep)
+    monkeypatch.setattr("ctfshitcli.api_client.asyncio.sleep", fast_sleep)
 
     before_timeout = len(mock_ctfd_server.requests)
     async with CTFdAPIClient(

@@ -7,8 +7,8 @@ import logging
 import time
 from typing import Any, Dict, List, Optional
 
-from src.api_client import CTFdAPIClient, APIError
-from src.ui_renderer import (
+from ctfshitcli.api_client import CTFdAPIClient, APIError
+from ctfshitcli.ui_renderer import (
     render_challenges_table,
     render_error,
     render_info,

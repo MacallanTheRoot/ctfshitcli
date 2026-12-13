@@ -9,9 +9,9 @@ from typing import Any
 
 import pytest
 
-from src.api_client import CTFdAPIClient
-from src.flag_submitter import BulkSubmissionLimits, FlagSubmitter
-from src.submission_outcomes import SubmissionOutcome
+from ctfshitcli.api_client import CTFdAPIClient
+from ctfshitcli.flag_submitter import BulkSubmissionLimits, FlagSubmitter
+from ctfshitcli.submission_outcomes import SubmissionOutcome
 from tests.fixtures.mock_ctfd_server import MockCTFdServer
 
 
@@ -226,7 +226,7 @@ async def test_bulk_duration_budget_stops_cleanly_with_unprocessed_invariant(
     csv_file.write_text("1,flag{correct}\n2,flag{wrong}\n3,flag{already}\n", encoding="utf-8")
 
     clock = {"now": 100.0}
-    monkeypatch.setattr("src.flag_submitter.time.monotonic", lambda: clock["now"])
+    monkeypatch.setattr("ctfshitcli.flag_submitter.time.monotonic", lambda: clock["now"])
 
     async with CTFdAPIClient(mock_ctfd_server.base_url, "ctfd_synthetic", max_retries=0) as client:
         submitter = FlagSubmitter(client)

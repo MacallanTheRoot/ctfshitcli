@@ -7,13 +7,13 @@ from pathlib import Path
 
 import pytest
 
-from src.submission_history import (
+from ctfshitcli.submission_history import (
     ATTEMPTS_FILENAME,
     find_attempts_for_challenge,
     load_attempts,
     log_attempt,
 )
-from src.workspace_manager import add_challenge
+from ctfshitcli.workspace_manager import add_challenge
 
 
 @pytest.mark.unit

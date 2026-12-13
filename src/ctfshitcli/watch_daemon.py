@@ -27,10 +27,10 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Pattern, Set, Tup
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
 
-from src.api_client import CTFdAPIClient
-from src.config_manager import ConfigManager
-from src.discord_notifier import send_flag_notification
-from src.security import (
+from ctfshitcli.api_client import CTFdAPIClient
+from ctfshitcli.config_manager import ConfigManager
+from ctfshitcli.discord_notifier import send_flag_notification
+from ctfshitcli.security import (
     ensure_contained_path,
     parse_http_origin,
     read_safe_json_at_fd,
@@ -38,15 +38,15 @@ from src.security import (
     redact_text,
     supports_dir_fd,
 )
-from src.submission_history import log_attempt
-from src.submission_outcomes import (
+from ctfshitcli.submission_history import log_attempt
+from ctfshitcli.submission_outcomes import (
     NormalizedSubmissionOutcome,
     SubmissionOutcome,
     classify_submission_exception,
     normalize_submission_response,
 )
-from src.ui_renderer import _safe_markup_text, console
-from src.workspace_manager import (
+from ctfshitcli.ui_renderer import _safe_markup_text, console
+from ctfshitcli.workspace_manager import (
     CHALLENGE_META_FILENAME,
     MAX_CONFIG_JSON_BYTES,
     MAX_META_JSON_BYTES,

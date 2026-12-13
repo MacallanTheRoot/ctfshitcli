@@ -9,14 +9,14 @@ import aiohttp
 import pytest
 from rich.console import Console
 
-import src.file_downloader as file_downloader
-from src.api_client import APIError, CTFdAPIClient
-from src.file_downloader import (
+import ctfshitcli.file_downloader as file_downloader
+from ctfshitcli.api_client import APIError, CTFdAPIClient
+from ctfshitcli.file_downloader import (
     _resolve_file_url,
     download_challenge_files,
     download_file,
 )
-from src.security import is_sensitive_local_host, parse_http_origin
+from ctfshitcli.security import is_sensitive_local_host, parse_http_origin
 from tests.fixtures.mock_ctfd_server import MockCTFdServer
 
 

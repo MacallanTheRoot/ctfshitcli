@@ -14,7 +14,7 @@ from typing import Any, List
 import pytest
 from aiohttp import web
 
-from src.api_client import (
+from ctfshitcli.api_client import (
     AmbiguousRequestError,
     APIError,
     AuthenticationError,
@@ -63,7 +63,7 @@ async def test_retry_attempt_accounting_and_no_trailing_sleep(
     async def _fast_sleep(delay: float) -> None:
         sleeps.append(delay)
 
-    monkeypatch.setattr("src.api_client.asyncio.sleep", _fast_sleep)
+    monkeypatch.setattr("ctfshitcli.api_client.asyncio.sleep", _fast_sleep)
 
     # 1. Successful first request -> 1 request, 0 sleeps
     async with CTFdAPIClient(mock_ctfd_server.base_url, "ctfd_synthetic", max_retries=3) as client:
@@ -110,7 +110,7 @@ async def test_interrupted_chunked_response_retries_for_get_and_not_for_post(
     async def _fast_sleep(_delay: float) -> None:
         return None
 
-    monkeypatch.setattr("src.api_client.asyncio.sleep", _fast_sleep)
+    monkeypatch.setattr("ctfshitcli.api_client.asyncio.sleep", _fast_sleep)
 
     # GET: interrupted chunked response retries and succeeds on 2nd attempt
     mock_ctfd_server.queue_response(
@@ -183,7 +183,7 @@ async def test_retry_after_http_date_and_overflow_fallback_in_request_loop(
     async def _record_sleep(delay: float) -> None:
         sleeps.append(delay)
 
-    monkeypatch.setattr("src.api_client.asyncio.sleep", _record_sleep)
+    monkeypatch.setattr("ctfshitcli.api_client.asyncio.sleep", _record_sleep)
 
     future = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=4))
     mock_ctfd_server.queue_response("GET", "/api/v1/challenges", 429, {"message": "wait"}, headers={"Retry-After": future})
@@ -210,12 +210,12 @@ async def test_operation_deadline_stops_retries(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     clock = {"now": 100.0}
-    monkeypatch.setattr("src.api_client.time.monotonic", lambda: clock["now"])
+    monkeypatch.setattr("ctfshitcli.api_client.time.monotonic", lambda: clock["now"])
 
     async def _advancing_sleep(delay: float) -> None:
         clock["now"] += delay
 
-    monkeypatch.setattr("src.api_client.asyncio.sleep", _advancing_sleep)
+    monkeypatch.setattr("ctfshitcli.api_client.asyncio.sleep", _advancing_sleep)
 
     for _ in range(4):
         mock_ctfd_server.queue_response("GET", "/api/v1/challenges", 500, {"message": "slow"})

@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import pytest
 
-from src.workspace_manager import (
+from ctfshitcli.workspace_manager import (
     CHALLENGE_META_FILENAME,
     add_challenge,
     update_challenge_meta,
@@ -129,7 +129,7 @@ def test_add_challenge_fails_closed_on_conflicting_id_malformed_and_non_object_j
     # Write-side size limit check rejects oversized metadata before replacing
     meta_path.write_text(json.dumps({"id": 30, "solved": True, "flag": "flag{rsa}"}), encoding="utf-8")
     before_limit = meta_path.read_bytes()
-    with patch("src.workspace_manager.MAX_META_JSON_BYTES", len(before_limit) + 5):
+    with patch("ctfshitcli.workspace_manager.MAX_META_JSON_BYTES", len(before_limit) + 5):
         with pytest.raises(ValueError, match="size limit"):
             add_challenge("crypto/rsa", challenge_id=30, points=999, workspace_root=temp_workspace)
     assert meta_path.read_bytes() == before_limit
@@ -159,7 +159,7 @@ def test_add_challenge_preserves_legacy_minimal_meta_restrictive_mode_and_fallba
         assert stat.S_IMODE(meta_path.stat().st_mode) == 0o600
 
     # Non-POSIX fallback path (supports_dir_fd=False)
-    with patch("src.workspace_manager.supports_dir_fd", return_value=False):
+    with patch("ctfshitcli.workspace_manager.supports_dir_fd", return_value=False):
         add_challenge("pwn/legacy", challenge_id=40, points=450, workspace_root=temp_workspace)
     meta_fb = json.loads(meta_path.read_text(encoding="utf-8"))
     assert meta_fb["points"] == 450

@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from watchdog.events import DirModifiedEvent, FileCreatedEvent, FileModifiedEvent, FileMovedEvent
 
-from src.api_client import (
+from ctfshitcli.api_client import (
     AmbiguousRequestError,
     APIError,
     AuthenticationError,
@@ -22,10 +22,10 @@ from src.api_client import (
     ResponseValidationError,
     ServerError,
 )
-from src.config_manager import resolve_config
-from src.submission_history import load_attempts_result
-from src.submission_outcomes import SubmissionOutcome
-from src.watch_daemon import (
+from ctfshitcli.config_manager import resolve_config
+from ctfshitcli.submission_history import load_attempts_result
+from ctfshitcli.submission_outcomes import SubmissionOutcome
+from ctfshitcli.watch_daemon import (
     DEFAULT_PATTERN,
     FlagFileHandler,
     WatcherLimits,
@@ -33,7 +33,7 @@ from src.watch_daemon import (
     compile_flag_extractor,
     validate_watch_workspace_config,
 )
-from src.workspace_manager import add_challenge, update_challenge_meta
+from ctfshitcli.workspace_manager import add_challenge, update_challenge_meta
 
 
 def _make_handler(
@@ -342,14 +342,14 @@ async def test_watcher_persistence_and_notification_failures_do_not_alter_remote
     mock_api.submit_flag = AsyncMock(return_value={"success": True, "data": {"status": "correct", "message": "OK"}})
     handler = FlagFileHandler(loop=asyncio.get_running_loop(), api_client=mock_api, config=cfg)
 
-    with patch("src.watch_daemon.send_flag_notification", side_effect=RuntimeError("discord down")):
+    with patch("ctfshitcli.watch_daemon.send_flag_notification", side_effect=RuntimeError("discord down")):
         state = await handler._submit_async(flag_file, "flag{notif}")
     assert state == WatcherSubmissionState.CONFIRMED_CORRECT
     assert load_attempts_result(chal_dir).status == "ok"
 
     # History failure still reports LOCAL_PERSISTENCE_FAILURE without replaying
     flag_file2 = chal_dir / "flag2.txt"
-    with patch("src.watch_daemon.log_attempt", return_value=False):
+    with patch("ctfshitcli.watch_daemon.log_attempt", return_value=False):
         state2 = await handler._submit_async(flag_file2, "flag{histfail}")
     assert state2 == WatcherSubmissionState.LOCAL_PERSISTENCE_FAILURE
 
@@ -413,7 +413,7 @@ def test_watcher_pattern_safety_and_workspace_identity_validation(
     # Workspace/event identity mismatch rejected
     env_file = temp_workspace / ".env"
     env_file.write_text("CTF_URL=https://other-event.example/challenges\nCTF_TOKEN=ctfd_other\n", encoding="utf-8")
-    from src.config_manager import load_from_env
+    from ctfshitcli.config_manager import load_from_env
 
     other_cfg = load_from_env(env_file)
     with pytest.raises(ValueError, match="does not match"):
@@ -448,7 +448,7 @@ async def test_watcher_limits_validation_queue_saturation_and_non_posix_fallback
     assert matched == ["CTF{ok}"]
 
     # Non-POSIX fallback path coverage + start_watch_daemon invalid directory
-    from src.watch_daemon import start_watch_daemon
+    from ctfshitcli.watch_daemon import start_watch_daemon
 
     mock_api = MagicMock()
     mock_api.submit_flag = AsyncMock(return_value={"success": True, "data": {"status": "correct", "message": "OK"}})
@@ -459,7 +459,7 @@ async def test_watcher_limits_validation_queue_saturation_and_non_posix_fallback
     flag_file.write_text("CTF{fallback}", encoding="utf-8")
 
     with monkeypatch.context() as mp:
-        mp.setattr("src.watch_daemon.supports_dir_fd", lambda: False)
+        mp.setattr("ctfshitcli.watch_daemon.supports_dir_fd", lambda: False)
         handler = _make_handler(temp_workspace, mock_api.submit_flag)
         handler.on_created(FileCreatedEvent(str(flag_file)))
         await handler.wait_idle(timeout=2.0)
@@ -541,8 +541,8 @@ async def test_watcher_builtin_scanner_linear_on_incomplete_and_pre_post_and_loc
     assert mock_pre.await_count == 0
 
     # 3. Direct locked expected_challenge_id mismatch skips both metadata and history writes (4903186866)
-    from src.submission_history import log_attempt
-    from src.workspace_manager import update_challenge_meta
+    from ctfshitcli.submission_history import log_attempt
+    from ctfshitcli.workspace_manager import update_challenge_meta
 
     with pytest.raises(ValueError, match="identity mismatch"):
         update_challenge_meta(c_pre, expected_challenge_id=70, solved=True)
@@ -604,11 +604,11 @@ def test_coderabbit_review2_watcher_regressions(
       - 4903462325: Key remains ineligible while persistence finalization is active
       - 4903462330: Stalled persistence worker does not hold asyncio.run past shutdown budget
     """
-    from src.config_manager import ConfigManager, CTFdConfig
-    from src.security import directory_write_lock
-    from src.submission_history import load_attempts_result, log_attempt
-    from src.watch_daemon import compile_flag_extractor
-    from src.workspace_manager import add_challenge, update_challenge_meta
+    from ctfshitcli.config_manager import ConfigManager, CTFdConfig
+    from ctfshitcli.security import directory_write_lock
+    from ctfshitcli.submission_history import load_attempts_result, log_attempt
+    from ctfshitcli.watch_daemon import compile_flag_extractor
+    from ctfshitcli.workspace_manager import add_challenge, update_challenge_meta
 
     monkeypatch.chdir(temp_workspace)
 
@@ -656,7 +656,7 @@ def test_coderabbit_review2_watcher_regressions(
 
         with monkeypatch.context() as mp:
             try:
-                mp.setattr("src.security.time.sleep", _overshoot_sleep)
+                mp.setattr("ctfshitcli.security.time.sleep", _overshoot_sleep)
                 with pytest.raises(TimeoutError, match="directory flock"):
                     with directory_write_lock(lock_dir, timeout=0.01):
                         pass
@@ -697,7 +697,7 @@ def test_coderabbit_review2_watcher_regressions(
                 ),
                 clock=lambda: now_val[0],
             )
-            mp.setattr("src.watch_daemon.log_attempt", _blocking_log_attempt)
+            mp.setattr("ctfshitcli.watch_daemon.log_attempt", _blocking_log_attempt)
 
             task_a = asyncio.create_task(
                 handler._submit_async(c_rl / "flag.txt", "flag{rl}", file_signature=(1, 1, 1, 1, 8), observed_at=100.0)
@@ -752,7 +752,7 @@ def test_coderabbit_review2_watcher_regressions(
             mock_ok,
             limits=WatcherLimits(debounce_seconds=0.0, shutdown_timeout_seconds=0.05),
         )
-        mp.setattr("src.watch_daemon.update_challenge_meta", _stalled_update)
+        mp.setattr("ctfshitcli.watch_daemon.update_challenge_meta", _stalled_update)
         state = await handler._submit_async(c_stall / "flag.txt", "flag{stall}")
         await handler.shutdown(timeout=0.05)
         assert mock_ok.await_count == 1
@@ -792,7 +792,7 @@ async def test_watcher_blocking_read_stays_off_event_loop_and_bounded(
     read_completed = threading.Event()
     read_release = threading.Event()
 
-    from src import watch_daemon
+    from ctfshitcli import watch_daemon
 
     orig_read = watch_daemon._read_bounded_flag_file
 
@@ -809,7 +809,7 @@ async def test_watcher_blocking_read_stays_off_event_loop_and_bounded(
 
     with monkeypatch.context() as mp:
         mp.chdir(temp_workspace)
-        mp.setattr("src.watch_daemon._read_bounded_flag_file", _blocking_read)
+        mp.setattr("ctfshitcli.watch_daemon._read_bounded_flag_file", _blocking_read)
         handler = _make_handler(
             temp_workspace,
             submit_mock,
@@ -889,7 +889,7 @@ async def test_watcher_read_worker_capacity_bounded_and_pre_post_off_loop(
 
     with monkeypatch.context() as mp:
         mp.chdir(temp_workspace)
-        mp.setattr("src.watch_daemon._read_challenge_metadata", _stalled_meta)
+        mp.setattr("ctfshitcli.watch_daemon._read_challenge_metadata", _stalled_meta)
         handler = _make_handler(
             temp_workspace,
             submit_mock,
@@ -917,7 +917,7 @@ async def test_watcher_read_worker_capacity_bounded_and_pre_post_off_loop(
             await asyncio.sleep(0.03)
             # Pre-POST metadata check inside _execute_submission also runs off-loop and respects capacity/timeout
             mp.setattr(
-                "src.watch_daemon._read_challenge_metadata",
+                "ctfshitcli.watch_daemon._read_challenge_metadata",
                 lambda *_a, **_kw: {"id": 83, "name": "cap1", "category": "web", "points": 100},
             )
             state = await handler._submit_async(c1 / "flag.txt", "flag{cap1}")
@@ -953,7 +953,7 @@ async def test_watcher_deferred_edit_during_finalization_and_line_boundaries(
         json.dumps({"ctf_url": "https://ctf.example.invalid", "ctf_token": "ctfd_tok", "flag_format": "CSL{}"}),
         encoding="utf-8",
     )
-    from src.config_manager import load_from_workspace
+    from ctfshitcli.config_manager import load_from_workspace
 
     pref_handler = FlagFileHandler(
         loop=asyncio.get_running_loop(),
@@ -990,7 +990,7 @@ async def test_watcher_deferred_edit_during_finalization_and_line_boundaries(
     submit_mock = AsyncMock(side_effect=_submit_rl)
 
     with monkeypatch.context() as mp:
-        mp.setattr("src.watch_daemon.log_attempt", _blocking_log)
+        mp.setattr("ctfshitcli.watch_daemon.log_attempt", _blocking_log)
         handler = _make_handler(
             temp_workspace,
             submit_mock,
@@ -1094,7 +1094,7 @@ async def test_watcher_keeps_healthy_paths_queued_while_timed_out_read_threads_o
     slow_lock = threading.Lock()
     release_slow = threading.Event()
 
-    from src import watch_daemon
+    from ctfshitcli import watch_daemon
 
     orig_read = watch_daemon._read_bounded_flag_file
 
@@ -1112,9 +1112,9 @@ async def test_watcher_keeps_healthy_paths_queued_while_timed_out_read_threads_o
 
     with monkeypatch.context() as mp:
         mp.chdir(temp_workspace)
-        mp.setattr("src.watch_daemon._read_bounded_flag_file", _slow_read)
-        mp.setattr("src.watch_daemon.update_challenge_meta", lambda *_a, **_kw: True)
-        mp.setattr("src.watch_daemon.log_attempt", lambda *_a, **_kw: True)
+        mp.setattr("ctfshitcli.watch_daemon._read_bounded_flag_file", _slow_read)
+        mp.setattr("ctfshitcli.watch_daemon.update_challenge_meta", lambda *_a, **_kw: True)
+        mp.setattr("ctfshitcli.watch_daemon.log_attempt", lambda *_a, **_kw: True)
         handler = _make_handler(
             temp_workspace,
             submit_mock,

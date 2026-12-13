@@ -11,9 +11,9 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
-from main import cli
-from src.api_client import CTFdAPIClient
-from src.file_downloader import (
+from ctfshitcli.api_client import CTFdAPIClient
+from ctfshitcli.cli import cli
+from ctfshitcli.file_downloader import (
     DownloadBudget,
     DownloadLimits,
     DownloadResourceLimitError,
@@ -21,7 +21,7 @@ from src.file_downloader import (
     download_challenge_files,
     download_file,
 )
-from src.workspace_manager import init_workspace
+from ctfshitcli.workspace_manager import init_workspace
 from tests.fixtures.mock_ctfd_server import MockCTFdServer
 
 
@@ -255,7 +255,7 @@ async def test_cli_pull_all_shares_single_budget_across_challenges(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from src import file_downloader
+    from ctfshitcli import file_downloader
 
     ws = tmp_path / "ws_bulk"
     ws.mkdir()

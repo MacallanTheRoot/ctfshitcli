@@ -28,7 +28,7 @@ from urllib.parse import urlparse
 from dotenv import dotenv_values
 from pydantic import BaseModel, Field, field_validator
 
-from src.security import (
+from ctfshitcli.security import (
     parse_http_origin,
     read_safe_json_file,
     redact_text,
@@ -436,7 +436,7 @@ class ConfigManager:
     # ── Display ───────────────────────────────────────────────────────────────
 
     def display_config(self) -> None:
-        from src.ui_renderer import render_config_panel
+        from ctfshitcli.ui_renderer import render_config_panel
         render_config_panel(self)
 
 
@@ -622,7 +622,7 @@ def resolve_config(env_path: Optional[Path] = None) -> ConfigManager:
     if env_path is not None:
         return load_from_env(env_path)
 
-    from src.workspace_manager import WORKSPACE_CONFIG_FILENAME, find_workspace_root
+    from ctfshitcli.workspace_manager import WORKSPACE_CONFIG_FILENAME, find_workspace_root
 
     workspace_root = find_workspace_root()
     if workspace_root is not None:
@@ -700,7 +700,7 @@ def resolve_event_url(
             return validate_ctf_url_value(exported)
         return None
 
-    from src.workspace_manager import WORKSPACE_CONFIG_FILENAME, find_workspace_root
+    from ctfshitcli.workspace_manager import WORKSPACE_CONFIG_FILENAME, find_workspace_root
 
     root = workspace_root or find_workspace_root()
     if root is not None:

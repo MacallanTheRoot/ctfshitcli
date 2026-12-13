@@ -24,7 +24,7 @@ from rich.table import Table
 from rich.text import Text
 from rich.tree import Tree
 
-from src.security import REDACTED_PLACEHOLDER, redact_value, sanitize_url, strip_control_chars
+from ctfshitcli.security import REDACTED_PLACEHOLDER, redact_value, sanitize_url, strip_control_chars
 
 # ─── Global Console ───────────────────────────────────────────────────────────
 # force_terminal=True ensures colours render in all environments
@@ -602,7 +602,7 @@ def render_submission_history(
     challenge_name: str = "",
 ) -> None:
     """Delegate submission history rendering to the authoritative history module."""
-    from src.submission_history import render_submission_history as _render_history
+    from ctfshitcli.submission_history import render_submission_history as _render_history
 
     _render_history(attempts, challenge_id=challenge_id, challenge_name=challenge_name)
 

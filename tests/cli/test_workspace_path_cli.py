@@ -8,8 +8,8 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
-from main import cli
-from src.workspace_manager import CHALLENGE_META_FILENAME, WORKSPACE_CONFIG_FILENAME
+from ctfshitcli.cli import cli
+from ctfshitcli.workspace_manager import CHALLENGE_META_FILENAME, WORKSPACE_CONFIG_FILENAME
 
 
 @pytest.mark.cli

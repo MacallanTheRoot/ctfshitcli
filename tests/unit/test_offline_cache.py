@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from src.offline_cache import OfflineCache, cache_exists, get_cache_path
+from ctfshitcli.offline_cache import OfflineCache, cache_exists, get_cache_path
 
 
 @pytest.mark.unit

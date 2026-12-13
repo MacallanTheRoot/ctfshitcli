@@ -12,8 +12,8 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
-from main import cli
-from src.workspace_manager import WORKSPACE_CONFIG_FILENAME
+from ctfshitcli.cli import cli
+from ctfshitcli.workspace_manager import WORKSPACE_CONFIG_FILENAME
 from tests.fixtures.helpers import strip_ansi
 
 
@@ -122,9 +122,8 @@ def test_cli_set_prompt_interactive_input_and_error_cases(
 def test_cli_set_prompt_non_interactive_subprocess_does_not_hang(
     temp_workspace: Path,
 ) -> None:
-    repo_root = Path(__file__).resolve().parents[2]
     proc = subprocess.run(
-        [sys.executable, str(repo_root / "main.py"), "set", "token", "--prompt"],
+        [sys.executable, "-m", "ctfshitcli", "set", "token", "--prompt"],
         cwd=str(temp_workspace),
         stdin=subprocess.DEVNULL,
         capture_output=True,

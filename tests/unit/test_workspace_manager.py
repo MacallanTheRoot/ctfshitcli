@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from src.workspace_manager import (
+from ctfshitcli.workspace_manager import (
     CHALLENGE_META_FILENAME,
     WORKSPACE_CONFIG_FILENAME,
     add_challenge,

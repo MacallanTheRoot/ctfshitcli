@@ -11,16 +11,16 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
-from main import cli
-from src.submission_history import ATTEMPTS_FILENAME, load_attempts
-from src.submission_outcomes import (
+from ctfshitcli.cli import cli
+from ctfshitcli.submission_history import ATTEMPTS_FILENAME, load_attempts
+from ctfshitcli.submission_outcomes import (
     EXIT_AMBIGUOUS,
     EXIT_API_ERROR,
     EXIT_NOT_ACCEPTED,
     EXIT_OK,
     EXIT_RATE_LIMITED_OR_PAUSED,
 )
-from src.workspace_manager import add_challenge, init_workspace
+from ctfshitcli.workspace_manager import add_challenge, init_workspace
 from tests.fixtures.helpers import strip_ansi
 from tests.fixtures.mock_ctfd_server import MockCTFdServer
 

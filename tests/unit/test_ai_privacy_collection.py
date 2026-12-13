@@ -8,13 +8,13 @@ from pathlib import Path
 
 import pytest
 
-from src.ai_assistant import (
+from ctfshitcli.ai_assistant import (
     AIAnalysisError,
     AIResourceLimits,
     prepare_analysis_manifest,
     resolve_analysis_root,
 )
-from src.workspace_manager import add_challenge, init_workspace
+from ctfshitcli.workspace_manager import add_challenge, init_workspace
 
 
 @pytest.mark.unit
@@ -236,7 +236,7 @@ def test_filesystem_safety_symlinks_hardlinks_fifos_unreadable_and_fallback(
     unreadable.write_text("UNREADABLE\n", encoding="utf-8")
 
     # Inject PermissionError on os.open for no_read.py (independent of CAP_DAC_OVERRIDE / root)
-    from src.security import supports_dir_fd as _orig_supports_dir_fd
+    from ctfshitcli.security import supports_dir_fd as _orig_supports_dir_fd
 
     orig_posix_supported = _orig_supports_dir_fd()
     real_os_open = os.open
@@ -247,7 +247,7 @@ def test_filesystem_safety_symlinks_hardlinks_fifos_unreadable_and_fallback(
         return real_os_open(path_or_name, flags, *args, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(os, "open", _guarded_open)
-    monkeypatch.setattr("src.ai_assistant.supports_dir_fd", lambda: orig_posix_supported)
+    monkeypatch.setattr("ctfshitcli.ai_assistant.supports_dir_fd", lambda: orig_posix_supported)
 
     manifest_posix = prepare_analysis_manifest(chal)
     assert [f.relative_path for f in manifest_posix.included_files] == ["ok.py"]
@@ -256,7 +256,7 @@ def test_filesystem_safety_symlinks_hardlinks_fifos_unreadable_and_fallback(
     assert "ESCAPE" not in payload_posix
 
     # Non-POSIX fallback must behave equivalently
-    monkeypatch.setattr("src.ai_assistant.supports_dir_fd", lambda: False)
+    monkeypatch.setattr("ctfshitcli.ai_assistant.supports_dir_fd", lambda: False)
     manifest_fallback = prepare_analysis_manifest(chal)
     assert [f.relative_path for f in manifest_fallback.included_files] == ["ok.py"]
     assert manifest_fallback.payload_sha256 == manifest_posix.payload_sha256
@@ -325,7 +325,7 @@ def test_additional_limits_validation_preview_truncation_and_entry_cap(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    from src.ai_assistant import render_analysis_preview
+    from ctfshitcli.ai_assistant import render_analysis_preview
 
     with pytest.raises(ValueError):
         AIResourceLimits(total_deadline_seconds=True)  # type: ignore[arg-type]
@@ -435,7 +435,7 @@ def test_bounded_directory_enumeration_posix_and_fallback(
         with monkeypatch.context() as mp:
             mp.setattr(os, "listdir", _forbid_listdir)
             if not posix_mode:
-                mp.setattr("src.ai_assistant.supports_dir_fd", lambda: False)
+                mp.setattr("ctfshitcli.ai_assistant.supports_dir_fd", lambda: False)
 
             # 1. Exact budget boundary: 6 total entries (.challenge.json, a_dir, b.py, c.py, a_dir/x.py, a_dir/y.py)
             exact_manifest = prepare_analysis_manifest(chal, limits=AIResourceLimits(max_visited_entries=6))
@@ -507,14 +507,14 @@ def test_bounded_directory_enumeration_posix_and_fallback(
         assert int(stats["opened"]) >= 1  # type: ignore[arg-type]
         assert stats["closed"] == stats["opened"]
         assert int(stats["yielded"]) <= 5  # type: ignore[arg-type]  # remaining (4) + 1 overflow-detection entry
-        from src.security import supports_dir_fd as _real_supports_dir_fd
+        from ctfshitcli.security import supports_dir_fd as _real_supports_dir_fd
 
         if _real_supports_dir_fd():
             assert int in stats["target_types"]  # type: ignore[operator]
 
         # Fallback mode with instrumented scandir receives Path
         stats = {"opened": 0, "closed": 0, "yielded": 0, "target_types": []}
-        mp.setattr("src.ai_assistant.supports_dir_fd", lambda: False)
+        mp.setattr("ctfshitcli.ai_assistant.supports_dir_fd", lambda: False)
         big_fallback = prepare_analysis_manifest(big_chal, limits=AIResourceLimits(max_visited_entries=4))
         assert big_fallback.limit_stop_reason is not None
         assert Path in stats["target_types"] or any(issubclass(t, Path) for t in stats["target_types"])  # type: ignore[arg-type]
@@ -543,7 +543,7 @@ def test_bounded_directory_enumeration_posix_and_fallback(
             mp.setattr(os, "listdir", _forbid_listdir)
             mp.setattr(os, "scandir", _scandir_fail_a_err)
             if use_fallback:
-                mp.setattr("src.ai_assistant.supports_dir_fd", lambda: False)
+                mp.setattr("ctfshitcli.ai_assistant.supports_dir_fd", lambda: False)
             # Budget 5: root uses 3 (.challenge.json, a_err, b_dir), a_err yields 1 before OSError (4 total),
             # leaving 1 entry for b_dir which has 2 entries -> b_dir overflows budget!
             err_manifest = prepare_analysis_manifest(sibling_chal, limits=AIResourceLimits(max_visited_entries=5))
@@ -562,7 +562,7 @@ async def test_analysis_root_classification_depth_budget_inaccessible_and_zero_n
 ) -> None:
     import aiohttp
 
-    from src import ai_assistant
+    from ctfshitcli import ai_assistant
 
     # 1. Valid metadata-backed challenge directory accepts deep subdirectories
     meta_chal = tmp_path / "meta_chal"
@@ -648,7 +648,7 @@ async def test_analysis_root_classification_depth_budget_inaccessible_and_zero_n
     for use_fallback in (False, True):
         with monkeypatch.context() as mp:
             if use_fallback:
-                mp.setattr("src.ai_assistant.supports_dir_fd", lambda: False)
+                mp.setattr("ctfshitcli.ai_assistant.supports_dir_fd", lambda: False)
             m_parent = prepare_analysis_manifest(marked_parent)
         assert [f.relative_path for f in m_parent.included_files] == ["parent.py"]
         assert "NESTED_CANARY" not in m_parent.prepared_payload_bytes.decode("utf-8")
@@ -673,7 +673,7 @@ async def test_analysis_root_classification_depth_budget_inaccessible_and_zero_n
     assert ai_assistant._safe_utf8_display_path("bad_\ud800_name.py") is not None
 
     # 10. Disappearing root between resolve_analysis_root and open raises AIAnalysisError
-    from src.security import supports_dir_fd as _orig_supports_dir_fd
+    from ctfshitcli.security import supports_dir_fd as _orig_supports_dir_fd
 
     orig_posix = _orig_supports_dir_fd()
     real_os_open = os.open
@@ -684,7 +684,7 @@ async def test_analysis_root_classification_depth_budget_inaccessible_and_zero_n
         return real_os_open(path_or_name, flags, *args, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(os, "open", _missing_root_open)
-    monkeypatch.setattr("src.ai_assistant.supports_dir_fd", lambda: orig_posix)
+    monkeypatch.setattr("ctfshitcli.ai_assistant.supports_dir_fd", lambda: orig_posix)
     if orig_posix:
         with pytest.raises(AIAnalysisError, match="not accessible"):
             prepare_analysis_manifest(flag_dir)

@@ -6,7 +6,7 @@ import pytest
 from click.testing import CliRunner
 
 import csl_ctf_entry
-from main import cli
+from ctfshitcli.cli import cli
 from tests.fixtures.helpers import strip_ansi
 
 
