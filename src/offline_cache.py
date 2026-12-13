@@ -212,6 +212,19 @@ def _sidecar_paths(db_path: Path) -> Tuple[Path, ...]:
     )
 
 
+def _measure_cache_storage_bytes(db_path: Path) -> int:
+    """Return total on-disk bytes across the SQLite DB and any active sidecar files."""
+    total = 0
+    for target in _sidecar_paths(db_path):
+        try:
+            st = os.lstat(target)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISREG(st.st_mode):
+            total += st.st_size
+    return total
+
+
 def _validate_cache_paths(db_path: Path, max_storage_bytes: int) -> None:
     """Validate regular-file, non-symlink/hardlink, ownership, and storage size for DB & sidecars."""
     parent = db_path.parent
@@ -329,14 +342,34 @@ class OfflineCache:
         if self.read_only and not existed_before:
             raise FileNotFoundError(f"Offline cache database not found: {self.db_path}")
 
+        created_by_us = False
+        created_inode: Optional[Tuple[int, int]] = None
+        schema_committed = False
         conn: Optional[sqlite3.Connection] = None
         try:
             if self.read_only:
                 uri = f"{self.db_path.resolve().as_uri()}?mode=ro"
                 conn = sqlite3.connect(uri, uri=True, isolation_level=None)
             else:
+                if not existed_before:
+                    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+                    try:
+                        fd = os.open(
+                            self.db_path,
+                            os.O_CREAT | os.O_EXCL | os.O_WRONLY | o_nofollow,
+                            0o600,
+                        )
+                    except FileExistsError:
+                        existed_before = True
+                    else:
+                        try:
+                            st_created = os.fstat(fd)
+                            created_inode = (st_created.st_dev, st_created.st_ino)
+                            created_by_us = True
+                        finally:
+                            os.close(fd)
                 conn = sqlite3.connect(self.db_path, isolation_level=None)
-                if not existed_before and os.name == "posix":
+                if created_by_us and os.name == "posix":
                     try:
                         os.chmod(self.db_path, 0o600)
                     except OSError:
@@ -357,6 +390,7 @@ class OfflineCache:
                     conn.execute(_CREATE_TABLE_SQL)
                     conn.execute(_CREATE_META_TABLE_SQL)
                     conn.execute("COMMIT;")
+                    schema_committed = True
                 except Exception:
                     if conn.in_transaction:
                         conn.execute("ROLLBACK;")
@@ -384,13 +418,17 @@ class OfflineCache:
                 except sqlite3.Error:
                     pass
             self._conn = None
-            if not existed_before and not self.read_only:
-                for p in _sidecar_paths(self.db_path):
-                    if os.path.lexists(p):
-                        try:
-                            p.unlink()
-                        except OSError:
-                            pass
+            if created_by_us and not schema_committed and created_inode is not None:
+                try:
+                    st_now = os.lstat(self.db_path)
+                    if (
+                        stat.S_ISREG(st_now.st_mode)
+                        and (st_now.st_dev, st_now.st_ino) == created_inode
+                        and st_now.st_size == 0
+                    ):
+                        self.db_path.unlink()
+                except OSError:
+                    pass
             if isinstance(exc, OfflineCacheError):
                 raise
             if isinstance(exc, sqlite3.OperationalError) and _is_locked_error(exc):
@@ -470,7 +508,7 @@ class OfflineCache:
         now_iso: str,
         *,
         strict: bool,
-    ) -> List[Tuple[int, str, str, int, str, str, int, int, str]]:
+    ) -> Tuple[List[Tuple[int, str, str, int, str, str, int, int, str]], int]:
         if not isinstance(challenges, Iterable) or isinstance(challenges, (str, bytes, dict)):
             raise CacheValidationError("challenges must be an iterable of challenge dicts.")
 
@@ -568,7 +606,7 @@ class OfflineCache:
                 )
             )
 
-        return rows
+        return rows, aggregate_bytes
 
     def upsert_challenges(
         self,
@@ -598,9 +636,25 @@ class OfflineCache:
             raise ValueError(f"Invalid snapshot_mode: {snapshot_mode!r}")
 
         now_iso = datetime.now(timezone.utc).isoformat()
-        rows = self._prepare_rows(challenges, solved_team_ids, now_iso, strict=strict)
+        rows, aggregate_bytes = self._prepare_rows(challenges, solved_team_ids, now_iso, strict=strict)
 
         try:
+            try:
+                ckpt = conn.execute("PRAGMA wal_checkpoint(PASSIVE);").fetchone()
+                if ckpt is not None and ckpt[0] == 0 and ckpt[1] > 0 and ckpt[1] == ckpt[2]:
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            except sqlite3.OperationalError:
+                pass
+
+            disk_before = _measure_cache_storage_bytes(self.db_path)
+            if (
+                disk_before > self.limits.max_db_storage_bytes
+                or disk_before + aggregate_bytes > self.limits.max_db_storage_bytes
+            ):
+                raise CacheResourceLimitError(
+                    f"Cache write would exceed storage limit ({disk_before + aggregate_bytes} > {self.limits.max_db_storage_bytes} bytes)."
+                )
+
             conn.execute("BEGIN IMMEDIATE;")
             existing_meta = self._read_meta_dict(conn)
             stored_origin = existing_meta.get("event_origin")
@@ -665,6 +719,11 @@ class OfflineCache:
                 meta_updates["event_name"] = event_name[:256]
 
             self._set_meta_values(conn, meta_updates)
+            disk_mid = _measure_cache_storage_bytes(self.db_path)
+            if disk_mid > self.limits.max_db_storage_bytes:
+                raise CacheResourceLimitError(
+                    f"Cache write exceeded storage limit ({disk_mid} > {self.limits.max_db_storage_bytes} bytes)."
+                )
             conn.execute("COMMIT;")
         except Exception as exc:
             if conn.in_transaction:

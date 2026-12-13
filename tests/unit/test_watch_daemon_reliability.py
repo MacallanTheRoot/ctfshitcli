@@ -495,3 +495,87 @@ async def test_watcher_limits_validation_queue_saturation_and_non_posix_fallback
         await handler_sym.wait_idle(timeout=2.0)
         assert mock_sym_api.await_count == 0
         await handler_sym.shutdown()
+
+
+@pytest.mark.unit
+async def test_watcher_builtin_scanner_linear_on_incomplete_and_pre_post_and_lock_timeout(
+    temp_workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time as _time
+
+    monkeypatch.chdir(temp_workspace)
+    cfg = resolve_config()
+
+    # 1. Incomplete repeated prefixes must scan in linear time (4903186861)
+    _, ext_default = compile_flag_extractor(cfg, DEFAULT_PATTERN)
+    incomplete = "flag{" * 6_000  # ~30 KiB without closing brace
+    t0 = _time.monotonic()
+    res_inc, trunc_inc = ext_default(incomplete)
+    elapsed = _time.monotonic() - t0
+    assert res_inc == []
+    assert trunc_inc is False
+    assert elapsed < 0.2
+
+    # 2. Queued item whose .challenge.json ID changes before dispatch must NOT send POST (4903186862)
+    c_pre = add_challenge("web/precheck", challenge_id=70, points=100, workspace_root=temp_workspace)["root"]
+    (c_pre / "flag.txt").write_text("flag{precheck}", encoding="utf-8")
+    mock_pre = AsyncMock(return_value={"success": True, "data": {"status": "correct", "message": "OK"}})
+    handler_pre = _make_handler(temp_workspace, mock_pre)
+    # Simulate metadata ID swap before _execute_submission runs
+    (c_pre / ".challenge.json").write_text(json.dumps({"id": 999, "name": "Other", "solved": False}), encoding="utf-8")
+    state_pre = await handler_pre._execute_submission(
+        flag_path=c_pre / "flag.txt",
+        flag="flag{precheck}",
+        challenge_id=70,
+        challenge_name="precheck",
+        category="web",
+        points=100,
+        dedup_key=(handler_pre.event_identity, 70, "d"),
+        file_signature=None,
+        observed_at=100.0,
+    )
+    assert state_pre == WatcherSubmissionState.CANCELLED_BEFORE_SUBMISSION
+    assert mock_pre.await_count == 0
+
+    # 3. Direct locked expected_challenge_id mismatch skips both metadata and history writes (4903186866)
+    from src.submission_history import log_attempt
+    from src.workspace_manager import update_challenge_meta
+
+    with pytest.raises(ValueError, match="identity mismatch"):
+        update_challenge_meta(c_pre, expected_challenge_id=70, solved=True)
+    assert log_attempt(c_pre, 70, "precheck", "flag{x}", "correct", "OK", expected_challenge_id=70) is False
+    assert json.loads((c_pre / ".challenge.json").read_text(encoding="utf-8"))["solved"] is False
+    assert load_attempts_result(c_pre).status == "missing"
+
+    # 4. Contested directory lock keeps event loop responsive and times out cleanly (4903186871)
+    if os.name == "posix":
+        import fcntl
+
+        c_lock = add_challenge("web/locked", challenge_id=71, points=100, workspace_root=temp_workspace)["root"]
+        (c_lock / "flag.txt").write_text("flag{locked}", encoding="utf-8")
+        mock_lock_api = AsyncMock(return_value={"success": True, "data": {"status": "correct", "message": "OK"}})
+        handler_lock = _make_handler(
+            temp_workspace,
+            mock_lock_api,
+            limits=WatcherLimits(debounce_seconds=0.0, shutdown_timeout_seconds=0.15),
+        )
+
+        dir_fd = os.open(c_lock, os.O_RDONLY | os.O_DIRECTORY)
+        fcntl.flock(dir_fd, fcntl.LOCK_EX)
+        loop_ticked = False
+        try:
+            async def _ticker() -> None:
+                nonlocal loop_ticked
+                await asyncio.sleep(0.02)
+                loop_ticked = True
+
+            t_tick = asyncio.create_task(_ticker())
+            state_lock = await handler_lock._submit_async(c_lock / "flag.txt", "flag{locked}")
+            await t_tick
+            assert loop_ticked is True
+            assert state_lock == WatcherSubmissionState.LOCAL_PERSISTENCE_FAILURE
+            assert mock_lock_api.await_count == 1
+        finally:
+            fcntl.flock(dir_fd, fcntl.LOCK_UN)
+            os.close(dir_fd)

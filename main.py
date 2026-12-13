@@ -53,7 +53,7 @@ import click
 
 from src.api_client import APIError, CTFdAPIClient
 from src.challenge_scraper import ChallengeScraper
-from src.config_manager import ConfigManager, WorkspaceConfigError, load_from_env, resolve_config
+from src.config_manager import ConfigManager, WorkspaceConfigError, load_from_env, resolve_config, resolve_event_url
 from src.flag_submitter import FlagSubmitter
 from src.hint_manager import HintManager
 from src.offline_cache import (
@@ -311,38 +311,14 @@ def cmd_add(ctx, challenge_path, challenge_id, points, desc, lang):
 # ── API COMMANDS ──────────────────────────────────────────────────────────────
 
 def _resolve_offline_expected_origin(ctx_obj: dict, workspace_root: Path) -> Optional[str]:
-    """Read non-secret event origin from workspace `.ctf_config.json` or explicit `--env` without requiring tokens."""
-    env_path = ctx_obj.get("env")
-    if env_path:
-        try:
-            from dotenv import dotenv_values
-
-            vals = dotenv_values(Path(env_path))
-            raw_url = vals.get("CTF_URL")
-            if isinstance(raw_url, str) and raw_url.strip():
-                return canonical_event_origin(raw_url.strip().rstrip("/"))
-        except (OSError, ValueError):
-            return None
-        return None
-
-    from src.security import read_safe_json_file
-    from src.workspace_manager import MAX_CONFIG_JSON_BYTES, WORKSPACE_CONFIG_FILENAME
-
-    cfg_path = workspace_root / WORKSPACE_CONFIG_FILENAME
-    if not cfg_path.exists():
+    """Read non-secret event origin using the same URL source precedence as online/sync commands."""
+    raw_url = resolve_event_url(env_path=ctx_obj.get("env"), workspace_root=workspace_root)
+    if not raw_url:
         return None
     try:
-        raw = read_safe_json_file(cfg_path, max_bytes=MAX_CONFIG_JSON_BYTES)
-    except (OSError, ValueError):
+        return canonical_event_origin(raw_url)
+    except ValueError:
         return None
-    if isinstance(raw, dict):
-        raw_url = raw.get("ctf_url")
-        if isinstance(raw_url, str) and raw_url.strip():
-            try:
-                return canonical_event_origin(raw_url.strip().rstrip("/"))
-            except ValueError:
-                return None
-    return None
 
 
 @cli.command("list")

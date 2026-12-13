@@ -165,3 +165,43 @@ def test_cli_sync_and_offline_list_roundtrip_and_sync_failure_preserves_cache(
     finally:
         locker.execute("ROLLBACK;")
         locker.close()
+
+
+@pytest.mark.cli
+def test_offline_list_resolves_env_fallback_and_exported_ctf_url_without_token(
+    cli_runner: CliRunner,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ws = tmp_path / "env_fallback_ws"
+    ws.mkdir()
+    # Workspace config has NO ctf_url, while .env selects event B
+    (ws / ".ctf_config.json").write_text(json.dumps({"ctf_name": "EmptyURL"}), encoding="utf-8")
+    (ws / ".env").write_text("CTF_URL=https://event-b.example\n", encoding="utf-8")
+
+    origin_a = canonical_event_origin("https://event-a.example")
+    with OfflineCache(ws, expected_origin=origin_a) as cache:
+        cache.replace_snapshot(
+            [{"id": 1, "name": "ChalA", "category": "web", "value": 100, "solved_by_me": False}],
+            event_origin=origin_a,
+        )
+
+    monkeypatch.chdir(ws)
+    # 1. .env fallback resolves event B -> mismatch error against event A cache
+    res_env_fallback = cli_runner.invoke(cli, ["list", "--offline"])
+    assert res_env_fallback.exit_code == 1
+    assert "Offline Cache Error" in strip_ansi(res_env_fallback.output)
+
+    # 2. Explicit --env file without CTF_URL falls back to exported CTF_URL
+    empty_env = tmp_path / "empty.env"
+    empty_env.write_text("# no CTF_URL here\n", encoding="utf-8")
+    monkeypatch.setenv("CTF_URL", "https://event-b.example")
+    res_exported = cli_runner.invoke(cli, ["--env", str(empty_env), "list", "--offline"])
+    assert res_exported.exit_code == 1
+    assert "Offline Cache Error" in strip_ansi(res_exported.output)
+
+    # 3. Matching exported CTF_URL succeeds without CTF_TOKEN
+    monkeypatch.setenv("CTF_URL", "https://event-a.example")
+    res_match = cli_runner.invoke(cli, ["--env", str(empty_env), "list", "--offline"])
+    assert res_match.exit_code == 0
+    assert "ChalA" in strip_ansi(res_match.output)

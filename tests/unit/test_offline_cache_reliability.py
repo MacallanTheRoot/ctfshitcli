@@ -322,3 +322,55 @@ def test_cache_limits_validation_readonly_guards_and_query_budgets(tmp_path: Pat
     with OfflineCache(tmp_path, read_only=True) as cache:
         with pytest.raises(CacheValidationError, match="synced_at"):
             cache.get_challenges()
+
+
+@pytest.mark.unit
+def test_cache_concurrent_create_preserves_other_cache_and_enforces_wal_storage_cap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Concurrent creation before connect must NOT be unlinked on identity mismatch (4903186855)
+    race_ws = tmp_path / "race"
+    race_ws.mkdir()
+    with OfflineCache(race_ws) as seed:
+        seed.replace_snapshot([_sample_challenge(1)], event_origin="https://event-b.example:443")
+
+    real_lexists = os.path.lexists
+    db_path = get_cache_path(race_ws)
+
+    def _stale_absent(p: object) -> bool:
+        if Path(str(p)) == db_path:
+            return False
+        return real_lexists(p)  # type: ignore[arg-type]
+
+    monkeypatch.setattr("src.offline_cache.os.path.lexists", _stale_absent)
+    with pytest.raises(CacheIdentityMismatchError):
+        with OfflineCache(race_ws, expected_origin="https://event-a.example:443"):
+            pass
+    monkeypatch.undo()
+    assert db_path.exists()
+    assert inspect_cache(race_ws, expected_origin="https://event-b.example:443").status == "ok"
+
+    # 2. Storage cap enforced during snapshot writes even with a pinned WAL reader (4903186860)
+    wal_ws = tmp_path / "wal_cap"
+    wal_ws.mkdir()
+    small_limits = CacheLimits(max_db_storage_bytes=80_000)
+    big_desc = "X" * 4_000
+    with OfflineCache(wal_ws, limits=small_limits) as cache:
+        cache.replace_snapshot(
+            [{"id": i, "name": f"C{i}", "category": "web", "value": 100, "description": big_desc, "files": [], "solved_by_me": False} for i in range(1, 3)]
+        )
+
+    # Hold an open read transaction to pin WAL frames
+    reader = sqlite3.connect(get_cache_path(wal_ws), isolation_level=None)
+    reader.execute("BEGIN;")
+    reader.execute("SELECT COUNT(*) FROM challenges;").fetchone()
+    try:
+        with OfflineCache(wal_ws, limits=small_limits) as cache:
+            with pytest.raises(CacheResourceLimitError, match="storage limit"):
+                cache.replace_snapshot(
+                    [{"id": i, "name": f"N{i}", "category": "web", "value": 100, "description": big_desc, "files": [], "solved_by_me": False} for i in range(10, 18)]
+                )
+    finally:
+        reader.execute("ROLLBACK;")
+        reader.close()

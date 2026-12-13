@@ -198,6 +198,59 @@ def _flag_digest(flag: str) -> str:
     return hashlib.sha256(flag.encode("utf-8")).hexdigest()
 
 
+def _scan_builtin_prefix_flags(
+    content: str,
+    prefixes: Tuple[str, ...],
+    *,
+    max_flag_chars: int,
+    max_matches: int,
+) -> Tuple[List[str], bool]:
+    """
+    Guaranteed O(n) single-pass scanner for `<prefix>{...}` flags across lines.
+
+    Skips lines without `}` in O(len(line)) and advances monotonically so repeated
+    incomplete prefixes (e.g. `flag{flag{flag{...`) never cause quadratic scanning.
+    """
+    open_re = re.compile(
+        r"(?:" + "|".join(re.escape(p) for p in prefixes) + r")\{",
+        re.IGNORECASE,
+    )
+    results: List[str] = []
+    truncated = False
+
+    for line in content.splitlines():
+        if "}" not in line:
+            continue
+        pos = 0
+        next_close = line.find("}")
+        while pos < len(line):
+            match = open_re.search(line, pos)
+            if match is None:
+                break
+            while next_close != -1 and next_close < match.end():
+                next_close = line.find("}", next_close + 1)
+            if next_close == -1:
+                break
+            if next_close == match.end():
+                pos = next_close + 1
+                continue
+            cand_len = next_close + 1 - match.start()
+            if cand_len > max_flag_chars:
+                logger.warning(
+                    "WatchDaemon: Skipping matched flag exceeding max_flag_chars (%d)",
+                    max_flag_chars,
+                )
+                pos = match.end()
+                continue
+            if len(results) >= max_matches:
+                truncated = True
+                return results, truncated
+            results.append(line[match.start() : next_close + 1])
+            pos = next_close + 1
+
+    return results, truncated
+
+
 def _extract_regex_matches(
     compiled: Pattern[str],
     content: str,
@@ -257,21 +310,27 @@ def compile_flag_extractor(
         if not prefix:
             raise ValueError(f"Invalid flag_format {fmt!r}: prefix before '{{' must not be empty.")
         display_pattern = re.escape(prefix) + r"\{.*?\}"
-        # Linear-time non-backtracking pattern preserves exact Unicode indexing
-        compiled_prefix: Pattern[str] = re.compile(
-            re.escape(prefix) + r"\{[^}\r\n]+\}",
-            re.IGNORECASE,
-        )
 
         def _extract_prefix(content: str) -> Tuple[List[str], bool]:
-            return _extract_regex_matches(
-                compiled_prefix,
+            return _scan_builtin_prefix_flags(
                 content,
+                (prefix,),
                 max_flag_chars=effective_limits.max_flag_chars,
                 max_matches=effective_limits.max_matches_per_event,
             )
 
         return display_pattern, _extract_prefix
+
+    if pattern == DEFAULT_PATTERN:
+        def _extract_default(content: str) -> Tuple[List[str], bool]:
+            return _scan_builtin_prefix_flags(
+                content,
+                ("flag", "CTF"),
+                max_flag_chars=effective_limits.max_flag_chars,
+                max_matches=effective_limits.max_matches_per_event,
+            )
+
+        return DEFAULT_PATTERN, _extract_default
 
     try:
         compiled: Pattern[str] = re.compile(pattern, re.IGNORECASE)
@@ -926,6 +985,29 @@ class FlagFileHandler(FileSystemEventHandler):
                 if entry is not None and entry.state == WatcherSubmissionState.VALIDATED_PENDING:
                     self._dedup.pop(dedup_key, None)
                 return WatcherSubmissionState.CANCELLED_BEFORE_SUBMISSION
+
+        # Revalidate local challenge identity BEFORE sending POST
+        try:
+            pre_meta = _read_challenge_metadata(challenge_dir, watch_root=self.watch_root)
+            pre_id = _parse_valid_challenge_id(pre_meta)
+        except (json.JSONDecodeError, OSError, ValueError):
+            pre_id = None
+        if pre_id != challenge_id:
+            with self._state_lock:
+                entry = self._dedup.get(dedup_key)
+                if entry is not None and entry.state == WatcherSubmissionState.VALIDATED_PENDING:
+                    self._dedup.pop(dedup_key, None)
+            console.print(
+                "  [yellow]⚠ Challenge metadata identity changed before submission; skipping POST.[/yellow]"
+            )
+            return WatcherSubmissionState.CANCELLED_BEFORE_SUBMISSION
+
+        with self._state_lock:
+            if self._closing:
+                entry = self._dedup.get(dedup_key)
+                if entry is not None and entry.state == WatcherSubmissionState.VALIDATED_PENDING:
+                    self._dedup.pop(dedup_key, None)
+                return WatcherSubmissionState.CANCELLED_BEFORE_SUBMISSION
             self._dedup[dedup_key] = DedupEntry(
                 state=WatcherSubmissionState.IN_FLIGHT,
                 updated_at=self._clock(),
@@ -955,50 +1037,66 @@ class FlagFileHandler(FileSystemEventHandler):
         now = self._clock()
         outcome = normalized.outcome
 
-        # Re-check local challenge identity before mutating .challenge.json or attempts.json
-        identity_matches = True
-        try:
-            current_meta = _read_challenge_metadata(challenge_dir, watch_root=self.watch_root)
-            current_id = _parse_valid_challenge_id(current_meta)
-            if current_id != challenge_id:
-                identity_matches = False
-        except (json.JSONDecodeError, OSError, ValueError):
-            identity_matches = False
+        # Record remote outcome in _dedup BEFORE off-loop persistence so timeout/cancellation never replays POST
+        initial_state = self._classify_final_state(normalized, local_meta_ok=None, local_hist_ok=None)
+        not_before = 0.0
+        if initial_state == WatcherSubmissionState.DEFINITE_TRANSIENT_REJECTION:
+            cooldown = normalized.retry_after
+            if cooldown is None and outcome == SubmissionOutcome.RATELIMITED:
+                cooldown = self.limits.default_ratelimit_cooldown_seconds
+            if cooldown is not None:
+                not_before = math.inf if math.isinf(cooldown) else (now + max(0.0, cooldown))
+
+        with self._state_lock:
+            self._dedup[dedup_key] = DedupEntry(
+                state=initial_state,
+                updated_at=max(now, observed_at),
+                not_before=not_before,
+                file_signature=file_signature,
+                remote_outcome=outcome,
+                local_metadata_persisted=None,
+                local_history_persisted=None,
+            )
 
         local_meta_ok: Optional[bool] = None
         local_hist_ok: Optional[bool] = None
+        persist_timeout = self.limits.shutdown_timeout_seconds
 
         if outcome == SubmissionOutcome.CORRECT:
             console.print(f"  [bold green]✔ Correct![/bold green] {_safe_markup_text(normalized.message)}")
-            if identity_matches:
-                try:
-                    local_meta_ok = update_challenge_meta(challenge_dir, solved=True, flag=flag)
-                    if not local_meta_ok:
-                        console.print("  [yellow]⚠ Could not update .challenge.json: file not found.[/yellow]")
-                except (OSError, ValueError) as exc:
-                    local_meta_ok = False
-                    logger.error("WatchDaemon: Failed to update .challenge.json: %s", redact_text(str(exc)))
-                    console.print(
-                        f"  [yellow]⚠ Could not update .challenge.json:[/yellow] {_safe_markup_text(redact_text(str(exc)))}"
-                    )
-            else:
+            try:
+                local_meta_ok = await asyncio.to_thread(
+                    update_challenge_meta,
+                    challenge_dir,
+                    expected_challenge_id=challenge_id,
+                    lock_timeout=persist_timeout,
+                    solved=True,
+                    flag=flag,
+                )
+                if not local_meta_ok:
+                    console.print("  [yellow]⚠ Could not update .challenge.json: file not found.[/yellow]")
+            except (OSError, ValueError, TimeoutError) as exc:
                 local_meta_ok = False
+                logger.error("WatchDaemon: Failed to update .challenge.json: %s", redact_text(str(exc)))
                 console.print(
-                    "  [yellow]⚠ Challenge metadata identity changed in flight; skipping .challenge.json update.[/yellow]"
+                    f"  [yellow]⚠ Could not update .challenge.json:[/yellow] {_safe_markup_text(redact_text(str(exc)))}"
                 )
 
         elif outcome == SubmissionOutcome.ALREADY_SOLVED:
             console.print(f"  [bold yellow]★ Already Solved![/bold yellow] {_safe_markup_text(normalized.message)}")
-            if identity_matches:
-                try:
-                    local_meta_ok = update_challenge_meta(challenge_dir, solved=True)
-                    if not local_meta_ok:
-                        console.print("  [yellow]⚠ Could not update .challenge.json: file not found.[/yellow]")
-                except (OSError, ValueError) as exc:
-                    local_meta_ok = False
-                    logger.error("WatchDaemon: Failed to update .challenge.json: %s", redact_text(str(exc)))
-            else:
+            try:
+                local_meta_ok = await asyncio.to_thread(
+                    update_challenge_meta,
+                    challenge_dir,
+                    expected_challenge_id=challenge_id,
+                    lock_timeout=persist_timeout,
+                    solved=True,
+                )
+                if not local_meta_ok:
+                    console.print("  [yellow]⚠ Could not update .challenge.json: file not found.[/yellow]")
+            except (OSError, ValueError, TimeoutError) as exc:
                 local_meta_ok = False
+                logger.error("WatchDaemon: Failed to update .challenge.json: %s", redact_text(str(exc)))
 
         elif outcome == SubmissionOutcome.INCORRECT:
             console.print(f"  [bold red]✗ Incorrect.[/bold red] {_safe_markup_text(normalized.message)}")
@@ -1013,8 +1111,9 @@ class FlagFileHandler(FileSystemEventHandler):
         else:
             console.print(f"  [yellow]? Outcome Unknown:[/yellow] {_safe_markup_text(normalized.message)}")
 
-        if identity_matches:
-            local_hist_ok = log_attempt(
+        try:
+            local_hist_ok = await asyncio.to_thread(
+                log_attempt,
                 challenge_dir=challenge_dir,
                 challenge_id=challenge_id,
                 challenge_name=challenge_name,
@@ -1022,22 +1121,17 @@ class FlagFileHandler(FileSystemEventHandler):
                 result=outcome.value,
                 message=normalized.message or normalized.error or "",
                 source="watch",
+                expected_challenge_id=challenge_id,
+                lock_timeout=persist_timeout,
             )
-            if not local_hist_ok:
-                console.print("  [yellow]⚠ Could not persist local submission history (attempts.json).[/yellow]")
-        else:
+        except Exception as exc:
             local_hist_ok = False
-            console.print("  [yellow]⚠ Skipping attempts.json write due to changed challenge identity.[/yellow]")
+            logger.error("WatchDaemon: Failed to persist attempts.json: %s", redact_text(str(exc)))
+
+        if not local_hist_ok:
+            console.print("  [yellow]⚠ Could not persist local submission history (attempts.json).[/yellow]")
 
         final_state = self._classify_final_state(normalized, local_meta_ok=local_meta_ok, local_hist_ok=local_hist_ok)
-        not_before = 0.0
-        if final_state == WatcherSubmissionState.DEFINITE_TRANSIENT_REJECTION:
-            cooldown = normalized.retry_after
-            if cooldown is None and outcome == SubmissionOutcome.RATELIMITED:
-                cooldown = self.limits.default_ratelimit_cooldown_seconds
-            if cooldown is not None:
-                not_before = math.inf if math.isinf(cooldown) else (now + max(0.0, cooldown))
-
         with self._state_lock:
             self._dedup[dedup_key] = DedupEntry(
                 state=final_state,

@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 from urllib.parse import urlparse
 
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 from pydantic import BaseModel, Field, field_validator
 
 from src.security import read_safe_json_file, redact_text, sanitize_url, validate_discord_webhook_url
@@ -423,6 +423,49 @@ def resolve_config(env_path: Optional[Path] = None) -> ConfigManager:
 
     # Fall back to .env
     return load_from_env(env_path)
+
+
+def resolve_event_url(
+    env_path: Optional[Path] = None,
+    workspace_root: Optional[Path] = None,
+) -> Optional[str]:
+    """
+    Resolve the non-secret CTFd event URL using the same source precedence as
+    `resolve_config()` without requiring `ctf_token` or mutating `os.environ`.
+    """
+    if env_path is not None:
+        ep = Path(env_path)
+        if ep.is_file():
+            vals = dotenv_values(ep)
+            raw_url = vals.get("CTF_URL")
+            if isinstance(raw_url, str) and raw_url.strip():
+                return raw_url.strip().rstrip("/")
+        env_val = os.getenv("CTF_URL", "").strip()
+        return env_val.rstrip("/") if env_val else None
+
+    from src.workspace_manager import WORKSPACE_CONFIG_FILENAME, find_workspace_root
+
+    root = workspace_root or find_workspace_root()
+    if root is not None:
+        ws_cfg = Path(root) / WORKSPACE_CONFIG_FILENAME
+        if os.path.lexists(ws_cfg):
+            try:
+                raw = read_safe_json_file(ws_cfg, max_bytes=1 * 1024 * 1024)
+            except (json.JSONDecodeError, OSError, ValueError):
+                raw = None
+            if isinstance(raw, dict):
+                raw_url = raw.get("ctf_url")
+                if isinstance(raw_url, str) and raw_url.strip():
+                    return raw_url.strip().rstrip("/")
+
+    default_env = Path(".env")
+    if default_env.is_file():
+        vals = dotenv_values(default_env)
+        raw_url = vals.get("CTF_URL")
+        if isinstance(raw_url, str) and raw_url.strip():
+            return raw_url.strip().rstrip("/")
+    env_val = os.getenv("CTF_URL", "").strip()
+    return env_val.rstrip("/") if env_val else None
 
 
 # ── Backward-compat alias ─────────────────────────────────────────────────────
