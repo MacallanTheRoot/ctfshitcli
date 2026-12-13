@@ -1113,12 +1113,14 @@ async def test_watcher_keeps_healthy_paths_queued_while_timed_out_read_threads_o
     with monkeypatch.context() as mp:
         mp.chdir(temp_workspace)
         mp.setattr("src.watch_daemon._read_bounded_flag_file", _slow_read)
+        mp.setattr("src.watch_daemon.update_challenge_meta", lambda *_a, **_kw: True)
+        mp.setattr("src.watch_daemon.log_attempt", lambda *_a, **_kw: True)
         handler = _make_handler(
             temp_workspace,
             submit_mock,
             limits=WatcherLimits(
                 debounce_seconds=0.0,
-                shutdown_timeout_seconds=0.04,
+                shutdown_timeout_seconds=0.15,
                 max_in_flight_submissions=1,  # max_read_workers == 2
             ),
         )
@@ -1131,7 +1133,10 @@ async def test_watcher_keeps_healthy_paths_queued_while_timed_out_read_threads_o
             assert entered_slow == 2
 
             # Wait for both ingest tasks to time out while threads remain blocked
-            await asyncio.sleep(0.08)
+            ingest_deadline = time.monotonic() + 2.0
+            while len(handler._ingest_tasks) > 0 and time.monotonic() < ingest_deadline:
+                await asyncio.sleep(0.01)
+            assert len(handler._ingest_tasks) == 0
             assert len(handler._read_threads) == 2
 
             # Healthy event arrives while pool is occupied by timed-out threads: must stay queued, not fail

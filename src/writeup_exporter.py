@@ -188,10 +188,12 @@ def _read_source_file_bounded(
         - Unreadable/rejected -> `(None, 0, reason)`
         - Oversized -> raises `_ExportLimitExceeded`
     """
+    if not filename or "/" in filename or "\\" in filename or filename in (".", ".."):
+        return None, 0, f"Invalid source filename: {filename!r}"
     target_path = ch_dir / filename
     try:
-        ensure_contained_path(root_resolved, target_path, allow_equal=False)
-    except ValueError as exc:
+        ensure_contained_path(root_resolved, ch_dir, allow_equal=False)
+    except (OSError, RuntimeError, ValueError) as exc:
         return None, 0, str(exc)
 
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
@@ -249,7 +251,10 @@ def _read_source_file_bounded(
 
 def _read_metadata_safe(root_resolved: Path, ch_dir: Path, max_bytes: int) -> Any:
     meta_path = ch_dir / CHALLENGE_META_FILENAME
-    ensure_contained_path(root_resolved, meta_path, allow_equal=False)
+    try:
+        ensure_contained_path(root_resolved, ch_dir, allow_equal=False)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"Refusing unsafe metadata directory {ch_dir}: {exc}") from exc
 
     if supports_dir_fd():
         dir_fd = _open_contained_dir_fd(root_resolved, ch_dir)
@@ -343,7 +348,10 @@ def _validate_output_destination(
     else:
         out_id = None
 
-    out_resolved = output_file.resolve()
+    try:
+        out_resolved = output_file.resolve()
+    except (OSError, RuntimeError) as exc:
+        return f"Refusing unresolvable output destination ({output_file}): {redact_text(str(exc))}"
     protected_names = (CHALLENGE_META_FILENAME, "README.md", "solve.py", "notes.txt", "challenge.txt")
     for ch_dir in selected_dirs:
         ch_resolved = ch_dir.resolve()
