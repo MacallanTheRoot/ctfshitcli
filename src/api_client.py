@@ -53,20 +53,36 @@ _RETRY_AFTER_NUMERIC_RE = re.compile(r"^(\d+)(?:\.(\d{1,6}))?$")
 class APIError(Exception):
     """Base exception for API errors."""
 
+    def __init__(self, message: str = "", *, status_code: Optional[int] = None):
+        super().__init__(message)
+        self.status_code = status_code
+
 
 class AuthenticationError(APIError):
     """Raised when authentication fails (HTTP 401)."""
+
+    def __init__(self, message: str = "", *, status_code: Optional[int] = 401):
+        super().__init__(message, status_code=status_code)
 
 
 class NotFoundError(APIError):
     """Raised when resource not found (HTTP 404)."""
 
+    def __init__(self, message: str = "", *, status_code: Optional[int] = 404):
+        super().__init__(message, status_code=status_code)
+
 
 class RateLimitError(APIError):
     """Raised when rate limited (HTTP 429)."""
 
-    def __init__(self, message: str, *, retry_after: Optional[float] = None):
-        super().__init__(message)
+    def __init__(
+        self,
+        message: str,
+        *,
+        retry_after: Optional[float] = None,
+        status_code: Optional[int] = 429,
+    ):
+        super().__init__(message, status_code=status_code)
         self.retry_after = retry_after
 
 
@@ -533,7 +549,8 @@ class CTFdAPIClient:
                         )
                         raise APIError(
                             f"Unexpected HTTP redirect ({response.status}) for {method_upper} {endpoint}; "
-                            "redirects are disabled for API requests."
+                            "redirects are disabled for API requests.",
+                            status_code=response.status,
                         )
 
                     if response.status == 429:
@@ -585,10 +602,16 @@ class CTFdAPIClient:
 
                     elif response.status >= 400:
                         error_msg = await self._extract_error_message(response, deadline)
-                        raise APIError(f"API error: {error_msg or f'HTTP {response.status}'}")
+                        raise APIError(
+                            f"API error: {error_msg or f'HTTP {response.status}'}",
+                            status_code=response.status,
+                        )
 
                     elif response.status < 200:
-                        raise APIError(f"Unexpected HTTP status {response.status} for {endpoint}")
+                        raise APIError(
+                            f"Unexpected HTTP status {response.status} for {endpoint}",
+                            status_code=response.status,
+                        )
 
                     else:
                         content_type = response.headers.get("Content-Type")

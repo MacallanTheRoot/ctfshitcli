@@ -56,6 +56,7 @@ class NormalizedSubmissionOutcome:
     indeterminate: bool
     terminal: bool
     error: Optional[str] = None
+    retry_after: Optional[float] = None
 
 
 def _scrub_sensitive_values(
@@ -335,6 +336,7 @@ def classify_submission_exception(
             indeterminate=False,
             terminal=False,
             error=msg,
+            retry_after=exc.retry_after,
         )
 
     if isinstance(exc, (AmbiguousRequestError, ServerError, ResponseValidationError)):
@@ -351,7 +353,7 @@ def classify_submission_exception(
             error=msg,
         )
 
-    if isinstance(exc, (AuthenticationError, NotFoundError, APIError)):
+    if isinstance(exc, (AuthenticationError, NotFoundError)):
         return NormalizedSubmissionOutcome(
             outcome=SubmissionOutcome.ERROR,
             raw_status="error",
@@ -361,6 +363,26 @@ def classify_submission_exception(
             already_solved=False,
             definite_rejection=True,
             indeterminate=False,
+            terminal=False,
+            error=msg,
+        )
+
+    if isinstance(exc, APIError):
+        status_code = getattr(exc, "status_code", None)
+        is_definite_4xx = (
+            isinstance(status_code, int)
+            and not isinstance(status_code, bool)
+            and 400 <= status_code < 500
+        )
+        return NormalizedSubmissionOutcome(
+            outcome=SubmissionOutcome.ERROR,
+            raw_status="error",
+            message=msg,
+            remote_response_received=is_definite_4xx,
+            accepted=False,
+            already_solved=False,
+            definite_rejection=is_definite_4xx,
+            indeterminate=not is_definite_4xx,
             terminal=False,
             error=msg,
         )

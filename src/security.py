@@ -17,6 +17,7 @@ import re
 import secrets
 import stat
 import threading
+import time
 import traceback
 import weakref
 from dataclasses import dataclass
@@ -291,50 +292,97 @@ def _get_dir_thread_lock(resolved_dir: Path) -> _RefLock:
 
 
 @contextlib.contextmanager
-def directory_write_lock(directory: Path, *, dir_fd: Optional[int] = None) -> Iterator[None]:
+def directory_write_lock(
+    directory: Path,
+    *,
+    dir_fd: Optional[int] = None,
+    timeout: Optional[float] = None,
+) -> Iterator[None]:
     """
     Serialize read-modify-write sequences for files inside `directory`.
 
     Uses an in-process per-directory threading lock plus advisory `fcntl.flock`
     on the existing directory file descriptor on POSIX platforms when supported.
+    When `timeout` is provided, raises `TimeoutError` if the lock cannot be
+    acquired within the deadline.
     """
     resolved_dir = Path(directory).resolve()
     ref = _get_dir_thread_lock(resolved_dir)
-    with ref.lock:
-        lock_fd: Optional[int] = None
-        owns_fd = False
-        flock_acquired = False
-        try:
-            if fcntl is not None:
-                if dir_fd is not None:
-                    lock_fd = dir_fd
-                elif supports_dir_fd():
-                    o_dir = getattr(os, "O_DIRECTORY")
-                    o_nofollow = getattr(os, "O_NOFOLLOW")
-                    try:
-                        lock_fd = os.open(resolved_dir, os.O_RDONLY | o_dir | o_nofollow)
-                        owns_fd = True
-                    except OSError:
-                        lock_fd = None
-                if lock_fd is not None:
+    deadline: Optional[float] = None
+    if timeout is not None:
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        if not ref.lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            raise TimeoutError(f"Timed out acquiring directory thread lock for {resolved_dir}")
+    else:
+        ref.lock.acquire()
+
+    lock_fd: Optional[int] = None
+    owns_fd = False
+    flock_acquired = False
+    try:
+        if fcntl is not None:
+            if dir_fd is not None:
+                lock_fd = dir_fd
+            elif supports_dir_fd():
+                o_dir = getattr(os, "O_DIRECTORY")
+                o_nofollow = getattr(os, "O_NOFOLLOW")
+                try:
+                    lock_fd = os.open(resolved_dir, os.O_RDONLY | o_dir | o_nofollow)
+                    owns_fd = True
+                except OSError:
+                    lock_fd = None
+            if lock_fd is not None:
+                if deadline is None:
                     try:
                         fcntl.flock(lock_fd, fcntl.LOCK_EX)
                         flock_acquired = True
                     except OSError as exc:
                         if exc.errno not in (errno.ENOSYS, errno.EOPNOTSUPP, errno.ENOTSUP, errno.EINVAL):
                             raise
-            yield
-        finally:
-            if flock_acquired and lock_fd is not None and fcntl is not None:
-                try:
-                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
-                except OSError:
-                    pass
-            if owns_fd and lock_fd is not None:
-                try:
-                    os.close(lock_fd)
-                except OSError:
-                    pass
+                else:
+                    first_attempt = True
+                    while True:
+                        if not first_attempt and time.monotonic() >= deadline:
+                            raise TimeoutError(
+                                f"Timed out acquiring directory flock for {resolved_dir}"
+                            )
+                        first_attempt = False
+                        try:
+                            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            flock_acquired = True
+                            break
+                        except BlockingIOError:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0.0:
+                                raise TimeoutError(
+                                    f"Timed out acquiring directory flock for {resolved_dir}"
+                                )
+                            time.sleep(min(0.01, remaining))
+                        except OSError as exc:
+                            if exc.errno in (errno.EAGAIN, errno.EACCES):
+                                remaining = deadline - time.monotonic()
+                                if remaining <= 0.0:
+                                    raise TimeoutError(
+                                        f"Timed out acquiring directory flock for {resolved_dir}"
+                                    ) from exc
+                                time.sleep(min(0.01, remaining))
+                            elif exc.errno in (errno.ENOSYS, errno.EOPNOTSUPP, errno.ENOTSUP, errno.EINVAL):
+                                break
+                            else:
+                                raise
+        yield
+    finally:
+        if flock_acquired and lock_fd is not None and fcntl is not None:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        if owns_fd and lock_fd is not None:
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+        ref.lock.release()
 
 
 _UMASK_LOCK = threading.Lock()

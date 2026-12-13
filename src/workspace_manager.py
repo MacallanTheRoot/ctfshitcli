@@ -793,14 +793,19 @@ def add_challenge(
 
 def update_challenge_meta(
     challenge_dir: Optional[Path] = None,
+    *,
+    expected_challenge_id: Optional[int] = None,
+    lock_timeout: Optional[float] = None,
     **kwargs,
 ) -> bool:
     """
     Update fields in a challenge's .challenge.json.
 
     Args:
-        challenge_dir: Path to challenge directory. Defaults to cwd.
-        **kwargs:      Fields to update (e.g. solved=True, flag='flag{...}').
+        challenge_dir:         Path to challenge directory. Defaults to cwd.
+        expected_challenge_id: Optional challenge ID to validate under the same lock/dir_fd.
+        lock_timeout:          Optional lock wait timeout in seconds.
+        **kwargs:              Fields to update (e.g. solved=True, flag='flag{...}').
 
     Returns:
         True if .challenge.json was updated, False if it was absent.
@@ -816,7 +821,7 @@ def update_challenge_meta(
         o_nofollow = getattr(os, "O_NOFOLLOW")
         dir_fd = os.open(cdir, os.O_RDONLY | o_dir | o_nofollow)
         try:
-            with directory_write_lock(cdir, dir_fd=dir_fd):
+            with directory_write_lock(cdir, dir_fd=dir_fd, timeout=lock_timeout):
                 try:
                     data = read_safe_json_at_fd(dir_fd, CHALLENGE_META_FILENAME, max_bytes=MAX_META_JSON_BYTES)
                 except FileNotFoundError:
@@ -826,6 +831,18 @@ def update_challenge_meta(
                     raise ValueError(f"Malformed {CHALLENGE_META_FILENAME}: {exc}") from exc
                 if not isinstance(data, dict):
                     raise ValueError(f"Invalid {CHALLENGE_META_FILENAME}: expected JSON object.")
+                if expected_challenge_id is not None:
+                    actual_id = data.get("id")
+                    if (
+                        not isinstance(actual_id, int)
+                        or isinstance(actual_id, bool)
+                        or actual_id <= 0
+                        or actual_id != expected_challenge_id
+                    ):
+                        raise ValueError(
+                            f"Challenge identity mismatch in {CHALLENGE_META_FILENAME}: "
+                            f"expected {expected_challenge_id}, got {actual_id!r}"
+                        )
                 data.update(kwargs)
                 payload = encode_bounded_json(
                     data,
@@ -844,7 +861,7 @@ def update_challenge_meta(
         finally:
             os.close(dir_fd)
     else:
-        with directory_write_lock(cdir):
+        with directory_write_lock(cdir, timeout=lock_timeout):
             try:
                 data = read_safe_json_file(meta_path, max_bytes=MAX_META_JSON_BYTES)
             except FileNotFoundError:
@@ -854,6 +871,18 @@ def update_challenge_meta(
                 raise ValueError(f"Malformed {CHALLENGE_META_FILENAME}: {exc}") from exc
             if not isinstance(data, dict):
                 raise ValueError(f"Invalid {CHALLENGE_META_FILENAME}: expected JSON object.")
+            if expected_challenge_id is not None:
+                actual_id = data.get("id")
+                if (
+                    not isinstance(actual_id, int)
+                    or isinstance(actual_id, bool)
+                    or actual_id <= 0
+                    or actual_id != expected_challenge_id
+                ):
+                    raise ValueError(
+                        f"Challenge identity mismatch in {CHALLENGE_META_FILENAME}: "
+                        f"expected {expected_challenge_id}, got {actual_id!r}"
+                    )
             data.update(kwargs)
             payload = encode_bounded_json(
                 data,

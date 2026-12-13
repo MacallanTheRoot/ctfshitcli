@@ -19,10 +19,16 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 from urllib.parse import urlparse
 
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 from pydantic import BaseModel, Field, field_validator
 
-from src.security import read_safe_json_file, redact_text, sanitize_url, validate_discord_webhook_url
+from src.security import (
+    parse_http_origin,
+    read_safe_json_file,
+    redact_text,
+    sanitize_url,
+    validate_discord_webhook_url,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -423,6 +429,90 @@ def resolve_config(env_path: Optional[Path] = None) -> ConfigManager:
 
     # Fall back to .env
     return load_from_env(env_path)
+
+
+def resolve_event_url(
+    env_path: Optional[Path] = None,
+    workspace_root: Optional[Path] = None,
+) -> Optional[str]:
+    """
+    Resolve the non-secret CTFd event URL using the same source precedence as
+    `resolve_config()` without requiring `ctf_token` or mutating `os.environ`.
+
+    Malformed URL candidates are rejected before selection; if a higher-precedence
+    candidate is malformed, fallback candidates are still checked, and if no usable
+    candidate exists a `ValueError` is raised rather than returning `None`.
+    """
+    first_error: Optional[str] = None
+
+    def _validate_candidate(raw_val: Any, source_label: str) -> Optional[str]:
+        nonlocal first_error
+        if raw_val is None:
+            return None
+        if not isinstance(raw_val, str):
+            if first_error is None:
+                first_error = f"Invalid CTFd URL in {source_label}: expected string."
+            return None
+        cleaned = raw_val.strip().rstrip("/")
+        if not cleaned:
+            return None
+        try:
+            parse_http_origin(cleaned)
+        except ValueError as exc:
+            if first_error is None:
+                first_error = f"Invalid CTFd URL in {source_label}: {exc}"
+            return None
+        return cleaned
+
+    if env_path is not None:
+        ep = Path(env_path)
+        if ep.is_file():
+            vals = dotenv_values(ep)
+            valid = _validate_candidate(vals.get("CTF_URL"), str(ep))
+            if valid is not None:
+                return valid
+            if first_error is not None:
+                raise ValueError(first_error)
+        valid = _validate_candidate(os.getenv("CTF_URL"), "CTF_URL")
+        if valid is not None:
+            return valid
+        if first_error is not None:
+            raise ValueError(first_error)
+        return None
+
+    from src.workspace_manager import WORKSPACE_CONFIG_FILENAME, find_workspace_root
+
+    root = workspace_root or find_workspace_root()
+    if root is not None:
+        ws_cfg = Path(root) / WORKSPACE_CONFIG_FILENAME
+        if os.path.lexists(ws_cfg):
+            try:
+                raw = read_safe_json_file(ws_cfg, max_bytes=1 * 1024 * 1024)
+            except (json.JSONDecodeError, OSError, ValueError) as exc:
+                if first_error is None:
+                    first_error = f"Invalid {WORKSPACE_CONFIG_FILENAME}: {redact_text(str(exc))}"
+                raw = None
+            if isinstance(raw, dict):
+                valid = _validate_candidate(raw.get("ctf_url"), WORKSPACE_CONFIG_FILENAME)
+                if valid is not None:
+                    return valid
+            elif raw is not None and first_error is None:
+                first_error = f"Invalid {WORKSPACE_CONFIG_FILENAME}: expected JSON object."
+
+    default_env = Path(".env")
+    if default_env.is_file():
+        vals = dotenv_values(default_env)
+        valid = _validate_candidate(vals.get("CTF_URL"), ".env")
+        if valid is not None:
+            return valid
+
+    valid = _validate_candidate(os.getenv("CTF_URL"), "CTF_URL")
+    if valid is not None:
+        return valid
+
+    if first_error is not None:
+        raise ValueError(first_error)
+    return None
 
 
 # ── Backward-compat alias ─────────────────────────────────────────────────────

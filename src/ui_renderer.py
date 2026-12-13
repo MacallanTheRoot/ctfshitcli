@@ -66,23 +66,23 @@ def render_challenges_table(
         table.add_column("Files", style="bright_black", width=6,  justify="center")
 
     for ch in challenges:
-        ch_id    = _safe_markup_text(ch.get("id", "?"))
-        name     = _safe_markup_text(ch.get("name", "Unknown"))
-        category = _safe_markup_text(ch.get("category", "—"))
-        points   = _safe_markup_text(ch.get("value", 0))
-        solved   = ch.get("solved_by_me", False)
+        ch_id = _safe_markup_text(ch.get("id", "?"))
+        name = _safe_markup_text(ch.get("name", "Unknown"))
+        category = _safe_markup_text(ch.get("category") or "—")
+        points = _safe_markup_text(ch.get("value", 0) if ch.get("value") is not None else 0)
+        row_solved = ch.get("solved_by_me") is True
+        row_team_solved = ch.get("solved_by_team") is True
 
-        team_solved = ch.get("solved_by_team", False)
-
-        if solved:
+        if row_solved:
             status = "[bold green]✔ Siz Çözdünüz[/bold green]"
-        elif team_solved:
+        elif row_team_solved:
             status = "[bold blue]✔ Takım Çözdü[/bold blue]"
         else:
             status = "[red]○ Çözülmedi[/red]"
 
         if show_files:
-            file_count = str(len(ch.get("files", []))) if ch.get("files") else "—"
+            files_list = ch.get("files") or []
+            file_count = str(len(files_list)) if files_list else "—"
             table.add_row(ch_id, name, category, points, status, file_count)
         else:
             table.add_row(ch_id, name, category, points, status)
@@ -116,8 +116,13 @@ def render_challenges_by_category(
         "bright_cyan", "bright_magenta", "bright_yellow",
     ]
 
-    total   = len(challenges)
-    solved  = sum(1 for c in challenges if c.get("solved_by_me"))
+    total = len(challenges)
+    total_solved = sum(1 for c in challenges if c.get("solved_by_me") is True)
+    total_team_solved = sum(
+        1 for c in challenges if c.get("solved_by_me") is not True and c.get("solved_by_team") is True
+    )
+
+    team_part = f" · [bold blue]{total_team_solved}[/bold blue] team" if total_team_solved else ""
 
     # Header
     console.print()
@@ -125,8 +130,8 @@ def render_challenges_by_category(
         Panel(
             f"[bold white]{total}[/bold white] challenges across "
             f"[bold cyan]{len(groups)}[/bold cyan] categories  ·  "
-            f"[bold green]{solved}[/bold green] solved  "
-            f"[dim]({total - solved} remaining)[/dim]",
+            f"[bold green]{total_solved}[/bold green] solved{team_part}  "
+            f"[dim]({total - total_solved} remaining)[/dim]",
             title="[bold cyan]⚑  CTF Challenges[/bold cyan]",
             border_style="cyan",
             expand=False,
@@ -136,10 +141,10 @@ def render_challenges_by_category(
 
     for idx, (category, chs) in enumerate(sorted(groups.items())):
         colour = COLOURS[idx % len(COLOURS)]
-        cat_solved   = sum(1 for c in chs if c.get("solved_by_me"))
-        cat_total    = len(chs)
-        cat_pts      = sum(c.get("value", 0) for c in chs)
-        solved_pts   = sum(c.get("value", 0) for c in chs if c.get("solved_by_me"))
+        cat_solved = sum(1 for c in chs if c.get("solved_by_me") is True)
+        cat_total = len(chs)
+        cat_pts = sum((c.get("value") or 0) for c in chs)
+        solved_pts = sum((c.get("value") or 0) for c in chs if c.get("solved_by_me") is True)
 
         cat_label    = _safe_markup_text(str(category).upper())
         table = Table(
@@ -160,20 +165,22 @@ def render_challenges_by_category(
         table.add_column("Status", width=14)
         table.add_column("Files",  style="bright_black", width=5,  justify="center")
 
-        for ch in sorted(chs, key=lambda x: x.get("value", 0)):
-            team_solved = ch.get("solved_by_team", False)
-            file_cnt  = len(ch.get("files", []))
-            
-            if solved:
+        for ch in sorted(chs, key=lambda x: x.get("value") or 0):
+            row_solved = ch.get("solved_by_me") is True
+            row_team_solved = ch.get("solved_by_team") is True
+            files_list = ch.get("files") or []
+            file_cnt = len(files_list)
+
+            if row_solved:
                 status = "[bold green]✔ Siz Çözdünüz[/bold green]"
-            elif team_solved:
+            elif row_team_solved:
                 status = "[bold blue]✔ Takım Çözdü[/bold blue]"
             else:
                 status = "[red]○ Çözülmedi[/red]"
             table.add_row(
                 _safe_markup_text(ch.get("id", "?")),
                 _safe_markup_text(ch.get("name", "Unknown")),
-                _safe_markup_text(ch.get("value", 0)),
+                _safe_markup_text(ch.get("value", 0) if ch.get("value") is not None else 0),
                 status,
                 str(file_cnt) if file_cnt else "—",
             )

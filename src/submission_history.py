@@ -95,6 +95,9 @@ def log_attempt(
     result: str,
     message: str,
     source: str = "submit",
+    *,
+    expected_challenge_id: Optional[int] = None,
+    lock_timeout: Optional[float] = None,
 ) -> bool:
     """
     Append a submission attempt to <challenge_dir>/attempts.json.
@@ -155,7 +158,23 @@ def log_attempt(
             o_nofollow = getattr(os, "O_NOFOLLOW")
             dir_fd = os.open(chal_dir.resolve(), os.O_RDONLY | o_dir | o_nofollow)
             try:
-                with directory_write_lock(chal_dir, dir_fd=dir_fd):
+                with directory_write_lock(chal_dir, dir_fd=dir_fd, timeout=lock_timeout):
+                    if expected_challenge_id is not None:
+                        meta = read_safe_json_at_fd(dir_fd, ".challenge.json", max_bytes=MAX_META_JSON_BYTES)
+                        actual_id = meta.get("id") if isinstance(meta, dict) else None
+                        if (
+                            not isinstance(meta, dict)
+                            or not isinstance(actual_id, int)
+                            or isinstance(actual_id, bool)
+                            or actual_id <= 0
+                            or actual_id != expected_challenge_id
+                        ):
+                            logger.warning(
+                                "Skipping %s write in %s: challenge identity mismatch",
+                                ATTEMPTS_FILENAME,
+                                chal_dir,
+                            )
+                            return False
                     try:
                         attempts = read_safe_json_at_fd(dir_fd, ATTEMPTS_FILENAME, max_bytes=MAX_ATTEMPTS_JSON_BYTES)
                     except FileNotFoundError:
@@ -189,7 +208,23 @@ def log_attempt(
             finally:
                 os.close(dir_fd)
         else:
-            with directory_write_lock(chal_dir):
+            with directory_write_lock(chal_dir, timeout=lock_timeout):
+                if expected_challenge_id is not None:
+                    meta = read_safe_json_file(chal_dir / ".challenge.json", max_bytes=MAX_META_JSON_BYTES)
+                    actual_id = meta.get("id") if isinstance(meta, dict) else None
+                    if (
+                        not isinstance(meta, dict)
+                        or not isinstance(actual_id, int)
+                        or isinstance(actual_id, bool)
+                        or actual_id <= 0
+                        or actual_id != expected_challenge_id
+                    ):
+                        logger.warning(
+                            "Skipping %s write in %s: challenge identity mismatch",
+                            ATTEMPTS_FILENAME,
+                            chal_dir,
+                        )
+                        return False
                 try:
                     attempts = read_safe_json_file(attempts_path, max_bytes=MAX_ATTEMPTS_JSON_BYTES)
                 except FileNotFoundError:
@@ -220,7 +255,7 @@ def log_attempt(
                 )
         logger.debug("Logged attempt for #%s (%s) -> %s", challenge_id, norm_result, attempts_path)
         return True
-    except (json.JSONDecodeError, OSError, ValueError, TypeError) as exc:
+    except (json.JSONDecodeError, OSError, ValueError, TypeError, TimeoutError) as exc:
         logger.error("Could not persist %s: %s", attempts_path, redact_text(str(exc)))
         return False
 

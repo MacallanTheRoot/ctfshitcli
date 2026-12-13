@@ -194,8 +194,9 @@ async def test_watch_daemon_uses_atomic_meta_update_and_preserves_custom_fields(
     monkeypatch.chdir(temp_workspace)
     cfg = resolve_config()
     mock_api = MagicMock()
-    # Current watch_daemon unpacks (status, message) tuple
-    mock_api.submit_flag = AsyncMock(return_value=("correct", "Correct"))
+    mock_api.submit_flag = AsyncMock(
+        return_value={"success": True, "data": {"status": "correct", "message": "Correct"}}
+    )
 
     handler = FlagFileHandler(loop=asyncio.get_running_loop(), api_client=mock_api, config=cfg)
 
@@ -206,8 +207,9 @@ async def test_watch_daemon_uses_atomic_meta_update_and_preserves_custom_fields(
         await handler._submit_async(flag_file, "flag{watch_safe}")
     assert meta_path.read_bytes() == original_meta
 
-    # Normal success updates solved=True while preserving custom_tag
-    await handler._submit_async(flag_file, "flag{watch_safe}")
+    # Local persistence failure after confirmed remote acceptance must NOT auto-replay on the same handler
+    handler_ok = FlagFileHandler(loop=asyncio.get_running_loop(), api_client=mock_api, config=cfg)
+    await handler_ok._submit_async(flag_file, "flag{watch_safe}")
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     assert meta["solved"] is True
     assert meta["flag"] == "flag{watch_safe}"
