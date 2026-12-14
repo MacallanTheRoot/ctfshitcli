@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Callable, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
 
-from ctfshitcli import submission_history, workspace_manager
-from ctfshitcli.api_client import CTFdAPIClient
-from ctfshitcli.flag_submitter import BulkSubmissionLimits, FlagSubmitter
+from ctfshitcli import workspace_manager
 from ctfshitcli.models import (
     BulkSubmissionWorkflowResult,
     ChallengeIdentityResolution,
@@ -16,6 +14,10 @@ from ctfshitcli.models import (
     SubmissionHistoryLookupResult,
 )
 from ctfshitcli.submission_outcomes import SubmissionOutcome, bulk_exit_code, submit_exit_code
+
+if TYPE_CHECKING:
+    from ctfshitcli.api_client import CTFdAPIClient
+    from ctfshitcli.flag_submitter import BulkSubmissionLimits
 
 
 def _extract_valid_cwd_challenge_id(cwd_meta: object) -> Optional[int]:
@@ -86,6 +88,8 @@ def persist_local_submission_result(
     submission: FlagSubmissionResult,
 ) -> Tuple[bool, Optional[bool], Tuple[str, ...]]:
     """Persist attempts.json and conditional .challenge.json updates for a matching directory."""
+    from ctfshitcli import submission_history
+
     warnings: List[str] = []
     persisted_hist = submission_history.log_attempt(
         challenge_dir=challenge_dir,
@@ -140,6 +144,8 @@ async def submit_manual_flag(
     on_remote_result: Optional[Callable[[FlagSubmissionResult], None]] = None,
 ) -> ManualSubmissionResult:
     """Execute manual flag submission and conditional local persistence."""
+    from ctfshitcli.flag_submitter import FlagSubmitter
+
     effective_cwd = cwd if cwd is not None else Path.cwd()
     target = resolve_submission_target(challenge_id, cwd=effective_cwd)
     formatted_flag, auto_formatted = format_flag(flag, flag_format)
@@ -182,6 +188,8 @@ async def submit_bulk_flags_workflow(
     limits: Optional[BulkSubmissionLimits] = None,
 ) -> BulkSubmissionWorkflowResult:
     """Execute bulk CSV flag submission and compute CLI-compatible exit code."""
+    from ctfshitcli.flag_submitter import FlagSubmitter
+
     submitter = FlagSubmitter(api)
     results, summary = await submitter.submit_bulk_flags(
         csv_file_path=csv_file_path,
@@ -202,6 +210,8 @@ def lookup_submission_history(
     cwd: Optional[Path] = None,
 ) -> SubmissionHistoryLookupResult:
     """Resolve challenge ID and load local submission attempts from CWD or workspace."""
+    from ctfshitcli import submission_history
+
     effective_cwd = cwd if cwd is not None else Path.cwd()
     cwd_meta = workspace_manager.detect_challenge_context(effective_cwd)
     valid_cwd_id = _extract_valid_cwd_challenge_id(cwd_meta)

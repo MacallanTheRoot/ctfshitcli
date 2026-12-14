@@ -15,14 +15,10 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Union
 from urllib.parse import urlsplit
 
-from rich.columns import Columns
 from rich.console import Console, Group
 from rich.markup import escape
 from rich.panel import Panel
-from rich.rule import Rule
-from rich.table import Table
 from rich.text import Text
-from rich.tree import Tree
 
 from ctfshitcli.security import REDACTED_PLACEHOLDER, redact_value, sanitize_url, strip_control_chars
 
@@ -49,6 +45,8 @@ def render_challenges_table(
         challenges: List of challenge dicts from CTFd API.
         show_files: Whether to show file count column.
     """
+    from rich.table import Table
+
     table = Table(
         title="[bold cyan]⚑ Available Challenges[/bold cyan]",
         border_style="bright_black",
@@ -103,8 +101,10 @@ def render_challenges_by_category(
         render_info("No challenges found", "The challenge list is empty.")
         return
 
-    # Group by category
     from collections import defaultdict
+
+    from rich.table import Table
+
     groups: Dict[str, list] = defaultdict(list)
     for ch in challenges:
         cat = ch.get("category", "Uncategorized")
@@ -322,6 +322,8 @@ def render_scoreboard_table(
     limit: Optional[int] = None,
 ) -> None:
     """Render scoreboard as a formatted table."""
+    from rich.table import Table
+
     table = Table(
         title="[bold cyan]🏆 Scoreboard[/bold cyan]",
         border_style="bright_black",
@@ -439,6 +441,8 @@ def render_workspace_init(
         ctf_name:       CTF event name.
         ctf_url:        CTFd platform URL.
     """
+    from rich.tree import Tree
+
     tree = Tree(
         f"[bold cyan]{_safe_markup_text(workspace_path.name)}/[/bold cyan]",
         guide_style="bright_black",
@@ -477,6 +481,8 @@ def render_challenge_added(
         challenge_dir: Path to the created challenge directory.
         created_files: Dict mapping file type → Path.
     """
+    from rich.tree import Tree
+
     tree = Tree(
         f"[bold cyan]{_safe_markup_text(challenge_dir.parent.name)}/[/bold cyan]",
         guide_style="bright_black",
@@ -574,6 +580,8 @@ def render_hints_table(hints: List[Dict[str, Any]]) -> None:
         render_info("No hints available for this challenge.")
         return
 
+    from rich.table import Table
+
     table = Table(
         title="[bold cyan]💡 Challenge Hints[/bold cyan]",
         border_style="bright_black",
@@ -621,6 +629,8 @@ def _fmt_size(n: int) -> str:
 
 def print_header(text: str) -> None:
     """Print a bold cyan rule header."""
+    from rich.rule import Rule
+
     console.print()
     console.print(Rule(f"[bold cyan]{_safe_markup_text(text)}[/bold cyan]", style="cyan"))
     console.print()

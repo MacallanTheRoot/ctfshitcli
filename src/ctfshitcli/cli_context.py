@@ -4,17 +4,20 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Mapping, Optional
 
-from ctfshitcli.api_client import CTFdAPIClient
-from ctfshitcli.config_manager import ConfigManager, load_from_env, resolve_config, resolve_event_url
-from ctfshitcli.offline_cache import canonical_event_origin
 from ctfshitcli.ui_renderer import render_error
 from ctfshitcli.workspace_manager import slugify as slugify
+
+if TYPE_CHECKING:
+    from ctfshitcli.api_client import CTFdAPIClient
+    from ctfshitcli.config_manager import ConfigManager
 
 
 def load_config(ctx_obj: Optional[Mapping[str, Any]]) -> ConfigManager:
     """Resolve configuration from `--env` path or workspace/environment defaults."""
+    from ctfshitcli.config_manager import load_from_env, resolve_config
+
     env_path = (ctx_obj or {}).get("env")
     try:
         return load_from_env(env_path) if env_path else resolve_config()
@@ -28,6 +31,8 @@ def load_config(ctx_obj: Optional[Mapping[str, Any]]) -> ConfigManager:
 
 def make_client(config: ConfigManager) -> CTFdAPIClient:
     """Construct a configured CTFd API client from a resolved ConfigManager."""
+    from ctfshitcli.api_client import CTFdAPIClient
+
     return CTFdAPIClient(
         base_url=config.ctf_url,
         api_token=config.api_token,
@@ -41,6 +46,9 @@ def resolve_offline_expected_origin(
     workspace_root: Path,
 ) -> Optional[str]:
     """Read non-secret event origin using the same URL source precedence as online/sync commands."""
+    from ctfshitcli.config_manager import resolve_event_url
+    from ctfshitcli.offline_cache import canonical_event_origin
+
     raw_url = resolve_event_url(env_path=(ctx_obj or {}).get("env"), workspace_root=workspace_root)
     if not raw_url:
         return None

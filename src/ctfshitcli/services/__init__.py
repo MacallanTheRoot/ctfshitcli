@@ -2,27 +2,55 @@
 
 from __future__ import annotations
 
-from ctfshitcli.services.challenges import (
-    build_cache_notes,
-    build_download_policies,
-    compute_challenge_stats,
-    list_challenges_offline,
-    list_challenges_online,
-    pull_all_challenges,
-    pull_single_challenge,
-    resolve_pull_challenge_id,
-    summarize_categories,
-)
-from ctfshitcli.services.configuration import update_workspace_setting
-from ctfshitcli.services.submissions import (
-    format_flag,
-    lookup_submission_history,
-    persist_local_submission_result,
-    resolve_submission_target,
-    submit_bulk_flags_workflow,
-    submit_manual_flag,
-)
-from ctfshitcli.services.synchronization import parse_team_solve_ids, sync_offline_cache
+import importlib
+from typing import TYPE_CHECKING, Any, Dict, List, Tuple
+
+if TYPE_CHECKING:
+    from ctfshitcli.services.challenges import (
+        build_cache_notes,
+        build_download_policies,
+        compute_challenge_stats,
+        list_challenges_offline,
+        list_challenges_online,
+        pull_all_challenges,
+        pull_single_challenge,
+        resolve_pull_challenge_id,
+        summarize_categories,
+    )
+    from ctfshitcli.services.configuration import update_workspace_setting
+    from ctfshitcli.services.submissions import (
+        format_flag,
+        lookup_submission_history,
+        persist_local_submission_result,
+        resolve_submission_target,
+        submit_bulk_flags_workflow,
+        submit_manual_flag,
+    )
+    from ctfshitcli.services.synchronization import parse_team_solve_ids, sync_offline_cache
+
+_EXPORTS: Dict[str, Tuple[str, str]] = {
+    "build_cache_notes": ("ctfshitcli.services.challenges", "build_cache_notes"),
+    "build_download_policies": ("ctfshitcli.services.challenges", "build_download_policies"),
+    "compute_challenge_stats": ("ctfshitcli.services.challenges", "compute_challenge_stats"),
+    "format_flag": ("ctfshitcli.services.submissions", "format_flag"),
+    "list_challenges_offline": ("ctfshitcli.services.challenges", "list_challenges_offline"),
+    "list_challenges_online": ("ctfshitcli.services.challenges", "list_challenges_online"),
+    "lookup_submission_history": ("ctfshitcli.services.submissions", "lookup_submission_history"),
+    "parse_team_solve_ids": ("ctfshitcli.services.synchronization", "parse_team_solve_ids"),
+    "persist_local_submission_result": (
+        "ctfshitcli.services.submissions",
+        "persist_local_submission_result",
+    ),
+    "pull_all_challenges": ("ctfshitcli.services.challenges", "pull_all_challenges"),
+    "pull_single_challenge": ("ctfshitcli.services.challenges", "pull_single_challenge"),
+    "resolve_pull_challenge_id": ("ctfshitcli.services.challenges", "resolve_pull_challenge_id"),
+    "resolve_submission_target": ("ctfshitcli.services.submissions", "resolve_submission_target"),
+    "submit_bulk_flags_workflow": ("ctfshitcli.services.submissions", "submit_bulk_flags_workflow"),
+    "submit_manual_flag": ("ctfshitcli.services.submissions", "submit_manual_flag"),
+    "summarize_categories": ("ctfshitcli.services.challenges", "summarize_categories"),
+    "sync_offline_cache": ("ctfshitcli.services.synchronization", "sync_offline_cache"),
+    "update_workspace_setting": ("ctfshitcli.services.configuration", "update_workspace_setting"),
+}
 
 __all__ = [
     "build_cache_notes",
@@ -44,3 +72,18 @@ __all__ = [
     "sync_offline_cache",
     "update_workspace_setting",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    target = _EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod_name, attr_name = target
+    mod = importlib.import_module(mod_name)
+    val = getattr(mod, attr_name)
+    globals()[name] = val
+    return val
+
+
+def __dir__() -> List[str]:
+    return sorted(set(globals().keys()) | set(__all__))

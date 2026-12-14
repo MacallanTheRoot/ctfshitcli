@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import sys
 
 import click
@@ -10,7 +9,6 @@ from rich.markup import escape
 
 from ctfshitcli import cli_context
 from ctfshitcli.security import is_sensitive_config_key
-from ctfshitcli.services.configuration import update_workspace_setting
 from ctfshitcli.ui_renderer import (
     _safe_markup_text,
     console,
@@ -27,6 +25,8 @@ from ctfshitcli.workspace_manager import CONFIG_KEY_ALIASES
 @click.pass_context
 def cmd_config(ctx):
     """Display and validate current configuration."""
+    import asyncio
+
     config = cli_context.load_config(ctx.obj)
     print_header("Configuration")
     render_config_panel(config)
@@ -140,6 +140,8 @@ def cmd_set(ctx, key, value, prompt):
 
     if value is None:
         raise click.UsageError("Missing argument 'VALUE'. Provide VALUE or pass --prompt.", ctx=ctx)
+
+    from ctfshitcli.services.configuration import update_workspace_setting
 
     try:
         result = update_workspace_setting(key, value)

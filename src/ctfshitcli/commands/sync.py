@@ -2,15 +2,12 @@
 
 from __future__ import annotations
 
-import asyncio
-import sqlite3
 import sys
 
 import click
 
 from ctfshitcli import cli_context
 from ctfshitcli.exceptions import APIError, OfflineCacheError
-from ctfshitcli.services.synchronization import sync_offline_cache
 from ctfshitcli.ui_renderer import console, render_error, render_success, render_warning
 from ctfshitcli.workspace_manager import find_workspace_root
 
@@ -20,6 +17,11 @@ from ctfshitcli.workspace_manager import find_workspace_root
 @click.pass_context
 def cmd_sync(ctx, offline):
     """Sync workspace data."""
+    import asyncio
+    import sqlite3
+
+    from ctfshitcli.services.synchronization import sync_offline_cache
+
     if not offline:
         render_error("Missing Option", "Currently only --offline sync is supported.")
         sys.exit(1)

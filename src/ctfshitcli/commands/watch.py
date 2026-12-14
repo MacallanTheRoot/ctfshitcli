@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import sys
 from pathlib import Path
 
@@ -10,7 +9,6 @@ import click
 
 from ctfshitcli import cli_context
 from ctfshitcli.ui_renderer import render_error
-from ctfshitcli.watch_daemon import start_watch_daemon
 from ctfshitcli.workspace_manager import find_workspace_root
 
 
@@ -19,6 +17,10 @@ from ctfshitcli.workspace_manager import find_workspace_root
 @click.pass_context
 def cmd_watch(ctx, watch_all):
     """Watch for flag.txt changes and auto-submit."""
+    import asyncio
+
+    from ctfshitcli.watch_daemon import start_watch_daemon
+
     config = cli_context.load_config(ctx.obj)
     root = find_workspace_root()
     if not root:

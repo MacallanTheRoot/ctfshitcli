@@ -35,7 +35,6 @@ from ctfshitcli.security import (
     write_text_file_atomic,
     write_text_file_exclusive,
 )
-from ctfshitcli.templates import load_workspace_template, render_workspace_template
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +69,8 @@ MAX_META_JSON_BYTES = 1 * 1024 * 1024
 
 def _readme_template(category: str, name: str) -> str:
     """Generate a README.md template for a challenge directory."""
+    from ctfshitcli.templates import render_workspace_template
+
     title = name.replace("-", " ").replace("_", " ").title()
     return render_workspace_template(
         "readme",
@@ -79,6 +80,8 @@ def _readme_template(category: str, name: str) -> str:
 
 def _solve_py_template(category: str, name: str) -> str:
     """Generate a solve.py template for a challenge directory."""
+    from ctfshitcli.templates import render_workspace_template
+
     return render_workspace_template(
         "solve_generic",
         {
@@ -147,6 +150,8 @@ if __name__ == '__main__':
 
 def _solve_web_template(category: str, name: str) -> str:
     """Generate a requests solve.py template for a web challenge."""
+    from ctfshitcli.templates import render_workspace_template
+
     return render_workspace_template(
         "solve_web",
         {
@@ -159,6 +164,8 @@ def _solve_web_template(category: str, name: str) -> str:
 
 def _notes_txt_template(category: str, name: str) -> str:
     """Generate a quick notes.txt for categories that don't suit Python."""
+    from ctfshitcli.templates import render_workspace_template
+
     return render_workspace_template(
         "notes",
         {
@@ -560,9 +567,12 @@ def add_challenge(
                 if stat.S_ISLNK(st_file.st_mode) or not stat.S_ISREG(st_file.st_mode):
                     raise ValueError(f"Refusing to write unsafe file target: {fpath}")
 
-    challenge_txt_content = (
-        description if description else load_workspace_template("challenge_description")
-    )
+    if description:
+        challenge_txt_content = description
+    else:
+        from ctfshitcli.templates import load_workspace_template
+
+        challenge_txt_content = load_workspace_template("challenge_description")
 
     if supports_dir_fd():
         challenge_dir, leaf_fd = ensure_safe_workspace_subdirs(root_resolved, parts)

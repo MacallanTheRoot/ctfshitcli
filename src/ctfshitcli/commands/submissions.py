@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import sys
 from pathlib import Path
 
@@ -10,15 +9,6 @@ import click
 
 from ctfshitcli import cli_context
 from ctfshitcli.exceptions import APIError
-from ctfshitcli.flag_submitter import FlagSubmitter
-from ctfshitcli.services.submissions import (
-    format_flag,
-    lookup_submission_history,
-    resolve_submission_target,
-    submit_bulk_flags_workflow,
-    submit_manual_flag,
-)
-from ctfshitcli.submission_history import render_submission_history
 from ctfshitcli.submission_outcomes import EXIT_API_ERROR, EXIT_NOT_ACCEPTED
 from ctfshitcli.ui_renderer import (
     _safe_markup_text,
@@ -53,6 +43,15 @@ def cmd_submit(ctx, flag, challenge_id):
       ctf submit 'flag{xss_pwned}'       # Auto-detect ID
       ctf submit 'flag{...}' --id 42     # Explicit ID
     """
+    import asyncio
+
+    from ctfshitcli.flag_submitter import FlagSubmitter
+    from ctfshitcli.services.submissions import (
+        format_flag,
+        resolve_submission_target,
+        submit_manual_flag,
+    )
+
     config = cli_context.load_config(ctx.obj)
 
     try:
@@ -138,6 +137,11 @@ def cmd_bulk(ctx, csv_file, details, no_jitter):
     Example:
       ctf bulk flags.csv --details
     """
+    import asyncio
+
+    from ctfshitcli.flag_submitter import FlagSubmitter
+    from ctfshitcli.services.submissions import submit_bulk_flags_workflow
+
     config = cli_context.load_config(ctx.obj)
 
     async def _run() -> int:
@@ -170,6 +174,9 @@ def cmd_bulk(ctx, csv_file, details, no_jitter):
 @click.pass_context
 def cmd_submissions(ctx, challenge_id):
     """View local submission history for a challenge."""
+    from ctfshitcli.services.submissions import lookup_submission_history
+    from ctfshitcli.submission_history import render_submission_history
+
     root = find_workspace_root()
     if not root:
         render_error("No Workspace", "Run 'ctf init' first.")

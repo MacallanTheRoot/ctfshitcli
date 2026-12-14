@@ -2,16 +2,11 @@
 
 from __future__ import annotations
 
-import asyncio
 from collections import defaultdict
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from ctfshitcli import file_downloader
-from ctfshitcli.api_client import CTFdAPIClient
-from ctfshitcli.archive_security import ArchiveLimits
 from ctfshitcli.exceptions import APIError, OfflineCacheError
-from ctfshitcli.file_downloader import DownloadBudget, DownloadLimits
 from ctfshitcli.models import (
     BulkPullResult,
     CategorySummaryResult,
@@ -21,8 +16,13 @@ from ctfshitcli.models import (
     OnlineChallengeListResult,
     SinglePullResult,
 )
-from ctfshitcli.offline_cache import CacheLimits, CacheMetadata, OfflineCache, inspect_cache
 from ctfshitcli.workspace_manager import add_challenge, detect_challenge_context, slugify
+
+if TYPE_CHECKING:
+    from ctfshitcli.api_client import CTFdAPIClient
+    from ctfshitcli.archive_security import ArchiveLimits
+    from ctfshitcli.file_downloader import DownloadBudget, DownloadLimits
+    from ctfshitcli.offline_cache import CacheLimits, CacheMetadata
 
 
 def _validate_positive_int_bound(value: Any, name: str, max_value: int) -> int:
@@ -38,6 +38,9 @@ def build_download_policies(
     max_extract_mb: int = 256,
 ) -> Tuple[DownloadLimits, DownloadBudget, ArchiveLimits]:
     """Construct validated DownloadLimits, shared DownloadBudget, and ArchiveLimits."""
+    from ctfshitcli.archive_security import ArchiveLimits
+    from ctfshitcli.file_downloader import DownloadBudget, DownloadLimits
+
     _validate_positive_int_bound(max_file_mb, "max_file_mb", 4096)
     _validate_positive_int_bound(max_total_mb, "max_total_mb", 16384)
     _validate_positive_int_bound(max_extract_mb, "max_extract_mb", 8192)
@@ -100,6 +103,8 @@ def list_challenges_offline(
     cache_limits: Optional[CacheLimits] = None,
 ) -> OfflineChallengeListResult:
     """Inspect and read challenges from the local SQLite offline cache without network calls."""
+    from ctfshitcli.offline_cache import OfflineCache, inspect_cache
+
     inspection = inspect_cache(workspace_root, limits=cache_limits, expected_origin=expected_origin)
     if inspection.status == "missing":
         return OfflineChallengeListResult(status="missing", category=category)
@@ -226,6 +231,10 @@ async def pull_single_challenge(
     auto_detected_name: Optional[str] = None,
 ) -> SinglePullResult:
     """Download attachments for a single challenge into dest_dir."""
+    from ctfshitcli import file_downloader
+    from ctfshitcli.archive_security import ArchiveLimits
+    from ctfshitcli.file_downloader import DownloadBudget, DownloadLimits
+
     if isinstance(challenge_id, bool) or not isinstance(challenge_id, int) or challenge_id <= 0:
         raise ValueError(f"Challenge ID must be a positive integer, got {challenge_id!r}.")
 
@@ -286,6 +295,12 @@ async def pull_all_challenges(
     on_error: Optional[Callable[[Any, str, str], None]] = None,
 ) -> BulkPullResult:
     """Scaffold all visible CTFd challenges and download their attachments under a shared budget."""
+    import asyncio
+
+    from ctfshitcli import file_downloader
+    from ctfshitcli.archive_security import ArchiveLimits
+    from ctfshitcli.file_downloader import DownloadBudget, DownloadLimits
+
     challenges = await api.get_challenges()
     total = len(challenges)
     if on_fetch_complete is not None:
