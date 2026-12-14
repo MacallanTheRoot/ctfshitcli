@@ -50,3 +50,18 @@ def test_sanitize_tar_member_mode_and_nested_extractor_safe_exec_bits(tmp_path: 
     assert "os.chmod(dest, member.mode)" not in src_text
     assert "_safe_chmod_tar_dest(dest, member.mode)" in src_text
     assert "os.path.lexists(dest)" in src_text
+
+
+@pytest.mark.unit
+def test_scripts_mapping_compatibility_view_preserves_order_and_lazy_content() -> None:
+    from ctfshitcli.script_manager import SCRIPTS
+
+    expected_order = ["Pwn", "Forensics", "OSINT", "Web", "Crypto", "Reverse", "Stego", "Misc"]
+    assert list(SCRIPTS.keys()) == expected_order
+    total_scripts = sum(len(cat_scripts) for cat_scripts in SCRIPTS.values())
+    assert total_scripts == 25
+    assert "base_converter" in SCRIPTS["Misc"]
+    assert "Multi-base" in SCRIPTS["Misc"]["base_converter"]["description"]
+    assert "base64" in SCRIPTS["Misc"]["base_converter"]["content"]
+    assert "ret2libc" in SCRIPTS["Pwn"]
+    assert "pwntools" in SCRIPTS["Pwn"]["ret2libc"]["description"]

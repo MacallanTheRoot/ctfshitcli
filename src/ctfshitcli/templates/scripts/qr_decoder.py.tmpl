@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""
+QR Code Decoder
+Decodes QR codes from image files.
+Requires: pip install opencv-python pyzbar pillow
+"""
+import sys
+import argparse
+
+try:
+    from PIL import Image
+    from pyzbar.pyzbar import decode
+    import cv2
+except ImportError:
+    print("[-] Missing dependencies. Install with:")
+    print("    pip install opencv-python pyzbar pillow")
+    sys.exit(1)
+
+def decode_qr(image_path):
+    """Decode QR code from image."""
+    print(f"[*] Loading image: {image_path}")
+    
+    # Try with PIL first
+    img = Image.open(image_path)
+    decoded = decode(img)
+    
+    if decoded:
+        print(f"[+] Found {len(decoded)} QR code(s):\n")
+        for i, obj in enumerate(decoded):
+            print(f"QR Code {i+1}:")
+            print(f"  Type: {obj.type}")
+            print(f"  Data: {obj.data.decode('utf-8', errors='ignore')}")
+            print(f"  Raw Data (hex): {obj.data.hex()}")
+            print()
+    else:
+        print("[-] No QR codes found in image")
+        print("[*] Trying with enhanced preprocessing...")
+        
+        # Try OpenCV preprocessing
+        img_cv = cv2.imread(image_path)
+        gray = cv2.cvtColor(img_cv, cv2.COLOR_BGR2GRAY)
+        
+        # Try different thresholding
+        _, thresh = cv2.threshold(gray, 127, 255, cv2.THRESH_BINARY)
+        decoded = decode(Image.fromarray(thresh))
+        
+        if decoded:
+            print("[+] QR code found after preprocessing!")
+            for obj in decoded:
+                print(f"Data: {obj.data.decode('utf-8', errors='ignore')}")
+        else:
+            print("[-] Still no QR code found")
+
+def main():
+    parser = argparse.ArgumentParser(description="QR Code Decoder")
+    parser.add_argument("image", help="Path to image containing QR code")
+    args = parser.parse_args()
+    
+    decode_qr(args.image)
+
+if __name__ == '__main__':
+    main()

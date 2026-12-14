@@ -181,12 +181,6 @@
       "message": "f-string without any placeholders",
       "path": "src/ctfshitcli/watch_daemon.py",
       "rule": "F541"
-    },
-    {
-      "count": 1,
-      "message": "Local variable `var_name` is assigned to but never used",
-      "path": "src/ctfshitcli/workspace_manager.py",
-      "rule": "F841"
     }
   ]
 }

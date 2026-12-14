@@ -35,6 +35,7 @@ from ctfshitcli.security import (
     write_text_file_atomic,
     write_text_file_exclusive,
 )
+from ctfshitcli.templates import load_workspace_template, render_workspace_template
 
 logger = logging.getLogger(__name__)
 
@@ -70,137 +71,22 @@ MAX_META_JSON_BYTES = 1 * 1024 * 1024
 def _readme_template(category: str, name: str) -> str:
     """Generate a README.md template for a challenge directory."""
     title = name.replace("-", " ").replace("_", " ").title()
-    return f"""# {title}
-
-> **Category:** {category.upper()}
-> **Status:** 🔴 Unsolved
-> **Points:** TBD
-> **Author:** TBD
-
----
-
-## 📋 Challenge Description
-
-<!-- Paste the challenge description here -->
-
----
-
-## 🔍 Enumeration
-
-<!-- Document your recon steps, tools used, findings -->
-
-```
-$ 
-```
-
----
-
-## 💥 Exploitation
-
-<!-- Step-by-step exploitation notes -->
-
-### Approach 1
-
-### Approach 2
-
----
-
-## 🏁 Flag
-
-```
-flag{{}}
-```
-
----
-
-## 📎 Files / Resources
-
-<!-- List attached files, URLs, service addresses -->
-
----
-
-## 🧠 Notes & Lessons Learned
-
-<!-- What did you learn? Any rabbit holes? -->
-"""
+    return render_workspace_template(
+        "readme",
+        {"TITLE": title, "CATEGORY_UPPER": category.upper()},
+    )
 
 
 def _solve_py_template(category: str, name: str) -> str:
     """Generate a solve.py template for a challenge directory."""
-    var_name = re.sub(r"[^a-zA-Z0-9_]", "_", name).lower()
-    return f'''#!/usr/bin/env python3
-"""
-CTF Challenge: {name}
-Category: {category}
-Date: {datetime.now().strftime("%Y-%m-%d")}
-
-Usage:
-    python solve.py
-    python solve.py --host <host> --port <port>
-"""
-
-import argparse
-import sys
-from pathlib import Path
-
-# ─── Uncomment as needed ───────────────────────────────────────────────────
-# from pwn import *
-# import requests
-# from Crypto.Util.number import *
-# from z3 import *
-
-# ─── Configuration ─────────────────────────────────────────────────────────
-
-TARGET_HOST = "localhost"
-TARGET_PORT = 1337
-
-
-def solve(host: str = TARGET_HOST, port: int = TARGET_PORT) -> str:
-    """
-    Main solve function.
-    Returns the flag string on success, or raises an exception.
-    """
-    flag = ""
-
-    # ── Your exploit here ─────────────────────────────────────────────────
-
-    # TODO: Implement solution
-
-    # ─────────────────────────────────────────────────────────────────────
-
-    return flag
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(
-        description="Solve: {name} [{category}]"
+    return render_workspace_template(
+        "solve_generic",
+        {
+            "NAME": name,
+            "CATEGORY": category,
+            "DATE": datetime.now().strftime("%Y-%m-%d"),
+        },
     )
-    parser.add_argument("--host", default=TARGET_HOST)
-    parser.add_argument("--port", type=int, default=TARGET_PORT)
-    parser.add_argument("--debug", action="store_true")
-    args = parser.parse_args()
-
-    try:
-        flag = solve(host=args.host, port=args.port)
-        if flag:
-            print(f"[+] Flag: {{flag}}")
-            return 0
-        else:
-            print("[-] No flag obtained.", file=sys.stderr)
-            return 1
-    except KeyboardInterrupt:
-        print("\\n[!] Aborted by user", file=sys.stderr)
-        return 130
-    except Exception as e:
-        print(f"[!] Error: {{e}}", file=sys.stderr)
-        if args.debug:
-            raise
-        return 1
-
-
-if __name__ == "__main__":
-    sys.exit(main())
-'''
 
 
 def _solve_pwn_template(category: str, name: str) -> str:
@@ -261,58 +147,26 @@ if __name__ == '__main__':
 
 def _solve_web_template(category: str, name: str) -> str:
     """Generate a requests solve.py template for a web challenge."""
-    return f'''#!/usr/bin/env python3
-"""
-CTF Challenge: {name}
-Category: {category}
-Date: {datetime.now().strftime("%Y-%m-%d")}
-"""
-
-import requests
-# import urllib3
-# urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-
-# ─── Configuration ─────────────────────────────────────────────────────────
-
-TARGET_URL = "http://localhost:1337"
-
-# Useful for routing traffic through BurpSuite
-PROXIES = {{
-    # "http": "http://127.0.0.1:8080",
-    # "https": "http://127.0.0.1:8080"
-}}
-
-def main():
-    session = requests.Session()
-    session.proxies.update(PROXIES)
-    session.verify = True  # Set to False only for local proxy/self-signed lab targets
-    
-    print(f"[*] Targeting {{TARGET_URL}}")
-
-    # ─── Exploit ───────────────────────────────────────────────────────────────
-
-    # Example:
-    # r = session.get(f"{{TARGET_URL}}/")
-    # print(r.text)
-
-if __name__ == "__main__":
-    main()
-'''
+    return render_workspace_template(
+        "solve_web",
+        {
+            "NAME": name,
+            "CATEGORY": category,
+            "DATE": datetime.now().strftime("%Y-%m-%d"),
+        },
+    )
 
 
 def _notes_txt_template(category: str, name: str) -> str:
     """Generate a quick notes.txt for categories that don't suit Python."""
-    return f"""# {name.upper()} [{category.upper()}]
-# Created: {datetime.now().strftime("%Y-%m-%d %H:%M")}
-# Status: Unsolved
-
-## Quick Notes
-
-## Commands Run
-
-## Resources
-
-"""
+    return render_workspace_template(
+        "notes",
+        {
+            "NAME_UPPER": name.upper(),
+            "CATEGORY_UPPER": category.upper(),
+            "DATETIME": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        },
+    )
 
 
 # ─── Workspace Root Detection ─────────────────────────────────────────────────
@@ -706,7 +560,9 @@ def add_challenge(
                 if stat.S_ISLNK(st_file.st_mode) or not stat.S_ISREG(st_file.st_mode):
                     raise ValueError(f"Refusing to write unsafe file target: {fpath}")
 
-    challenge_txt_content = description if description else "<!-- Soru açıklaması buraya gelecek -->\n"
+    challenge_txt_content = (
+        description if description else load_workspace_template("challenge_description")
+    )
 
     if supports_dir_fd():
         challenge_dir, leaf_fd = ensure_safe_workspace_subdirs(root_resolved, parts)
