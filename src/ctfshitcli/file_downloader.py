@@ -24,7 +24,7 @@ import secrets
 import stat
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Set
 from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 
 import aiohttp
@@ -366,11 +366,20 @@ def _declared_content_length_exceeds(raw_value: Optional[str], limit: int) -> bo
 
 
 def _build_external_session(reference_session: aiohttp.ClientSession) -> aiohttp.ClientSession:
-    return aiohttp.ClientSession(
-        cookie_jar=aiohttp.DummyCookieJar(),
-        timeout=reference_session.timeout,
-        trust_env=False,
-    )
+    connector = aiohttp.TCPConnector(limit=20, ttl_dns_cache=300)
+    try:
+        return aiohttp.ClientSession(
+            cookie_jar=aiohttp.DummyCookieJar(),
+            timeout=reference_session.timeout,
+            connector=connector,
+            trust_env=False,
+        )
+    except BaseException:
+        try:
+            asyncio.get_running_loop().create_task(connector.close())
+        except RuntimeError:
+            pass
+        raise
 
 
 def _get_process_umask() -> int:
@@ -416,6 +425,7 @@ async def download_file(
     dest_root: Optional[Path] = None,
     limits: Optional[DownloadLimits] = None,
     budget: Optional[DownloadBudget] = None,
+    _external_session_factory: Optional[Callable[[], Awaitable[aiohttp.ClientSession]]] = None,
 ) -> Path:
     """
     Stream-download a single file from `url` to `dest_path` with trusted-origin
@@ -477,13 +487,19 @@ async def download_file(
         for hop in range(effective_redirects + 1):
             if left_trusted_origin:
                 if ext_sess is None:
-                    ext_sess = _build_external_session(session)
-                    owns_external_session = True
+                    if _external_session_factory is not None:
+                        ext_sess = await _external_session_factory()
+                    else:
+                        ext_sess = _build_external_session(session)
+                        owns_external_session = True
                 active_session = ext_sess
                 req_headers: Dict[str, str] = {}
             else:
                 active_session = session
                 req_headers = safe_auth_headers
+
+            if getattr(active_session, "closed", False):
+                raise APIError("HTTP session is closed.")
 
             async with active_session.get(
                 current_url,
@@ -530,18 +546,24 @@ async def download_file(
                     continue
 
                 if resp.status >= 400 or resp.status < 200:
+                    resp.close()
                     raise APIError(
                         f"Download failed for {sanitize_url(current_url)}: HTTP {resp.status}"
                     )
 
                 raw_cl = resp.headers.get("Content-Length")
                 if _declared_content_length_exceeds(raw_cl, effective_limits.max_file_bytes):
+                    resp.close()
                     raise DownloadResourceLimitError(
                         f"Declared Content-Length exceeds per-file limit ({effective_limits.max_file_bytes} bytes)."
                     )
                 total = _parse_content_length(raw_cl)
                 if total is not None and budget is not None:
-                    budget.check_declared_size(total)
+                    try:
+                        budget.check_declared_size(total)
+                    except DownloadResourceLimitError:
+                        resp.close()
+                        raise
 
                 if progress and task_id is not None and total:
                     progress.update(task_id, total=total)
@@ -562,9 +584,9 @@ async def download_file(
                         os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow,
                         0o600,
                     )
+                tmp_created = True
                 if hasattr(os, "fchmod"):
                     os.fchmod(file_fd, 0o600)
-                tmp_created = True
 
                 existing_mode = _resolve_existing_regular_mode(dest_path, parent_fd)
                 final_mode = (
@@ -577,15 +599,23 @@ async def download_file(
                 with os.fdopen(file_fd, "wb") as handle:
                     file_fd = None
                     async for chunk in resp.content.iter_chunked(chunk_size):
+                        if time.monotonic() > deadline:
+                            resp.close()
+                            raise asyncio.TimeoutError("Download request deadline exceeded.")
                         chunk_len = len(chunk)
                         file_bytes_written += chunk_len
                         if file_bytes_written > effective_limits.max_file_bytes:
+                            resp.close()
                             raise DownloadResourceLimitError(
                                 f"Streamed download exceeded per-file limit "
                                 f"({file_bytes_written} > {effective_limits.max_file_bytes} bytes)."
                             )
                         if budget is not None:
-                            budget.consume_bytes(chunk_len)
+                            try:
+                                budget.consume_bytes(chunk_len)
+                            except DownloadResourceLimitError:
+                                resp.close()
+                                raise
                         handle.write(chunk)
                         if progress and task_id is not None:
                             progress.update(task_id, advance=chunk_len)
@@ -608,7 +638,7 @@ async def download_file(
                 tmp_created = False
                 if budget is not None:
                     budget.record_file_completed()
-                logger.info("Downloaded: %s (%d bytes)", dest_path.name, dest_path.stat().st_size)
+                logger.info("Downloaded: %s (%d bytes)", dest_path.name, file_bytes_written)
                 return dest_path
 
         raise DownloadSecurityError(f"Redirect resolution failed for {sanitize_url(url)}")
@@ -637,7 +667,10 @@ async def download_file(
             except OSError:
                 pass
         if owns_external_session and ext_sess is not None:
-            await ext_sess.close()
+            sess_to_close = ext_sess
+            ext_sess = None
+            if not sess_to_close.closed:
+                await sess_to_close.close()
 
 
 def _safe_update_challenge_description(
@@ -747,7 +780,7 @@ async def download_challenge_files(
         )
 
     session = api_client.session
-    if session is None:
+    if session is None or getattr(session, "closed", False):
         raise APIError(
             "API client session is not open. "
             "Call download_challenge_files within 'async with api_client'."
@@ -773,7 +806,7 @@ async def download_challenge_files(
 
     async def _get_external_session() -> aiohttp.ClientSession:
         nonlocal external_session
-        if external_session is None:
+        if external_session is None or external_session.closed:
             external_session = _build_external_session(session)
         return external_session
 
@@ -825,8 +858,6 @@ async def download_challenge_files(
 
                     task_id = progress.add_task("download", filename=safe_name, total=None)
                     try:
-                        is_external = parse_http_origin(abs_url, allow_userinfo=False) != trusted_origin
-                        ext_sess = await _get_external_session() if is_external else external_session
                         path = await download_file(
                             session=session,
                             url=abs_url,
@@ -835,10 +866,10 @@ async def download_challenge_files(
                             progress=progress,
                             task_id=task_id,
                             trusted_origin=trusted_origin,
-                            external_session=ext_sess,
                             dest_root=dest_root,
                             limits=active_limits,
                             budget=active_budget,
+                            _external_session_factory=_get_external_session,
                         )
                         downloaded.append(path)
                         progress.update(task_id, description=f"[green]✓[/green] {safe_name}")
@@ -891,18 +922,16 @@ async def download_challenge_files(
                     break
 
                 try:
-                    is_external = parse_http_origin(abs_url, allow_userinfo=False) != trusted_origin
-                    ext_sess = await _get_external_session() if is_external else external_session
                     path = await download_file(
                         session=session,
                         url=abs_url,
                         dest_path=dest_path,
                         headers=download_headers,
                         trusted_origin=trusted_origin,
-                        external_session=ext_sess,
                         dest_root=dest_root,
                         limits=active_limits,
                         budget=active_budget,
+                        _external_session_factory=_get_external_session,
                     )
                     downloaded.append(path)
                     logger.info("[pull-all] Downloaded: %s", filename)
@@ -918,7 +947,10 @@ async def download_challenge_files(
                     active_budget.failed_files.append(filename)
     finally:
         if external_session is not None:
-            await external_session.close()
+            sess_to_close = external_session
+            external_session = None
+            if not sess_to_close.closed:
+                await sess_to_close.close()
 
     # ── Extraction ────────────────────────────────────────────────────────────
     if extract and downloaded:
