@@ -308,7 +308,7 @@ def init_workspace(
     if not ctf_url:
         raise ValueError("CTF URL must not be empty.")
 
-    from ctfshitcli.config_manager import (
+    from ctfshitcli.config_validators import (
         validate_ctf_name_value,
         validate_ctf_token_value,
         validate_ctf_url_value,
@@ -821,7 +821,7 @@ _INT_FIELDS = {"api_timeout", "max_retries", "poll_interval"}
 
 def _validate_and_coerce_workspace_setting(canonical: str, value: object) -> object:
     """Validate and coerce a workspace configuration setting before persisting."""
-    from ctfshitcli.config_manager import (
+    from ctfshitcli.config_validators import (
         validate_config_int_value,
         validate_ctf_name_value,
         validate_ctf_token_value,
@@ -916,7 +916,7 @@ def update_workspace_config(
         old_value = data.get(canonical, "<not set>")
         data[canonical] = coerced
 
-        from ctfshitcli.config_manager import (
+        from ctfshitcli.config_validators import (
             _parse_config_int,
             validate_ctf_name_value,
             validate_ctf_token_value,

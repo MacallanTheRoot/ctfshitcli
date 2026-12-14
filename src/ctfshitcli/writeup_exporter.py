@@ -172,6 +172,34 @@ def _read_regular_utf8_from_fd(fd: int, label: object, max_bytes: int) -> Tuple[
         raise ValueError(f"File is not valid UTF-8: {label}") from exc
 
 
+def _read_source_file_at_dir_fd(
+    dir_fd: int,
+    filename: str,
+    *,
+    max_bytes: int,
+) -> Tuple[Optional[str], int, Optional[str]]:
+    """Read a regular source file inside an already-validated `dir_fd`."""
+    if not filename or "/" in filename or "\\" in filename or filename in (".", ".."):
+        return None, 0, f"Invalid source filename: {filename!r}"
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_nonblock = getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(filename, os.O_RDONLY | o_nofollow | o_nonblock, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None, 0, None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None, 0, f"Refusing symlink file: {filename}"
+        if exc.errno in (errno.EISDIR, errno.ENXIO):
+            return None, 0, f"Refusing non-regular file: {filename}"
+        return None, 0, str(exc)
+    try:
+        content, raw_len = _read_regular_utf8_from_fd(fd, filename, max_bytes)
+        return content, raw_len, None
+    except (OSError, ValueError) as exc:
+        return None, 0, str(exc)
+
+
 def _read_source_file_bounded(
     root_resolved: Path,
     ch_dir: Path,
@@ -205,21 +233,7 @@ def _read_source_file_bounded(
         except (OSError, ValueError) as exc:
             return None, 0, str(exc)
         try:
-            try:
-                fd = os.open(filename, os.O_RDONLY | o_nofollow | o_nonblock, dir_fd=dir_fd)
-            except FileNotFoundError:
-                return None, 0, None
-            except OSError as exc:
-                if exc.errno == errno.ELOOP:
-                    return None, 0, f"Refusing symlink file: {filename}"
-                if exc.errno in (errno.EISDIR, errno.ENXIO):
-                    return None, 0, f"Refusing non-regular file: {filename}"
-                return None, 0, str(exc)
-            try:
-                content, raw_len = _read_regular_utf8_from_fd(fd, filename, max_bytes)
-                return content, raw_len, None
-            except (OSError, ValueError) as exc:
-                return None, 0, str(exc)
+            return _read_source_file_at_dir_fd(dir_fd, filename, max_bytes=max_bytes)
         finally:
             os.close(dir_fd)
 
@@ -251,12 +265,13 @@ def _read_source_file_bounded(
 
 def _read_metadata_safe(root_resolved: Path, ch_dir: Path, max_bytes: int) -> Any:
     meta_path = ch_dir / CHALLENGE_META_FILENAME
-    try:
-        ensure_contained_path(root_resolved, ch_dir, allow_equal=False)
-    except (OSError, RuntimeError) as exc:
-        raise ValueError(f"Refusing unsafe metadata directory {ch_dir}: {exc}") from exc
-
     if supports_dir_fd():
+        try:
+            rel = ch_dir.relative_to(root_resolved)
+            if not rel.parts:
+                raise ValueError(f"Target path must be a child inside workspace root {root_resolved}")
+        except ValueError as exc:
+            raise ValueError(f"Refusing unsafe metadata directory {ch_dir}: {exc}") from exc
         dir_fd = _open_contained_dir_fd(root_resolved, ch_dir)
         try:
             st = os.stat(CHALLENGE_META_FILENAME, dir_fd=dir_fd, follow_symlinks=False)
@@ -265,6 +280,11 @@ def _read_metadata_safe(root_resolved: Path, ch_dir: Path, max_bytes: int) -> An
             return read_safe_json_at_fd(dir_fd, CHALLENGE_META_FILENAME, max_bytes=max_bytes)
         finally:
             os.close(dir_fd)
+
+    try:
+        ensure_contained_path(root_resolved, ch_dir, allow_equal=False)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"Refusing unsafe metadata directory {ch_dir}: {exc}") from exc
 
     st_link = os.lstat(meta_path)
     if stat.S_ISLNK(st_link.st_mode) or not stat.S_ISREG(st_link.st_mode):
@@ -333,6 +353,7 @@ def _validate_output_destination(
     selected_dirs: List[Path],
     *,
     workspace_root_resolved: Optional[Path] = None,
+    dirs_already_resolved: bool = False,
 ) -> Optional[str]:
     """Validate `output_file` is safe and does not collide with protected files or selected inputs."""
     if _is_protected_output_filename(output_file.name):
@@ -353,21 +374,24 @@ def _validate_output_destination(
     except (OSError, RuntimeError) as exc:
         return f"Refusing unresolvable output destination ({output_file}): {redact_text(str(exc))}"
     protected_names = (CHALLENGE_META_FILENAME, "README.md", "solve.py", "notes.txt", "challenge.txt")
+    out_parent_resolved = out_resolved.parent
+    out_name = out_resolved.name
     for ch_dir in selected_dirs:
-        ch_resolved = ch_dir.resolve()
+        ch_resolved = ch_dir if dirs_already_resolved else ch_dir.resolve()
         if out_resolved == ch_resolved:
             return f"Output destination collides with challenge directory: {output_file}"
-        for src_name in protected_names:
-            src_path = ch_dir / src_name
-            if out_resolved == (ch_resolved / src_name):
-                return f"Output destination collides with input source file: {src_path}"
-            if out_id is not None and os.path.lexists(src_path):
-                try:
-                    st_src = os.lstat(src_path)
-                    if (st_src.st_dev, st_src.st_ino) == out_id:
-                        return f"Output destination shares inode with input source file: {src_path}"
-                except OSError:
-                    pass
+        if out_parent_resolved == ch_resolved and out_name in protected_names:
+            return f"Output destination collides with input source file: {ch_dir / out_name}"
+        if out_id is not None:
+            for src_name in protected_names:
+                src_path = ch_dir / src_name
+                if os.path.lexists(src_path):
+                    try:
+                        st_src = os.lstat(src_path)
+                        if (st_src.st_dev, st_src.st_ino) == out_id:
+                            return f"Output destination shares inode with input source file: {src_path}"
+                    except OSError:
+                        pass
 
     # Also check parent path components for symlinks (inside workspace) and dirness
     output_abs = Path(os.path.abspath(output_file))
@@ -525,6 +549,7 @@ def export_writeups_detailed(
         output_file,
         [ch["_dir"] for ch in solved_challenges],
         workspace_root_resolved=root_resolved,
+        dirs_already_resolved=True,
     )
     if out_err is not None:
         logger.error("Writeup export output rejected: %s", out_err)
@@ -590,69 +615,143 @@ def export_writeups_detailed(
                 ch_dir: Path = ch["_dir"]
                 _append_line(f"### {name}\n")
 
-                readme_content, readme_len, readme_err = _read_source_file_bounded(
-                    root_resolved,
-                    ch_dir,
-                    "README.md",
-                    max_bytes=active_limits.max_source_file_bytes,
-                )
-                if readme_err is not None:
-                    unreadable_sources += 1
-                    warn_msg = f"Unreadable README.md in {ch['_rel']}: {readme_err}"
-                    logger.warning(warn_msg)
-                    warnings.append(warn_msg)
-                    _append_line(f"*README.md could not be exported ({redact_text(readme_err)}).*\n")
-                else:
-                    if readme_len > 0:
-                        _charge_source_bytes(readme_len, f"{ch['_rel']}/README.md")
-                    if readme_content:
-                        _append_line(readme_content)
-                        _append_line("\n")
-                    else:
-                        _append_line("*No README.md found.*\n")
+                if supports_dir_fd():
+                    try:
+                        dir_fd = _open_contained_dir_fd(root_resolved, ch_dir)
+                    except (OSError, ValueError) as exc:
+                        unreadable_sources += 1
+                        err_str = str(exc)
+                        warn_msg = f"Unreadable README.md in {ch['_rel']}: {err_str}"
+                        logger.warning(warn_msg)
+                        warnings.append(warn_msg)
+                        _append_line(f"*README.md could not be exported ({redact_text(err_str)}).*\n")
+                        _append_line("---\n")
+                        total_exported += 1
+                        continue
+                    try:
+                        readme_content, readme_len, readme_err = _read_source_file_at_dir_fd(
+                            dir_fd,
+                            "README.md",
+                            max_bytes=active_limits.max_source_file_bytes,
+                        )
+                        if readme_err is not None:
+                            unreadable_sources += 1
+                            warn_msg = f"Unreadable README.md in {ch['_rel']}: {readme_err}"
+                            logger.warning(warn_msg)
+                            warnings.append(warn_msg)
+                            _append_line(f"*README.md could not be exported ({redact_text(readme_err)}).*\n")
+                        else:
+                            if readme_len > 0:
+                                _charge_source_bytes(readme_len, f"{ch['_rel']}/README.md")
+                            if readme_content:
+                                _append_line(readme_content)
+                                _append_line("\n")
+                            else:
+                                _append_line("*No README.md found.*\n")
 
-                solve_path = ch_dir / "solve.py"
-                notes_path = ch_dir / "notes.txt"
-                if os.path.lexists(solve_path):
-                    code, code_len, code_err = _read_source_file_bounded(
+                        code, code_len, code_err = _read_source_file_at_dir_fd(
+                            dir_fd,
+                            "solve.py",
+                            max_bytes=active_limits.max_source_file_bytes,
+                        )
+                        if code_err is not None:
+                            unreadable_sources += 1
+                            warn_msg = f"Unreadable solve.py in {ch['_rel']}: {code_err}"
+                            logger.warning(warn_msg)
+                            warnings.append(warn_msg)
+                            _append_line(f"*solve.py could not be exported ({redact_text(code_err)}).*\n")
+                        elif code_len > 0 or code is not None:
+                            if code_len > 0:
+                                _charge_source_bytes(code_len, f"{ch['_rel']}/solve.py")
+                            if code:
+                                _append_line("#### Solution Script (`solve.py`)")
+                                for fence_line in _safe_code_fence(code, "python"):
+                                    _append_line(fence_line)
+                        else:
+                            notes, notes_len, notes_err = _read_source_file_at_dir_fd(
+                                dir_fd,
+                                "notes.txt",
+                                max_bytes=active_limits.max_source_file_bytes,
+                            )
+                            if notes_err is not None:
+                                unreadable_sources += 1
+                                warn_msg = f"Unreadable notes.txt in {ch['_rel']}: {notes_err}"
+                                logger.warning(warn_msg)
+                                warnings.append(warn_msg)
+                                _append_line(f"*notes.txt could not be exported ({redact_text(notes_err)}).*\n")
+                            else:
+                                if notes_len > 0:
+                                    _charge_source_bytes(notes_len, f"{ch['_rel']}/notes.txt")
+                                if notes:
+                                    _append_line("#### Notes (`notes.txt`)")
+                                    for fence_line in _safe_code_fence(notes, "text"):
+                                        _append_line(fence_line)
+                    finally:
+                        os.close(dir_fd)
+                else:
+                    readme_content, readme_len, readme_err = _read_source_file_bounded(
                         root_resolved,
                         ch_dir,
-                        "solve.py",
+                        "README.md",
                         max_bytes=active_limits.max_source_file_bytes,
                     )
-                    if code_err is not None:
+                    if readme_err is not None:
                         unreadable_sources += 1
-                        warn_msg = f"Unreadable solve.py in {ch['_rel']}: {code_err}"
+                        warn_msg = f"Unreadable README.md in {ch['_rel']}: {readme_err}"
                         logger.warning(warn_msg)
                         warnings.append(warn_msg)
-                        _append_line(f"*solve.py could not be exported ({redact_text(code_err)}).*\n")
+                        _append_line(f"*README.md could not be exported ({redact_text(readme_err)}).*\n")
                     else:
-                        if code_len > 0:
-                            _charge_source_bytes(code_len, f"{ch['_rel']}/solve.py")
-                        if code:
-                            _append_line("#### Solution Script (`solve.py`)")
-                            for fence_line in _safe_code_fence(code, "python"):
-                                _append_line(fence_line)
-                elif os.path.lexists(notes_path):
-                    notes, notes_len, notes_err = _read_source_file_bounded(
-                        root_resolved,
-                        ch_dir,
-                        "notes.txt",
-                        max_bytes=active_limits.max_source_file_bytes,
-                    )
-                    if notes_err is not None:
-                        unreadable_sources += 1
-                        warn_msg = f"Unreadable notes.txt in {ch['_rel']}: {notes_err}"
-                        logger.warning(warn_msg)
-                        warnings.append(warn_msg)
-                        _append_line(f"*notes.txt could not be exported ({redact_text(notes_err)}).*\n")
-                    else:
-                        if notes_len > 0:
-                            _charge_source_bytes(notes_len, f"{ch['_rel']}/notes.txt")
-                        if notes:
-                            _append_line("#### Notes (`notes.txt`)")
-                            for fence_line in _safe_code_fence(notes, "text"):
-                                _append_line(fence_line)
+                        if readme_len > 0:
+                            _charge_source_bytes(readme_len, f"{ch['_rel']}/README.md")
+                        if readme_content:
+                            _append_line(readme_content)
+                            _append_line("\n")
+                        else:
+                            _append_line("*No README.md found.*\n")
+
+                    solve_path = ch_dir / "solve.py"
+                    notes_path = ch_dir / "notes.txt"
+                    if os.path.lexists(solve_path):
+                        code, code_len, code_err = _read_source_file_bounded(
+                            root_resolved,
+                            ch_dir,
+                            "solve.py",
+                            max_bytes=active_limits.max_source_file_bytes,
+                        )
+                        if code_err is not None:
+                            unreadable_sources += 1
+                            warn_msg = f"Unreadable solve.py in {ch['_rel']}: {code_err}"
+                            logger.warning(warn_msg)
+                            warnings.append(warn_msg)
+                            _append_line(f"*solve.py could not be exported ({redact_text(code_err)}).*\n")
+                        else:
+                            if code_len > 0:
+                                _charge_source_bytes(code_len, f"{ch['_rel']}/solve.py")
+                            if code:
+                                _append_line("#### Solution Script (`solve.py`)")
+                                for fence_line in _safe_code_fence(code, "python"):
+                                    _append_line(fence_line)
+                    elif os.path.lexists(notes_path):
+                        notes, notes_len, notes_err = _read_source_file_bounded(
+                            root_resolved,
+                            ch_dir,
+                            "notes.txt",
+                            max_bytes=active_limits.max_source_file_bytes,
+                        )
+                        if notes_err is not None:
+                            unreadable_sources += 1
+                            warn_msg = f"Unreadable notes.txt in {ch['_rel']}: {notes_err}"
+                            logger.warning(warn_msg)
+                            warnings.append(warn_msg)
+                            _append_line(f"*notes.txt could not be exported ({redact_text(notes_err)}).*\n")
+                        else:
+                            if notes_len > 0:
+                                _charge_source_bytes(notes_len, f"{ch['_rel']}/notes.txt")
+                            if notes:
+                                _append_line("#### Notes (`notes.txt`)")
+                                for fence_line in _safe_code_fence(notes, "text"):
+                                    _append_line(fence_line)
 
                 _append_line("---\n")
                 total_exported += 1
