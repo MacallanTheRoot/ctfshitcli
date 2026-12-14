@@ -228,22 +228,29 @@ class CTFdAPIClient:
 
     async def connect(self) -> None:
         """Initialize aiohttp session with connector pooling."""
-        if self.session is None:
+        if self.session is None or self.session.closed:
             timeout = aiohttp.ClientTimeout(total=self.timeout, connect=self.connect_timeout)
             connector = aiohttp.TCPConnector(limit=20, ttl_dns_cache=300)
-            self.session = aiohttp.ClientSession(
-                timeout=timeout,
-                connector=connector,
-            )
-            if hasattr(self.session, "_retry_connection"):
-                self.session._retry_connection = False  # type: ignore[attr-defined]
+            try:
+                session = aiohttp.ClientSession(
+                    timeout=timeout,
+                    connector=connector,
+                )
+            except BaseException:
+                await connector.close()
+                raise
+            if hasattr(session, "_retry_connection"):
+                session._retry_connection = False  # type: ignore[attr-defined]
+            self.session = session
             logger.debug("API client connected")
 
     async def disconnect(self) -> None:
         """Close aiohttp session."""
-        if self.session is not None:
-            await self.session.close()
+        session = self.session
+        if session is not None:
             self.session = None
+            if not session.closed:
+                await session.close()
             logger.debug("API client disconnected")
 
     # ── Headers ──────────────────────────────────────────────────────────────
@@ -469,10 +476,10 @@ class CTFdAPIClient:
             APIError:                For other API errors.
         """
         session = self.session
-        if session is None:
+        if session is None or session.closed:
             await self.connect()
             session = self.session
-        if session is None:
+        if session is None or session.closed:
             raise APIError("API client session failed to initialize.")
 
         method_upper = method.upper()
