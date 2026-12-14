@@ -5,14 +5,22 @@ from __future__ import annotations
 import asyncio
 import sys
 from pathlib import Path
+from typing import Optional
 
 import click
 from rich.markup import escape
 
 from ctfshitcli import cli_context
-from ctfshitcli.api_client import APIError
-from ctfshitcli.challenge_scraper import ChallengeScraper
-from ctfshitcli.offline_cache import OfflineCache, OfflineCacheError, inspect_cache
+from ctfshitcli.exceptions import APIError
+from ctfshitcli.services.challenges import (
+    build_download_policies,
+    list_challenges_offline,
+    list_challenges_online,
+    pull_all_challenges,
+    pull_single_challenge,
+    resolve_pull_challenge_id,
+    summarize_categories,
+)
 from ctfshitcli.ui_renderer import (
     _safe_markup_text,
     console,
@@ -22,11 +30,7 @@ from ctfshitcli.ui_renderer import (
     render_info,
     render_warning,
 )
-from ctfshitcli.workspace_manager import (
-    add_challenge,
-    detect_challenge_context,
-    find_workspace_root,
-)
+from ctfshitcli.workspace_manager import find_workspace_root
 
 
 @click.command("list")
@@ -53,82 +57,65 @@ def cmd_list(ctx, category, flat, no_cache, offline):
 
         try:
             expected_origin = cli_context.resolve_offline_expected_origin(ctx.obj, root)
-        except (FileNotFoundError, ValueError) as e:
-            render_error("Configuration Error", str(e))
+        except (FileNotFoundError, ValueError) as exc:
+            render_error("Configuration Error", str(exc))
             sys.exit(1)
-        inspection = inspect_cache(root, expected_origin=expected_origin)
-        if inspection.status == "missing":
+
+        result = list_challenges_offline(
+            workspace_root=root,
+            expected_origin=expected_origin,
+            category=category,
+        )
+        if result.status == "missing":
             render_error("No Cache", "Run 'ctf sync --offline' first.")
             sys.exit(1)
-        if inspection.status == "empty":
+        if result.status == "empty_snapshot":
             render_info(
                 "No Challenges Found",
                 f"No challenges{f' in [{category}]' if category else ''} (cached snapshot is empty).",
             )
             sys.exit(0)
-        if inspection.status != "ok":
-            render_error("Offline Cache Error", inspection.error or f"Cache state: {inspection.status}")
+        if result.status == "error":
+            render_error("Offline Cache Error", result.error or "Offline cache error")
             sys.exit(1)
-
-        try:
-            with OfflineCache(root, read_only=True, expected_origin=expected_origin) as cache:
-                challenges, cache_meta = cache.get_challenges_with_metadata(category)
-        except (OfflineCacheError, OSError) as e:
-            render_error("Offline Cache Error", str(e))
-            sys.exit(1)
-
-        if not challenges:
+        if result.status == "empty_filtered":
             render_info(
                 "No Challenges Found",
                 f"No challenges{f' in [{category}]' if category else ''}.",
             )
             sys.exit(0)
 
+        challenges = list(result.challenges)
         if flat:
             render_challenges_table(challenges)
         else:
             render_challenges_by_category(challenges)
 
-        solved = sum(1 for c in challenges if c.get("solved_by_me") is True)
-        pts_e = sum((c.get("value") or 0) for c in challenges if c.get("solved_by_me") is True)
-        pts_t = sum((c.get("value") or 0) for c in challenges)
-        console.print(f"[dim]  {solved}/{len(challenges)} solved · {pts_e}/{pts_t} pts[/dim]")
+        console.print(
+            f"[dim]  {result.solved_count}/{len(challenges)} solved · "
+            f"{result.earned_points}/{result.total_points} pts[/dim]"
+        )
 
-        meta_notes = []
-        if cache_meta.last_sync_at:
-            meta_notes.append(f"synced {cache_meta.last_sync_at}")
-        if cache_meta.is_stale:
-            meta_notes.append("stale")
-        if cache_meta.is_legacy:
-            meta_notes.append("legacy cache (unverified event provenance)")
-        if cache_meta.team_state == "unavailable":
-            meta_notes.append("team solves unavailable")
-        elif cache_meta.team_state == "retained_stale":
-            meta_notes.append("team solves retained/stale")
-        if meta_notes:
-            console.print(f"[dim]  cache: {_safe_markup_text(' · '.join(meta_notes))}[/dim]\n")
+        if result.cache_notes:
+            console.print(f"[dim]  cache: {_safe_markup_text(' · '.join(result.cache_notes))}[/dim]\n")
         else:
             console.print()
         sys.exit(0)
 
     config = cli_context.load_config(ctx.obj)
 
-    async def _run():
+    async def _run() -> int:
         from rich.status import Status
 
         async with cli_context.make_client(config) as api:
-            scraper = ChallengeScraper(api)
             with Status("[cyan]Fetching challenges…[/cyan]", console=console):
                 try:
-                    challenges = (
-                        await scraper.get_challenges_by_category(category, use_cache=not no_cache)
-                        if category
-                        else await scraper.fetch_challenges(use_cache=not no_cache)
-                    )
-                except APIError as e:
-                    render_error("Fetch Failed", str(e))
+                    result = await list_challenges_online(api, category=category)
+                except APIError as exc:
+                    render_error("Fetch Failed", str(exc))
                     return 1
 
+        challenges = list(result.challenges)
         if not challenges:
             render_info(
                 "No Challenges Found",
@@ -141,10 +128,10 @@ def cmd_list(ctx, category, flat, no_cache, offline):
         else:
             render_challenges_by_category(challenges)
 
-        solved = sum(1 for c in challenges if c.get("solved_by_me") is True)
-        pts_e = sum((c.get("value") or 0) for c in challenges if c.get("solved_by_me") is True)
-        pts_t = sum((c.get("value") or 0) for c in challenges)
-        console.print(f"[dim]  {solved}/{len(challenges)} solved · {pts_e}/{pts_t} pts[/dim]\n")
+        console.print(
+            f"[dim]  {result.solved_count}/{len(challenges)} solved · "
+            f"{result.earned_points}/{result.total_points} pts[/dim]\n"
+        )
         return 0
 
     sys.exit(asyncio.run(_run()))
@@ -241,38 +228,20 @@ def cmd_pull(
       ctf pull --all                  # Full workspace sync
       ctf pull --all --overwrite      # Force re-download of existing files
     """
-    if max_file_mb > max_total_mb:
-        raise click.UsageError("--max-file-mb cannot exceed --max-total-mb.", ctx=ctx)
-
-    from ctfshitcli.archive_security import ArchiveLimits
-    from ctfshitcli.file_downloader import DownloadBudget, DownloadLimits
-
-    download_limits = DownloadLimits(
-        max_file_bytes=max_file_mb * 1024 * 1024,
-        max_total_bytes=max_total_mb * 1024 * 1024,
-    )
-    shared_budget = DownloadBudget(download_limits)
-
-    if max_extract_mb != 256:
-        extract_total_bytes = max_extract_mb * 1024 * 1024
-        extract_file_bytes = (
-            min(extract_total_bytes, max(100 * 1024 * 1024, extract_total_bytes))
-            if max_extract_mb > 256
-            else min(100 * 1024 * 1024, extract_total_bytes)
+    try:
+        download_limits, shared_budget, archive_limits = build_download_policies(
+            max_file_mb=max_file_mb,
+            max_total_mb=max_total_mb,
+            max_extract_mb=max_extract_mb,
         )
-        archive_limits = ArchiveLimits(
-            max_archive_bytes=max(256 * 1024 * 1024, extract_total_bytes),
-            max_file_bytes=extract_file_bytes,
-            max_total_bytes=extract_total_bytes,
-        )
-    else:
-        archive_limits = ArchiveLimits()
+    except ValueError as exc:
+        raise click.UsageError(str(exc), ctx=ctx) from exc
 
     config = cli_context.load_config(ctx.obj)
 
     # ── BULK SYNC MODE ────────────────────────────────────────────────────────
     if pull_all:
-        async def _run_all():
+        async def _run_all() -> int:
             from rich.panel import Panel
             from rich.progress import (
                 BarColumn,
@@ -281,8 +250,7 @@ def cmd_pull(
                 SpinnerColumn,
                 TextColumn,
             )
-
-            from ctfshitcli.file_downloader import download_challenge_files
+            from rich.status import Status
 
             workspace_root = find_workspace_root()
             if workspace_root is None:
@@ -293,116 +261,102 @@ def cmd_pull(
                 return 1
 
             async with cli_context.make_client(config) as api:
-                from rich.status import Status
+                status_ctx: Optional[Status] = Status("[cyan]Fetching challenge list…[/cyan]", console=console)
+                status_ctx.__enter__()
+                progress_ctx: Optional[Progress] = None
+                task_id: Optional[object] = None
 
-                with Status("[cyan]Fetching challenge list…[/cyan]", console=console):
-                    try:
-                        scraper = ChallengeScraper(api)
-                        challenges = await scraper.fetch_challenges(use_cache=False)
-                    except APIError as e:
-                        render_error("Fetch Failed", str(e))
-                        return 1
+                def _on_fetch_complete(total: int) -> None:
+                    nonlocal status_ctx, progress_ctx, task_id
+                    if status_ctx is not None:
+                        status_ctx.__exit__(None, None, None)
+                        status_ctx = None
+                    if total == 0:
+                        return
+                    console.print(
+                        f"\n[bold cyan]⚡ Syncing [white]{total}[/white] challenges "
+                        f"→ [white]{workspace_root}[/white][/bold cyan]\n"
+                    )
+                    progress_ctx = Progress(
+                        SpinnerColumn(style="cyan"),
+                        TextColumn("[bold cyan]{task.description}", justify="left"),
+                        BarColumn(bar_width=28, style="cyan", complete_style="green"),
+                        MofNCompleteColumn(),
+                        console=console,
+                        transient=False,
+                    )
+                    progress_ctx.__enter__()
+                    task_id = progress_ctx.add_task("Starting…", total=total)
 
-                if not challenges:
-                    render_info("No Challenges", "The server returned no visible challenges.")
-                    return 0
-
-                total = len(challenges)
-                scaffolded = 0
-                files_dl = 0
-                failed = []
-
-                console.print(
-                    f"\n[bold cyan]⚡ Syncing [white]{total}[/white] challenges "
-                    f"→ [white]{workspace_root}[/white][/bold cyan]\n"
-                )
-
-                with Progress(
-                    SpinnerColumn(style="cyan"),
-                    TextColumn("[bold cyan]{task.description}", justify="left"),
-                    BarColumn(bar_width=28, style="cyan", complete_style="green"),
-                    MofNCompleteColumn(),
-                    console=console,
-                    transient=False,
-                ) as progress:
-                    task = progress.add_task("Starting…", total=total)
-
-                    for ch in challenges:
-                        ch_id = ch.get("id")
-                        ch_name = ch.get("name", f"challenge-{ch_id}")
-                        ch_cat = ch.get("category", "misc")
-                        ch_slug = cli_context.slugify(ch_name)
-                        ch_path = f"{cli_context.slugify(ch_cat)}/{ch_slug}"
-
-                        progress.update(
-                            task,
+                def _on_challenge_start(cat_slug: str, ch_slug: str) -> None:
+                    if progress_ctx is not None and task_id is not None:
+                        progress_ctx.update(
+                            task_id,  # type: ignore[arg-type]
                             description=(
-                                f"[magenta]{cli_context.slugify(ch_cat)}[/magenta]"
+                                f"[magenta]{cat_slug}[/magenta]"
                                 f"[dim]/[/dim][white]{ch_slug}[/white]"
                             ),
                         )
 
-                        try:
-                            created = add_challenge(
-                                challenge_path=ch_path,
-                                challenge_id=ch_id,
-                                points=ch.get("value"),
-                                workspace_root=workspace_root,
-                            )
-                            scaffolded += 1
+                def _on_challenge_done() -> None:
+                    if progress_ctx is not None and task_id is not None:
+                        progress_ctx.advance(task_id)  # type: ignore[arg-type]
 
-                            if shared_budget.exhausted:
-                                console.print(
-                                    f"  [yellow]⚠ #{ch_id} download skipped: {escape(str(shared_budget.exhaustion_reason))}[/yellow]"
-                                )
-                                progress.advance(task)
-                                continue
+                def _on_warning(msg: str) -> None:
+                    console.print(f"  [yellow]⚠ {escape(msg)}[/yellow]")
 
-                            try:
-                                dl = await download_challenge_files(
-                                    api_client=api,
-                                    challenge_id=ch_id,
-                                    dest_dir=created["root"],
-                                    overwrite=overwrite,
-                                    show_progress=False,
-                                    extract=extract,
-                                    delete_archive=delete_archive,
-                                    limits=download_limits,
-                                    budget=shared_budget,
-                                    archive_limits=archive_limits,
-                                )
-                                if dl:
-                                    files_dl += 1
-                            except ValueError:
-                                pass
-                            except APIError as dl_err:
-                                console.print(
-                                    f"  [yellow]⚠ #{ch_id} file download: {escape(str(dl_err))}[/yellow]"
-                                )
+                def _on_error(ch_id: object, ch_name: str, err: str) -> None:
+                    console.print(
+                        f"  [red]✗ #{ch_id} {escape(repr(ch_name))}: {escape(err)}[/red]"
+                    )
 
-                        except Exception as err:
-                            failed.append((ch_id, ch_name, str(err)))
-                            console.print(
-                                f"  [red]✗ #{ch_id} {escape(repr(ch_name))}: {escape(str(err))}[/red]"
-                            )
+                try:
+                    result = await pull_all_challenges(
+                        api,
+                        workspace_root=workspace_root,
+                        overwrite=overwrite,
+                        extract=extract,
+                        delete_archive=delete_archive,
+                        download_limits=download_limits,
+                        budget=shared_budget,
+                        archive_limits=archive_limits,
+                        on_fetch_complete=_on_fetch_complete,
+                        on_challenge_start=_on_challenge_start,
+                        on_challenge_done=_on_challenge_done,
+                        on_warning=_on_warning,
+                        on_error=_on_error,
+                    )
+                    if progress_ctx is not None and task_id is not None:
+                        progress_ctx.update(task_id, description="[green]Done[/green]")  # type: ignore[arg-type]
+                except APIError as exc:
+                    if status_ctx is not None:
+                        status_ctx.__exit__(None, None, None)
+                        status_ctx = None
+                    render_error("Fetch Failed", str(exc))
+                    return 1
+                finally:
+                    if progress_ctx is not None:
+                        progress_ctx.__exit__(None, None, None)
+                    if status_ctx is not None:
+                        status_ctx.__exit__(None, None, None)
 
-                        progress.advance(task)
-
-                    progress.update(task, description="[green]Done[/green]")
+                if result.total_challenges == 0:
+                    render_info("No Challenges", "The server returned no visible challenges.")
+                    return 0
 
                 console.print()
                 budget_line = ""
-                if shared_budget.exhausted:
+                if result.budget_exhausted:
                     budget_line = (
                         f"\n[yellow]⚠ Budget limit:[/yellow]   "
-                        f"{escape(str(shared_budget.exhaustion_reason))}"
+                        f"{escape(str(result.budget_exhaustion_reason))}"
                     )
                 console.print(
                     Panel(
-                        f"[bold]Challenges total:[/bold]    {total}\n"
-                        f"[green]✔ Scaffolded:[/green]        {scaffolded}\n"
-                        f"[cyan]📥 Files downloaded:[/cyan]  {files_dl} challenge(s) had files\n"
-                        f"[red]✗ Errors:[/red]            {len(failed)}{budget_line}",
+                        f"[bold]Challenges total:[/bold]    {result.total_challenges}\n"
+                        f"[green]✔ Scaffolded:[/green]        {result.scaffolded_count}\n"
+                        f"[cyan]📥 Files downloaded:[/cyan]  {result.challenges_with_files} challenge(s) had files\n"
+                        f"[red]✗ Errors:[/red]            {len(result.failures)}{budget_line}",
                         title="[bold cyan]⚡  Pull All — Complete[/bold cyan]",
                         border_style="cyan",
                         expand=False,
@@ -410,63 +364,65 @@ def cmd_pull(
                     )
                 )
 
-                if failed:
+                if result.failures:
                     console.print("\n[dim red]Failed challenges:[/dim red]")
-                    for fid, fname, ferr in failed:
+                    for failure in result.failures:
                         console.print(
-                            f"  [red]#{fid}[/red] [white]{fname}[/white] "
-                            f"[dim]— {ferr}[/dim]"
+                            f"  [red]#{failure.challenge_id}[/red] [white]{failure.challenge_name}[/white] "
+                            f"[dim]— {failure.error}[/dim]"
                         )
 
-            return 1 if failed else 0
+                return 0 if result.succeeded else 1
 
         sys.exit(asyncio.run(_run_all()))
 
     # ── SINGLE CHALLENGE MODE ─────────────────────────────────────────────────
-    cid = challenge_id
-    if cid is None:
-        meta = detect_challenge_context()
-        if meta and meta.get("id"):
-            cid = int(meta["id"])
-            console.print(
-                f"[dim]Auto-detected challenge [cyan]#{cid}[/cyan] "
-                f"({meta.get('name', '?')}) from .challenge.json[/dim]"
-            )
-        else:
-            render_error(
-                "Challenge ID Required",
-                "Provide --id, run inside a challenge directory, or use --all.",
-            )
-            sys.exit(1)
+    try:
+        cid, detected_name = resolve_pull_challenge_id(challenge_id)
+    except ValueError as exc:
+        render_error("Challenge ID Required", str(exc))
+        sys.exit(1)
+
+    if detected_name is not None:
+        console.print(
+            f"[dim]Auto-detected challenge [cyan]#{cid}[/cyan] "
+            f"({detected_name}) from .challenge.json[/dim]"
+        )
 
     dest = out or Path.cwd()
 
-    async def _run():
-        from ctfshitcli.file_downloader import download_challenge_files
+    async def _run() -> int:
         from ctfshitcli.ui_renderer import render_download_summary
 
         async with cli_context.make_client(config) as api:
             try:
-                downloaded = await download_challenge_files(
+                result = await pull_single_challenge(
                     api,
-                    cid,
-                    dest,
-                    overwrite,
+                    challenge_id=cid,
+                    dest_dir=dest,
+                    overwrite=overwrite,
                     show_progress=True,
                     extract=extract,
                     delete_archive=delete_archive,
-                    limits=download_limits,
+                    download_limits=download_limits,
                     budget=shared_budget,
                     archive_limits=archive_limits,
+                    auto_detected_name=detected_name,
                 )
-                render_download_summary(downloaded, shared_budget.failed_files, dest)
-                return 0
-            except ValueError as e:
-                render_info("No Files", str(e))
-                return 0
-            except APIError as e:
-                render_error("Download Failed", str(e))
+            except APIError as exc:
+                render_error("Download Failed", str(exc))
                 return 1
+
+        if result.no_files_message is not None:
+            render_info("No Files", result.no_files_message)
+            return 0
+
+        render_download_summary(
+            list(result.downloaded_files),
+            list(result.failed_files),
+            dest,
+        )
+        return 0
 
     sys.exit(asyncio.run(_run()))
 
@@ -477,24 +433,17 @@ def cmd_categories(ctx):
     """List all challenge categories with solve statistics."""
     config = cli_context.load_config(ctx.obj)
 
-    async def _run():
-        from collections import defaultdict
-
+    async def _run() -> int:
         from rich.status import Status
         from rich.table import Table as RTable
 
         async with cli_context.make_client(config) as api:
-            scraper = ChallengeScraper(api)
             with Status("[cyan]Fetching…[/cyan]", console=console):
                 try:
-                    challenges = await scraper.fetch_challenges()
-                except APIError as e:
-                    render_error("Fetch Failed", str(e))
+                    summary = await summarize_categories(api)
+                except APIError as exc:
+                    render_error("Fetch Failed", str(exc))
                     return 1
-
-        groups = defaultdict(list)
-        for ch in challenges:
-            groups[ch.get("category", "Uncategorized")].append(ch)
 
         table = RTable(
             title="[bold cyan]📂 Categories[/bold cyan]",
@@ -507,16 +456,13 @@ def cmd_categories(ctx):
         table.add_column("Remaining", style="red", width=10, justify="right")
         table.add_column("Points", style="yellow", width=10, justify="right")
 
-        for cat in sorted(groups):
-            chs = groups[cat]
-            solved = sum(1 for c in chs if c.get("solved_by_me"))
-            pts = sum(c.get("value", 0) for c in chs)
+        for row in summary.rows:
             table.add_row(
-                _safe_markup_text(cat),
-                str(len(chs)),
-                str(solved),
-                str(len(chs) - solved),
-                str(pts),
+                _safe_markup_text(row.category),
+                str(row.total),
+                str(row.solved),
+                str(row.remaining),
+                str(row.points),
             )
         console.print(table)
         return 0

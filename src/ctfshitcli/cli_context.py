@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 import sys
 from pathlib import Path
 from typing import Any, Mapping, Optional
@@ -11,22 +10,7 @@ from ctfshitcli.api_client import CTFdAPIClient
 from ctfshitcli.config_manager import ConfigManager, load_from_env, resolve_config, resolve_event_url
 from ctfshitcli.offline_cache import canonical_event_origin
 from ctfshitcli.ui_renderer import render_error
-
-
-def slugify(text: str) -> str:
-    """Convert text to a filesystem-safe, URL-friendly slug.
-
-    Examples:
-        "PicoCTF 2025"  -> "picoctf-2025"
-        "SQL Injection!" -> "sql-injection"
-        "Web/XSS"        -> "web-xss"
-    """
-    text = str(text).lower().strip()
-    text = re.sub(r"[^\w\s-]", "", text)
-    text = re.sub(r"[\s_/\\]+", "-", text)
-    text = re.sub(r"-+", "-", text)
-    text = text.strip("-")
-    return text or "challenge"
+from ctfshitcli.workspace_manager import slugify as slugify
 
 
 def load_config(ctx_obj: Optional[Mapping[str, Any]]) -> ConfigManager:

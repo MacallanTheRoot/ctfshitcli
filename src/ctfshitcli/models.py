@@ -1,0 +1,339 @@
+"""Shared domain and application service result models for ctfshitcli.
+
+Contains relocated pure result contracts (`FlagSubmissionResult`,
+`HistoryLoadResult`) and typed application service result dataclasses.
+Zero Click, Rich, UI, or network-client dependencies.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from ctfshitcli.offline_cache import CacheMetadata
+from ctfshitcli.submission_outcomes import NormalizedSubmissionOutcome, SubmissionOutcome
+
+__all__ = [
+    "BulkPullResult",
+    "BulkSubmissionWorkflowResult",
+    "CategorySummaryResult",
+    "CategorySummaryRow",
+    "ChallengeIdentityResolution",
+    "ChallengePullFailure",
+    "ConfigUpdateResult",
+    "FlagSubmissionResult",
+    "HistoryLoadResult",
+    "ManualSubmissionResult",
+    "OfflineChallengeListResult",
+    "OnlineChallengeListResult",
+    "SinglePullResult",
+    "SubmissionHistoryLookupResult",
+    "SyncOfflineResult",
+]
+
+
+class FlagSubmissionResult:
+    """Represents the normalized result of a flag submission."""
+
+    def __init__(
+        self,
+        challenge_id: int,
+        challenge_name: str,
+        flag: str,
+        success: bool,
+        correct: Optional[bool] = None,
+        message: str = "",
+        error: Optional[str] = None,
+        status: str = "",
+        *,
+        outcome: Optional[SubmissionOutcome] = None,
+        raw_status: Optional[str] = None,
+        remote_response_received: bool = False,
+        definite_rejection: bool = False,
+        indeterminate: bool = False,
+        local_history_persisted: Optional[bool] = None,
+        local_metadata_persisted: Optional[bool] = None,
+        local_persistence_errors: Optional[List[str]] = None,
+    ):
+        """
+        Initialize submission result.
+
+        Args:
+            challenge_id:             Challenge ID.
+            challenge_name:           Challenge name.
+            flag:                     Flag that was submitted.
+            success:                  Whether the HTTP request succeeded.
+            correct:                  Whether the flag was confirmed correct (None if unknown).
+            message:                  Human-readable message from CTFd.
+            error:                    Error string if submission raised or was invalid.
+            status:                   Canonical or raw status string.
+            outcome:                  Normalized SubmissionOutcome enum value.
+            raw_status:               Raw status string from server if any.
+            remote_response_received: Whether a valid HTTP/API response was received.
+            definite_rejection:       Whether the attempt was definitely rejected.
+            indeterminate:            Whether remote state is unknown/ambiguous.
+        """
+        if outcome is None:
+            norm = (status or "").strip().lower()
+            if norm == "correct" and correct is True:
+                resolved_outcome = SubmissionOutcome.CORRECT
+            elif norm == "already_solved":
+                resolved_outcome = SubmissionOutcome.ALREADY_SOLVED
+            elif norm == "incorrect":
+                resolved_outcome = SubmissionOutcome.INCORRECT
+            elif norm == "paused":
+                resolved_outcome = SubmissionOutcome.PAUSED
+            elif norm in ("ratelimited", "rate_limited"):
+                resolved_outcome = SubmissionOutcome.RATELIMITED
+            elif norm == "unknown":
+                resolved_outcome = SubmissionOutcome.UNKNOWN
+            elif error or norm == "error":
+                resolved_outcome = SubmissionOutcome.ERROR
+            elif correct is True and success:
+                resolved_outcome = SubmissionOutcome.CORRECT
+            elif correct is False and success:
+                resolved_outcome = SubmissionOutcome.INCORRECT
+            else:
+                resolved_outcome = SubmissionOutcome.UNKNOWN
+        else:
+            resolved_outcome = outcome
+
+        if correct is None and resolved_outcome != SubmissionOutcome.UNKNOWN:
+            resolved_correct: Optional[bool] = resolved_outcome == SubmissionOutcome.CORRECT
+        else:
+            resolved_correct = correct
+
+        self.challenge_id = challenge_id
+        self.challenge_name = challenge_name
+        self.flag = flag
+        self.success = success
+        self.correct = resolved_correct
+        self.message = message
+        self.error = error
+        self.outcome = resolved_outcome
+        self.raw_status = raw_status if raw_status is not None else (status or None)
+        self.status = resolved_outcome.value
+        self.remote_response_received = remote_response_received
+        self.definite_rejection = definite_rejection
+        self.indeterminate = indeterminate
+        self.local_history_persisted = local_history_persisted
+        self.local_metadata_persisted = local_metadata_persisted
+        self.local_persistence_errors = list(local_persistence_errors or [])
+
+    @property
+    def accepted(self) -> bool:
+        return self.outcome == SubmissionOutcome.CORRECT
+
+    @property
+    def already_solved(self) -> bool:
+        return self.outcome == SubmissionOutcome.ALREADY_SOLVED
+
+    @property
+    def terminal(self) -> bool:
+        return self.outcome in (SubmissionOutcome.CORRECT, SubmissionOutcome.ALREADY_SOLVED)
+
+    @classmethod
+    def from_normalized(
+        cls,
+        *,
+        challenge_id: int,
+        challenge_name: str,
+        flag: str,
+        normalized: NormalizedSubmissionOutcome,
+    ) -> "FlagSubmissionResult":
+        correct_flag: Optional[bool]
+        if normalized.outcome == SubmissionOutcome.CORRECT:
+            correct_flag = True
+        elif normalized.outcome == SubmissionOutcome.UNKNOWN:
+            correct_flag = None
+        else:
+            correct_flag = False
+
+        return cls(
+            challenge_id=challenge_id,
+            challenge_name=challenge_name,
+            flag=flag,
+            success=(
+                normalized.remote_response_received
+                and not normalized.indeterminate
+                and normalized.outcome != SubmissionOutcome.ERROR
+            ),
+            correct=correct_flag,
+            message=normalized.message,
+            error=normalized.error,
+            status=normalized.outcome.value,
+            outcome=normalized.outcome,
+            raw_status=normalized.raw_status,
+            remote_response_received=normalized.remote_response_received,
+            definite_rejection=normalized.definite_rejection,
+            indeterminate=normalized.indeterminate,
+        )
+
+    def __repr__(self) -> str:
+        return f"<FlagResult #{self.challenge_id}: {self.outcome.value}>"
+
+
+@dataclass(frozen=True)
+class HistoryLoadResult:
+    """Explicit load outcome distinguishing missing, valid, and unreadable/oversized history."""
+
+    attempts: List[Dict[str, Any]] = field(repr=False)
+    status: str  # "ok" | "missing" | "error"
+    error: Optional[str]
+    path: Path
+
+
+@dataclass(frozen=True)
+class SyncOfflineResult:
+    """Result of synchronizing CTFd challenges and optional team solves into OfflineCache."""
+
+    cached_count: int
+    event_origin: str
+    event_name: str
+    team_solves_available: bool
+    team_solve_count: Optional[int] = None
+    warnings: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class OfflineChallengeListResult:
+    """Result of listing challenges from the local read-only offline cache."""
+
+    status: str  # "ok" | "missing" | "empty_snapshot" | "empty_filtered" | "error"
+    challenges: Tuple[Dict[str, Any], ...] = ()
+    cache_meta: Optional[CacheMetadata] = None
+    category: Optional[str] = None
+    solved_count: int = 0
+    earned_points: int = 0
+    total_points: int = 0
+    cache_notes: Tuple[str, ...] = ()
+    error: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class OnlineChallengeListResult:
+    """Result of listing challenges from CTFd API with optional category filtering."""
+
+    challenges: Tuple[Dict[str, Any], ...]
+    category: Optional[str] = None
+    solved_count: int = 0
+    earned_points: int = 0
+    total_points: int = 0
+
+
+@dataclass(frozen=True)
+class CategorySummaryRow:
+    """Aggregated solve statistics for a single challenge category."""
+
+    category: str
+    total: int
+    solved: int
+    remaining: int
+    points: int
+
+
+@dataclass(frozen=True)
+class CategorySummaryResult:
+    """Sorted category summary across visible CTFd challenges."""
+
+    rows: Tuple[CategorySummaryRow, ...]
+    total_challenges: int
+
+
+@dataclass(frozen=True)
+class ChallengePullFailure:
+    """Failure details for an individual challenge during bulk pull."""
+
+    challenge_id: Any
+    challenge_name: str
+    error: str
+
+
+@dataclass(frozen=True)
+class SinglePullResult:
+    """Result of downloading attachments for a single challenge."""
+
+    challenge_id: int
+    dest_dir: Path
+    downloaded_files: Tuple[Path, ...]
+    failed_files: Tuple[str, ...]
+    no_files_message: Optional[str] = None
+    auto_detected_name: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class BulkPullResult:
+    """Result of scaffolding and downloading attachments across all challenges."""
+
+    total_challenges: int
+    scaffolded_count: int
+    challenges_with_files: int
+    failures: Tuple[ChallengePullFailure, ...] = ()
+    warnings: Tuple[str, ...] = ()
+    budget_exhausted: bool = False
+    budget_exhaustion_reason: Optional[str] = None
+
+    @property
+    def succeeded(self) -> bool:
+        return len(self.failures) == 0
+
+
+@dataclass(frozen=True)
+class ChallengeIdentityResolution:
+    """Resolved target challenge ID and local directory match status for manual submission."""
+
+    challenge_id: int
+    auto_detected: bool
+    detected_name: Optional[str]
+    local_dir_matches: bool
+    cwd_challenge_id: Optional[int]
+    mismatch_warning: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class ManualSubmissionResult:
+    """Result of a manual flag submission workflow separating remote and local outcomes."""
+
+    challenge_id: int
+    submission: FlagSubmissionResult
+    auto_formatted: bool = False
+    formatted_flag: str = field(default="", repr=False)
+    local_dir_matches: bool = False
+    mismatch_warning: Optional[str] = None
+    local_history_persisted: Optional[bool] = None
+    local_metadata_persisted: Optional[bool] = None
+    local_warnings: Tuple[str, ...] = ()
+    exit_code: int = 0
+
+
+@dataclass(frozen=True)
+class BulkSubmissionWorkflowResult:
+    """Result of a bulk CSV flag submission workflow."""
+
+    results: Tuple[FlagSubmissionResult, ...]
+    summary: Dict[str, int]
+    exit_code: int
+
+
+@dataclass(frozen=True)
+class SubmissionHistoryLookupResult:
+    """Result of looking up local submission attempts for a challenge."""
+
+    challenge_id: int
+    status: str  # "ok" | "missing" | "error"
+    attempts: Tuple[Dict[str, Any], ...] = field(default=(), repr=False)
+    source_dir: Optional[Path] = None
+    error: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class ConfigUpdateResult:
+    """Result of updating a workspace configuration setting."""
+
+    canonical_key: str
+    written_value: Any = field(repr=False)
+    safe_display_value: str = ""
+    is_sensitive: bool = False
+    cache_identity_mismatch: bool = False
+    warnings: Tuple[str, ...] = ()

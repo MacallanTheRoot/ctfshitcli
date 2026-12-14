@@ -38,6 +38,22 @@ from ctfshitcli.security import (
 
 logger = logging.getLogger(__name__)
 
+
+def slugify(text: str) -> str:
+    """Convert text to a filesystem-safe, URL-friendly slug.
+
+    Examples:
+        "PicoCTF 2025"  -> "picoctf-2025"
+        "SQL Injection!" -> "sql-injection"
+        "Web/XSS"        -> "web-xss"
+    """
+    text = str(text).lower().strip()
+    text = re.sub(r"[^\w\s-]", "", text)
+    text = re.sub(r"[\s_/\\]+", "-", text)
+    text = re.sub(r"-+", "-", text)
+    text = text.strip("-")
+    return text or "challenge"
+
 # ─── Constants ────────────────────────────────────────────────────────────────
 
 WORKSPACE_CONFIG_FILENAME = ".ctf_config.json"

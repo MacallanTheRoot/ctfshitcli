@@ -27,13 +27,13 @@ from __future__ import annotations
 import json
 import logging
 import os
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from rich.table import Table
 
+from ctfshitcli.models import HistoryLoadResult as HistoryLoadResult
 from ctfshitcli.security import (
     directory_write_lock,
     encode_bounded_json,
@@ -64,14 +64,7 @@ MAX_HISTORY_LOOKUP_ENTRIES = 5_000
 _CANONICAL_RESULTS = frozenset(item.value for item in SubmissionOutcome)
 
 
-@dataclass(frozen=True)
-class HistoryLoadResult:
-    """Explicit load outcome distinguishing missing, valid, and unreadable/oversized history."""
-
-    attempts: List[Dict[str, Any]]
-    status: str  # "ok" | "missing" | "error"
-    error: Optional[str]
-    path: Path
+# HistoryLoadResult is re-exported from ctfshitcli.models
 
 
 def _normalize_logged_result(raw_result: Any) -> str:
