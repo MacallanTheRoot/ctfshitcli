@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""
+LSB (Least Significant Bit) Extractor
+Extracts the LSB from image pixels to uncover hidden messages.
+Requires: pip install Pillow
+Usage: python lsb_extract.py <image_file> [--channel R|G|B|ALL]
+"""
+import argparse
+import sys
+try:
+    from PIL import Image
+except ImportError:
+    print("[-] Error: 'Pillow' not installed. Run: pip install Pillow")
+    sys.exit(1)
+
+def extract_lsb(image_path, channel):
+    try:
+        img = Image.open(image_path)
+        img = img.convert('RGB')
+    except Exception as e:
+        print(f"[-] Could not open image: {e}")
+        return
+
+    pixels = img.load()
+    width, height = img.size
+    
+    print(f"[*] Image loaded: {width}x{height} pixels")
+    print(f"[*] Extracting LSB from channel: {channel}")
+    
+    binary_data = ""
+    
+    # Iterate over all pixels
+    for y in range(height):
+        for x in range(width):
+            r, g, b = pixels[x, y]
+            
+            if channel in ('R', 'ALL'):
+                binary_data += str(r & 1)
+            if channel in ('G', 'ALL'):
+                binary_data += str(g & 1)
+            if channel in ('B', 'ALL'):
+                binary_data += str(b & 1)
+                
+    # Convert binary string to bytes
+    print("[*] Extraction complete. Converting binary to ascii...")
+    byte_array = bytearray()
+    
+    for i in range(0, len(binary_data), 8):
+        byte = binary_data[i:i+8]
+        if len(byte) == 8:
+            byte_array.append(int(byte, 2))
+            
+    # Try to decode to string and find something interesting
+    try:
+        ascii_text = byte_array.decode('ascii', errors='ignore')
+        print("\n[+] Extracted ASCII Preview (First 500 chars):")
+        print("-" * 40)
+        # Filter for printable chars mostly
+        printable = "".join([c if 32 <= ord(c) <= 126 or c in ('\n', '\r') else '.' for c in ascii_text[:500]])
+        print(printable)
+        print("-" * 40)
+        
+        if 'flag{' in ascii_text.lower():
+            print("\n[+++] POSSIBLE FLAG FOUND in data! [+++]")
+            
+    except Exception as e:
+        print(f"[-] Error displaying ascii: {e}")
+
+    # Optional: Save raw bytes to file
+    out_file = f"lsb_extracted_{channel}.bin"
+    with open(out_file, "wb") as f:
+        f.write(byte_array)
+    print(f"[+] Raw extracted bytes saved to {out_file}")
+
+def main():
+    parser = argparse.ArgumentParser(description="LSB Extractor for Steganography")
+    parser.add_argument("image", help="Path to the image file (png, bmp, etc)")
+    parser.add_argument("--channel", choices=["R", "G", "B", "ALL"], default="ALL", 
+                        help="Color channel to extract from (default: ALL)")
+    
+    args = parser.parse_args()
+    extract_lsb(args.image, args.channel)
+
+if __name__ == "__main__":
+    main()

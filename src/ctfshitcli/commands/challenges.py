@@ -12,6 +12,7 @@ from rich.markup import escape
 
 from ctfshitcli import cli_context
 from ctfshitcli.exceptions import APIError
+from ctfshitcli.security import redact_text
 from ctfshitcli.services.challenges import (
     build_download_policies,
     list_challenges_offline,
@@ -367,9 +368,12 @@ def cmd_pull(
                 if result.failures:
                     console.print("\n[dim red]Failed challenges:[/dim red]")
                     for failure in result.failures:
+                        safe_id = _safe_markup_text(failure.challenge_id)
+                        safe_name = _safe_markup_text(redact_text(str(failure.challenge_name)))
+                        safe_error = _safe_markup_text(redact_text(str(failure.error)))
                         console.print(
-                            f"  [red]#{failure.challenge_id}[/red] [white]{failure.challenge_name}[/white] "
-                            f"[dim]— {failure.error}[/dim]"
+                            f"  [red]#{safe_id}[/red] [white]{safe_name}[/white] "
+                            f"[dim]— {safe_error}[/dim]"
                         )
 
                 return 0 if result.succeeded else 1
@@ -384,9 +388,10 @@ def cmd_pull(
         sys.exit(1)
 
     if detected_name is not None:
+        safe_detected_name = _safe_markup_text(redact_text(str(detected_name)))
         console.print(
             f"[dim]Auto-detected challenge [cyan]#{cid}[/cyan] "
-            f"({detected_name}) from .challenge.json[/dim]"
+            f"({safe_detected_name}) from .challenge.json[/dim]"
         )
 
     dest = out or Path.cwd()

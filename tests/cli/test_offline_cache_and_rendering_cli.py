@@ -241,3 +241,59 @@ def test_offline_list_malformed_url_handling(
     res_bad_only = cli_runner.invoke(cli, ["list", "--offline"])
     assert res_bad_only.exit_code == 1
     assert "Configuration Error" in strip_ansi(res_bad_only.output)
+
+
+@pytest.mark.cli
+def test_pull_all_failure_summary_escapes_markup_strips_osc_and_redacts_secrets(
+    cli_runner: CliRunner,
+    temp_workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bulk-pull failure summary must escape Rich markup, strip ANSI/OSC, and redact secrets."""
+    from ctfshitcli.commands import challenges as challenges_cmd
+    from ctfshitcli.models import BulkPullResult, ChallengePullFailure
+
+    synthetic_token = "ctfd_0123456789abcdef0123456789abcdef"
+    evil_name = "[bold red]InjectedName[/bold red]\x1b[31m\x1b]8;;https://example.invalid\x07link\x1b]8;;\x07"
+    evil_error = f"[green]Boom[/green] {synthetic_token}\x1b[33m"
+
+    async def fake_pull_all(*_args, **_kwargs) -> BulkPullResult:
+        return BulkPullResult(
+            total_challenges=1,
+            scaffolded_count=0,
+            challenges_with_files=0,
+            failures=(
+                ChallengePullFailure(
+                    challenge_id=42,
+                    challenge_name=evil_name,
+                    error=evil_error,
+                ),
+            ),
+        )
+
+    class _DummyClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc):
+            return False
+
+    monkeypatch.chdir(temp_workspace)
+    monkeypatch.setattr(challenges_cmd, "pull_all_challenges", fake_pull_all)
+    monkeypatch.setattr(challenges_cmd.cli_context, "make_client", lambda _cfg: _DummyClient())
+
+    with ui_renderer.console.capture() as cap:
+        res = cli_runner.invoke(cli, ["pull", "--all"])
+
+    assert res.exit_code == 1
+    raw_captured = cap.get()
+    plain = strip_ansi(raw_captured)
+    assert "Errors:            1" in plain
+    assert "#42" in plain
+    assert "[bold red]InjectedName[/bold red]" in plain
+    assert "[green]Boom[/green]" in plain
+    assert "[REDACTED]" in plain
+    assert synthetic_token not in raw_captured
+    assert "\x07" not in raw_captured
+    assert "https://example.invalid" in plain
+    assert "\x1b]8;;" not in raw_captured

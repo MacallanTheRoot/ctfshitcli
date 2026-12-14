@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""
+Advanced Strings Extractor
+Extract strings from binary files with filtering and pattern matching.
+"""
+import argparse
+import re
+import string
+
+def extract_strings(file_path, min_length=4, patterns=None):
+    """Extract printable strings from a binary file."""
+    printable = set(string.printable.encode())
+    
+    with open(file_path, 'rb') as f:
+        result = []
+        current_string = b''
+        
+        while True:
+            byte = f.read(1)
+            if not byte:
+                break
+            
+            if byte in printable:
+                current_string += byte
+            else:
+                if len(current_string) >= min_length:
+                    result.append(current_string)
+                current_string = b''
+        
+        # Don't forget the last string
+        if len(current_string) >= min_length:
+            result.append(current_string)
+    
+    return result
+
+def filter_patterns(strings_list, patterns):
+    """Filter strings based on regex patterns."""
+    filtered = []
+    for s in strings_list:
+        s_str = s.decode('latin-1', errors='ignore')
+        for pattern in patterns:
+            if re.search(pattern, s_str, re.IGNORECASE):
+                filtered.append(s)
+                break
+    return filtered
+
+def main():
+    parser = argparse.ArgumentParser(description="Extract strings from binary files")
+    parser.add_argument("file", help="File to analyze")
+    parser.add_argument("-m", "--min-length", type=int, default=4, help="Minimum string length")
+    parser.add_argument("-p", "--pattern", action='append', help="Regex patterns to filter (can be used multiple times)")
+    parser.add_argument("-f", "--flag-only", action='store_true', help="Only show strings containing 'flag' pattern")
+    args = parser.parse_args()
+    
+    print(f"[*] Extracting strings from: {args.file}")
+    strings_list = extract_strings(args.file, args.min_length)
+    print(f"[*] Found {len(strings_list)} strings")
+    
+    # Apply filters
+    if args.flag_only:
+        patterns = [r'flag', r'ctf', r'HTB', r'thm']
+        strings_list = filter_patterns(strings_list, patterns)
+        print(f"[*] Filtered to {len(strings_list)} flag-related strings")
+    elif args.pattern:
+        strings_list = filter_patterns(strings_list, args.pattern)
+        print(f"[*] Filtered to {len(strings_list)} matching strings")
+    
+    # Display results
+    print("\n" + "="*60)
+    for s in strings_list:
+        try:
+            print(s.decode('utf-8'))
+        except:
+            print(s.decode('latin-1', errors='ignore'))
+
+if __name__ == '__main__':
+    main()

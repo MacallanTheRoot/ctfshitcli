@@ -5,13 +5,22 @@ Provides utility scripts for common CTF challenges.
 Generates ready-to-use Python scripts in the local workspace.
 """
 
+from __future__ import annotations
+
 import logging
 import os
 import stat
+from collections.abc import Iterator, Mapping
 from pathlib import Path
-from typing import Optional
+from typing import Dict, Optional
 
 from ctfshitcli.security import _get_process_umask, write_text_file_atomic, write_text_file_exclusive
+from ctfshitcli.templates import (
+    BENIGN_SCRIPT_TEMPLATES,
+    TemplateSpec,
+    get_benign_script_spec,
+    load_benign_script_template,
+)
 
 
 def sanitize_tar_member_mode(member_mode: int, *, umask: Optional[int] = None) -> int:
@@ -26,11 +35,23 @@ def sanitize_tar_member_mode(member_mode: int, *, umask: Optional[int] = None) -
     base = (int(member_mode) & 0o755) | 0o600
     return (base & ~effective_umask) | 0o600 if (base & 0o600) else (base & ~effective_umask)
 
+
 logger = logging.getLogger(__name__)
 
-# ─── Script Templates ─────────────────────────────────────────────────────────
+SCRIPT_CATEGORY_ORDER = (
+    "Pwn",
+    "Forensics",
+    "OSINT",
+    "Web",
+    "Crypto",
+    "Reverse",
+    "Stego",
+    "Misc",
+)
 
-SCRIPTS = {
+# ─── Legacy Inline Script Templates (Untouched) ───────────────────────────────
+
+_LEGACY_SCRIPTS = {
     "Pwn": {
         "ret2libc": {
             "description": "Standard Return-to-libc (ROP) exploit skeleton using pwntools.",
@@ -223,203 +244,6 @@ def main():
         print(shellcode)
         print("\\n[Python format]:")
         print(repr(shellcode))
-
-if __name__ == '__main__':
-    main()
-'''
-        }
-    },
-    "Forensics": {
-        "pcap_http_extract": {
-            "description": "Extract HTTP GET/POST requests and DNS queries from a .pcap file using scapy.",
-            "content": '''#!/usr/bin/env python3
-"""
-PCAP HTTP & DNS Extractor
-Analyzes a PCAP file to extract HTTP requests and DNS queries.
-Requires: pip install scapy
-"""
-import argparse
-from scapy.all import rdpcap
-from scapy.layers.http import HTTPRequest
-from scapy.layers.dns import DNS, DNSQR
-
-def analyze_pcap(pcap_file: str):
-    print(f"[*] Loading {pcap_file}...")
-    try:
-        packets = rdpcap(pcap_file)
-    except Exception as e:
-        print(f"[-] Failed to load PCAP: {e}")
-        return
-
-    print("\\n[*] --- HTTP Requests ---")
-    http_count = 0
-    for pkt in packets:
-        if pkt.haslayer(HTTPRequest):
-            http_count += 1
-            http_layer = pkt.getlayer(HTTPRequest)
-            method = http_layer.Method.decode() if http_layer.Method else "N/A"
-            host = http_layer.Host.decode() if http_layer.Host else "N/A"
-            path = http_layer.Path.decode() if http_layer.Path else "N/A"
-            
-            print(f"[+] HTTP {method} -> {host}{path}")
-            
-            # Print POST payload if exists
-            if method == "POST" and pkt.haslayer("Raw"):
-                payload = pkt.getlayer("Raw").load
-                print(f"    Payload: {payload}")
-                
-    if http_count == 0:
-        print("[-] No HTTP requests found.")
-
-    print("\\n[*] --- DNS Queries ---")
-    dns_count = 0
-    for pkt in packets:
-        if pkt.haslayer(DNS) and pkt.haslayer(DNSQR):
-            dns_count += 1
-            query = pkt[DNSQR].qname.decode('utf-8', errors='ignore')
-            print(f"[+] DNS Query: {query}")
-            
-    if dns_count == 0:
-        print("[-] No DNS queries found.")
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Extract HTTP and DNS traffic from a PCAP.")
-    parser.add_argument("pcap_file", help="Path to the .pcap file")
-    args = parser.parse_args()
-    
-    analyze_pcap(args.pcap_file)
-'''
-        },
-        "strings_extractor": {
-            "description": "Extract interesting strings from binary files with pattern matching.",
-            "content": '''#!/usr/bin/env python3
-"""
-Advanced Strings Extractor
-Extract strings from binary files with filtering and pattern matching.
-"""
-import argparse
-import re
-import string
-
-def extract_strings(file_path, min_length=4, patterns=None):
-    """Extract printable strings from a binary file."""
-    printable = set(string.printable.encode())
-    
-    with open(file_path, 'rb') as f:
-        result = []
-        current_string = b''
-        
-        while True:
-            byte = f.read(1)
-            if not byte:
-                break
-            
-            if byte in printable:
-                current_string += byte
-            else:
-                if len(current_string) >= min_length:
-                    result.append(current_string)
-                current_string = b''
-        
-        # Don't forget the last string
-        if len(current_string) >= min_length:
-            result.append(current_string)
-    
-    return result
-
-def filter_patterns(strings_list, patterns):
-    """Filter strings based on regex patterns."""
-    filtered = []
-    for s in strings_list:
-        s_str = s.decode('latin-1', errors='ignore')
-        for pattern in patterns:
-            if re.search(pattern, s_str, re.IGNORECASE):
-                filtered.append(s)
-                break
-    return filtered
-
-def main():
-    parser = argparse.ArgumentParser(description="Extract strings from binary files")
-    parser.add_argument("file", help="File to analyze")
-    parser.add_argument("-m", "--min-length", type=int, default=4, help="Minimum string length")
-    parser.add_argument("-p", "--pattern", action='append', help="Regex patterns to filter (can be used multiple times)")
-    parser.add_argument("-f", "--flag-only", action='store_true', help="Only show strings containing 'flag' pattern")
-    args = parser.parse_args()
-    
-    print(f"[*] Extracting strings from: {args.file}")
-    strings_list = extract_strings(args.file, args.min_length)
-    print(f"[*] Found {len(strings_list)} strings")
-    
-    # Apply filters
-    if args.flag_only:
-        patterns = [r'flag', r'ctf', r'HTB', r'thm']
-        strings_list = filter_patterns(strings_list, patterns)
-        print(f"[*] Filtered to {len(strings_list)} flag-related strings")
-    elif args.pattern:
-        strings_list = filter_patterns(strings_list, args.pattern)
-        print(f"[*] Filtered to {len(strings_list)} matching strings")
-    
-    # Display results
-    print("\\n" + "="*60)
-    for s in strings_list:
-        try:
-            print(s.decode('utf-8'))
-        except:
-            print(s.decode('latin-1', errors='ignore'))
-
-if __name__ == '__main__':
-    main()
-'''
-        },
-        "memory_dump_analyzer": {
-            "description": "Basic memory dump analyzer to extract strings and patterns.",
-            "content": '''#!/usr/bin/env python3
-"""
-Memory Dump Analyzer
-Searches memory dumps for interesting patterns like URLs, IPs, emails, keys.
-"""
-import argparse
-import re
-
-PATTERNS = {
-    'ipv4': rb'\\b(?:[0-9]{1,3}\\.){3}[0-9]{1,3}\\b',
-    'url': rb'https?://[^\\s<>"]+',
-    'email': rb'[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}',
-    'flag': rb'flag\\{[^}]+\\}|[A-Z]{3}\\{[^}]+\\}',
-    'base64': rb'[A-Za-z0-9+/]{20,}={0,2}',
-    'hex_key': rb'[0-9a-fA-F]{32,}',
-}
-
-def search_patterns(file_path):
-    """Search for various patterns in a memory dump."""
-    print(f"[*] Analyzing memory dump: {file_path}")
-    
-    with open(file_path, 'rb') as f:
-        data = f.read()
-    
-    results = {}
-    for name, pattern in PATTERNS.items():
-        matches = list(set(re.findall(pattern, data)))
-        if matches:
-            results[name] = matches
-            print(f"\\n[+] Found {len(matches)} {name.upper()} patterns:")
-            for match in matches[:20]:  # Limit to first 20
-                try:
-                    print(f"    {match.decode('utf-8', errors='ignore')}")
-                except:
-                    print(f"    {match}")
-            if len(matches) > 20:
-                print(f"    ... and {len(matches) - 20} more")
-    
-    return results
-
-def main():
-    parser = argparse.ArgumentParser(description="Memory Dump Pattern Analyzer")
-    parser.add_argument("dump_file", help="Path to memory dump file")
-    args = parser.parse_args()
-    
-    search_patterns(args.dump_file)
-    print("\\n[*] Analysis complete!")
 
 if __name__ == '__main__':
     main()
@@ -1346,680 +1170,162 @@ if __name__ == '__main__':
 '''
         }
     },
-    "Reverse": {
-        "z3_solver": {
-            "description": "Z3 Theorem Prover skeleton for reverse engineering and constraint solving.",
-            "content": '''#!/usr/bin/env python3
-"""
-Z3 Solver Skeleton
-A template for solving equation systems or reverse engineering constraints using z3-solver.
-Requires: pip install z3-solver
-Usage: python z3_solver.py
-"""
-import sys
-try:
-    from z3 import *
-except ImportError:
-    print("[-] Error: 'z3-solver' not installed. Run: pip install z3-solver")
-    sys.exit(1)
-
-def main():
-    print("[*] Initializing Z3 Solver...")
-    s = Solver()
-
-    # 1. Define symbolic variables (Example: 4 characters for a flag part)
-    # Using BitVec for bitwise operations, or Int for pure math.
-    chars = [BitVec(f"c_{i}", 8) for i in range(4)]
-
-    # 2. Add constraints (Example: Printable ASCII)
-    for c in chars:
-        s.add(c >= 32, c <= 126)
-        
-    # 3. Add challenge-specific constraints
-    # Example constraints (replace with actual reversing findings)
-    # s.add(chars[0] ^ 0x5a == 0x3c)
-    # s.add(chars[1] + chars[2] == 150)
-    # s.add(chars[3] == ord('}'))
-    
-    print("[*] Constraints added. Checking satisfiability...")
-    
-    # 4. Check if a solution exists
-    if s.check() == sat:
-        print("\\n[+] Solution found (sat)!")
-        model = s.model()
-        
-        # 5. Extract and print the flag
-        flag = ""
-        for c in chars:
-            # model[c].as_long() gets the concrete value
-            val = model[c]
-            if val is not None:
-                flag += chr(val.as_long())
-            else:
-                flag += "?"
-                
-        print(f"[+] Recovered String: {flag}")
-    else:
-        print("\\n[-] Unsat! No solution exists for these constraints.")
-
-if __name__ == '__main__':
-    main()
-'''
-        },
-        "angr_symbolic_exec": {
-            "description": "Angr symbolic execution template for automated binary analysis.",
-            "content": '''#!/usr/bin/env python3
-"""
-Angr Symbolic Execution Template
-Automates finding paths to success conditions in binaries.
-Requires: pip install angr
-"""
-import angr
-import sys
-
-def main():
-    if len(sys.argv) < 2:
-        print(f"Usage: {sys.argv[0]} <binary_path>")
-        sys.exit(1)
-    
-    binary_path = sys.argv[1]
-    
-    print(f"[*] Loading binary: {binary_path}")
-    proj = angr.Project(binary_path, auto_load_libs=False)
-    
-    # Create symbolic state at entry point
-    state = proj.factory.entry_state()
-    
-    # Create symbolic stdin
-    # flag = claripy.BVS('flag', 8 * 32)  # 32-byte flag
-    # state.posix.stdin.store(0, flag)
-    
-    # Create simulation manager
-    simgr = proj.factory.simulation_manager(state)
-    
-    # Define success and failure conditions
-    # Example: Find path that prints "Correct!"
-    # FIND_ADDR = 0x401234  # Address of success message
-    # AVOID_ADDR = 0x401250  # Address of failure message
-    
-    # Run symbolic execution
-    print("[*] Running symbolic execution...")
-    # simgr.explore(find=FIND_ADDR, avoid=AVOID_ADDR)
-    
-    # Or use lambda for more complex conditions
-    # simgr.explore(find=lambda s: b"Correct" in s.posix.dumps(1))
-    
-    # For demo, just run until we find any solution
-    simgr.run()
-    
-    if simgr.found:
-        print(f"[+] Found {len(simgr.found)} solutions!")
-        
-        for i, found_state in enumerate(simgr.found):
-            print(f"\\n[Solution {i+1}]")
-            # Get stdin that led to this state
-            solution = found_state.posix.dumps(0)
-            print(f"Input: {solution}")
-            
-            # If you used symbolic variables, constrain and evaluate them
-            # flag_value = found_state.solver.eval(flag, cast_to=bytes)
-            # print(f"Flag: {flag_value}")
-    else:
-        print("[-] No solutions found!")
-
-if __name__ == '__main__':
-    main()
-'''
-        }
-    },
-    "Stego": {
-        "lsb_extract": {
-            "description": "Extract Least Significant Bits (LSB) from PNG/BMP images.",
-            "content": '''#!/usr/bin/env python3
-"""
-LSB (Least Significant Bit) Extractor
-Extracts the LSB from image pixels to uncover hidden messages.
-Requires: pip install Pillow
-Usage: python lsb_extract.py <image_file> [--channel R|G|B|ALL]
-"""
-import argparse
-import sys
-try:
-    from PIL import Image
-except ImportError:
-    print("[-] Error: 'Pillow' not installed. Run: pip install Pillow")
-    sys.exit(1)
-
-def extract_lsb(image_path, channel):
-    try:
-        img = Image.open(image_path)
-        img = img.convert('RGB')
-    except Exception as e:
-        print(f"[-] Could not open image: {e}")
-        return
-
-    pixels = img.load()
-    width, height = img.size
-    
-    print(f"[*] Image loaded: {width}x{height} pixels")
-    print(f"[*] Extracting LSB from channel: {channel}")
-    
-    binary_data = ""
-    
-    # Iterate over all pixels
-    for y in range(height):
-        for x in range(width):
-            r, g, b = pixels[x, y]
-            
-            if channel in ('R', 'ALL'):
-                binary_data += str(r & 1)
-            if channel in ('G', 'ALL'):
-                binary_data += str(g & 1)
-            if channel in ('B', 'ALL'):
-                binary_data += str(b & 1)
-                
-    # Convert binary string to bytes
-    print("[*] Extraction complete. Converting binary to ascii...")
-    byte_array = bytearray()
-    
-    for i in range(0, len(binary_data), 8):
-        byte = binary_data[i:i+8]
-        if len(byte) == 8:
-            byte_array.append(int(byte, 2))
-            
-    # Try to decode to string and find something interesting
-    try:
-        ascii_text = byte_array.decode('ascii', errors='ignore')
-        print("\\n[+] Extracted ASCII Preview (First 500 chars):")
-        print("-" * 40)
-        # Filter for printable chars mostly
-        printable = "".join([c if 32 <= ord(c) <= 126 or c in ('\\n', '\\r') else '.' for c in ascii_text[:500]])
-        print(printable)
-        print("-" * 40)
-        
-        if 'flag{' in ascii_text.lower():
-            print("\\n[+++] POSSIBLE FLAG FOUND in data! [+++]")
-            
-    except Exception as e:
-        print(f"[-] Error displaying ascii: {e}")
-
-    # Optional: Save raw bytes to file
-    out_file = f"lsb_extracted_{channel}.bin"
-    with open(out_file, "wb") as f:
-        f.write(byte_array)
-    print(f"[+] Raw extracted bytes saved to {out_file}")
-
-def main():
-    parser = argparse.ArgumentParser(description="LSB Extractor for Steganography")
-    parser.add_argument("image", help="Path to the image file (png, bmp, etc)")
-    parser.add_argument("--channel", choices=["R", "G", "B", "ALL"], default="ALL", 
-                        help="Color channel to extract from (default: ALL)")
-    
-    args = parser.parse_args()
-    extract_lsb(args.image, args.channel)
-
-if __name__ == "__main__":
-    main()
-'''
-        },
-        "image_header_analyzer": {
-            "description": "Analyze and repair corrupted image headers (PNG/JPEG).",
-            "content": '''#!/usr/bin/env python3
-"""
-Image Header Analyzer and Repair Tool
-Checks for corrupted image headers and attempts basic repairs.
-"""
-import argparse
-import sys
-
-PNG_HEADER = b'\\x89PNG\\r\\n\\x1a\\n'
-JPEG_HEADER = b'\\xff\\xd8\\xff'
-GIF_HEADER = b'GIF89a'
-
-def analyze_file(file_path):
-    """Analyze file header and detect issues."""
-    with open(file_path, 'rb') as f:
-        data = f.read()
-    
-    print(f"[*] File size: {len(data)} bytes")
-    print(f"[*] First 16 bytes (hex): {data[:16].hex()}")
-    print(f"[*] First 16 bytes (ascii): {data[:16]}")
-    
-    # Check for known formats
-    if data[:8] == PNG_HEADER:
-        print("[+] Valid PNG header detected")
-        return 'PNG', data
-    elif data[:3] == JPEG_HEADER:
-        print("[+] Valid JPEG header detected")
-        return 'JPEG', data
-    elif data[:6] == GIF_HEADER:
-        print("[+] Valid GIF header detected")
-        return 'GIF', data
-    else:
-        print("[-] Unknown or corrupted header")
-        
-        # Try to find embedded headers
-        png_offset = data.find(PNG_HEADER)
-        jpeg_offset = data.find(JPEG_HEADER)
-        
-        if png_offset != -1:
-            print(f"[*] PNG header found at offset {png_offset}")
-            return 'PNG_CORRUPTED', data[png_offset:]
-        elif jpeg_offset != -1:
-            print(f"[*] JPEG header found at offset {jpeg_offset}")
-            return 'JPEG_CORRUPTED', data[jpeg_offset:]
-        
-        return None, data
-
-def repair_file(file_path, output_path):
-    """Attempt to repair the file."""
-    file_type, data = analyze_file(file_path)
-    
-    if file_type and 'CORRUPTED' in file_type:
-        print(f"[*] Attempting to repair as {file_type.split('_')[0]}...")
-        
-        with open(output_path, 'wb') as f:
-            f.write(data)
-        
-        print(f"[+] Repaired file saved to: {output_path}")
-    elif file_type:
-        print("[*] File appears valid, no repair needed")
-    else:
-        print("[-] Could not repair file automatically")
-
-def main():
-    parser = argparse.ArgumentParser(description="Image Header Analyzer")
-    parser.add_argument("file", help="Image file to analyze")
-    parser.add_argument("-r", "--repair", help="Output path for repaired file")
-    args = parser.parse_args()
-    
-    if args.repair:
-        repair_file(args.file, args.repair)
-    else:
-        analyze_file(args.file)
-
-if __name__ == '__main__':
-    main()
-'''
-        }
-    },
-    "Misc": {
-        "nested_extractor": {
-            "description": "Extracts deeply nested zip/tar archives iteratively.",
-            "content": '''#!/usr/bin/env python3
-
-            
-"""
-Nested Archive Extractor
-Extracts zip and tar files repeatedly until no more archives are found.
-Usage: python nested_extractor.py <archive_file>
-"""
-import sys
-import os
-import shutil
-import tarfile
-import zipfile
-from pathlib import Path
-
-
-def _safe_dest_path(base_dir: Path, member_name: str) -> Path:
-    if not member_name or member_name.startswith("/") or "\\\\" in member_name:
-        raise ValueError(f"Unsafe archive member path: {member_name!r}")
-    dest = (base_dir / member_name).resolve()
-    dest.relative_to(base_dir.resolve())
-    return dest
-
-
-def _safe_extract_zip(zf: zipfile.ZipFile, base_dir: Path, *, max_members: int = 1000, max_bytes: int = 256 * 1024 * 1024) -> list:
-    extracted = []
-    total_bytes = 0
-    infos = zf.infolist()
-    if len(infos) > max_members:
-        raise ValueError(f"Archive exceeds member limit ({len(infos)} > {max_members})")
-    for info in infos:
-        mode = info.external_attr >> 16
-        if mode and (mode & 0o170000) == 0o120000:
-            raise ValueError(f"Refusing symlink in archive: {info.filename!r}")
-        dest = _safe_dest_path(base_dir, info.filename)
-        if info.is_dir():
-            dest.mkdir(parents=True, exist_ok=True)
-            continue
-        if os.path.lexists(dest):
-            raise FileExistsError(f"Refusing to overwrite existing destination file: {dest}")
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        with zf.open(info, "r") as src, open(dest, "wb") as dst:
-            while True:
-                chunk = src.read(65536)
-                if not chunk:
-                    break
-                total_bytes += len(chunk)
-                if total_bytes > max_bytes:
-                    raise ValueError(f"Extracted archive exceeds byte limit ({max_bytes})")
-                dst.write(chunk)
-        extracted.append(info.filename)
-    return extracted
-
-
-def _safe_chmod_tar_dest(dest: Path, member_mode: int) -> None:
-    if os.name == "posix" and (member_mode & 0o111):
-        current_umask = os.umask(0o077)
-        os.umask(current_umask)
-        safe_mode = (((member_mode & 0o755) | 0o600) & ~current_umask) | 0o600
-        os.chmod(dest, safe_mode)
-
-
-def _safe_extract_tar(tf: tarfile.TarFile, base_dir: Path, *, max_members: int = 1000, max_bytes: int = 256 * 1024 * 1024) -> list:
-    extracted = []
-    total_bytes = 0
-    count = 0
-    while True:
-        member = tf.next()
-        if member is None:
-            break
-        count += 1
-        if count > max_members:
-            raise ValueError(f"Archive exceeds member limit ({max_members})")
-        if member.issym() or member.islnk() or member.isdev() or member.isfifo():
-            raise ValueError(f"Refusing special member in archive: {member.name!r}")
-        dest = _safe_dest_path(base_dir, member.name)
-        if member.isdir():
-            dest.mkdir(parents=True, exist_ok=True)
-            continue
-        if not member.isreg():
-            continue
-        if os.path.lexists(dest):
-            raise FileExistsError(f"Refusing to overwrite existing destination file: {dest}")
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        src = tf.extractfile(member)
-        if src is None:
-            continue
-        with src, open(dest, "wb") as dst:
-            while True:
-                chunk = src.read(65536)
-                if not chunk:
-                    break
-                total_bytes += len(chunk)
-                if total_bytes > max_bytes:
-                    raise ValueError(f"Extracted archive exceeds byte limit ({max_bytes})")
-                dst.write(chunk)
-        _safe_chmod_tar_dest(dest, member.mode)
-        extracted.append(member.name)
-    return extracted
-
-
-def extract_all(start_file):
-    current_file = start_file
-    iteration = 0
-    base_dir = Path.cwd()
-    
-    while True:
-        iteration += 1
-        print(f"[*] Iteration {iteration}: Extracting {current_file}...")
-        
-        extracted_files = []
-        
-        if zipfile.is_zipfile(current_file):
-            with zipfile.ZipFile(current_file, 'r') as z:
-                extracted_files = _safe_extract_zip(z, base_dir)
-        elif tarfile.is_tarfile(current_file):
-            with tarfile.open(current_file, 'r') as t:
-                extracted_files = _safe_extract_tar(t, base_dir)
-        else:
-            print(f"[+] Extraction complete. Final file: {current_file}")
-            break
-            
-        # Try to find the next archive
-        next_archive = None
-        for f in extracted_files:
-            if zipfile.is_zipfile(f) or tarfile.is_tarfile(f):
-                next_archive = f
-                break
-                
-        # Remove the previous archive if it's not the original one
-        if current_file != start_file:
-            os.remove(current_file)
-            
-        if next_archive:
-            current_file = next_archive
-        else:
-            print(f"[+] Extraction complete. Contents: {extracted_files}")
-            break
-
-if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print(f"Usage: {sys.argv[0]} <archive_file>")
-        sys.exit(1)
-        
-    start_file = sys.argv[1]
-    if not os.path.exists(start_file):
-        print(f"[-] File not found: {start_file}")
-        sys.exit(1)
-        
-    extract_all(start_file)
-'''
-        },
-        "qr_decoder": {
-            "description": "Decode and analyze QR codes from images.",
-            "content": '''#!/usr/bin/env python3
-"""
-QR Code Decoder
-Decodes QR codes from image files.
-Requires: pip install opencv-python pyzbar pillow
-"""
-import sys
-import argparse
-
-try:
-    from PIL import Image
-    from pyzbar.pyzbar import decode
-    import cv2
-except ImportError:
-    print("[-] Missing dependencies. Install with:")
-    print("    pip install opencv-python pyzbar pillow")
-    sys.exit(1)
-
-def decode_qr(image_path):
-    """Decode QR code from image."""
-    print(f"[*] Loading image: {image_path}")
-    
-    # Try with PIL first
-    img = Image.open(image_path)
-    decoded = decode(img)
-    
-    if decoded:
-        print(f"[+] Found {len(decoded)} QR code(s):\\n")
-        for i, obj in enumerate(decoded):
-            print(f"QR Code {i+1}:")
-            print(f"  Type: {obj.type}")
-            print(f"  Data: {obj.data.decode('utf-8', errors='ignore')}")
-            print(f"  Raw Data (hex): {obj.data.hex()}")
-            print()
-    else:
-        print("[-] No QR codes found in image")
-        print("[*] Trying with enhanced preprocessing...")
-        
-        # Try OpenCV preprocessing
-        img_cv = cv2.imread(image_path)
-        gray = cv2.cvtColor(img_cv, cv2.COLOR_BGR2GRAY)
-        
-        # Try different thresholding
-        _, thresh = cv2.threshold(gray, 127, 255, cv2.THRESH_BINARY)
-        decoded = decode(Image.fromarray(thresh))
-        
-        if decoded:
-            print("[+] QR code found after preprocessing!")
-            for obj in decoded:
-                print(f"Data: {obj.data.decode('utf-8', errors='ignore')}")
-        else:
-            print("[-] Still no QR code found")
-
-def main():
-    parser = argparse.ArgumentParser(description="QR Code Decoder")
-    parser.add_argument("image", help="Path to image containing QR code")
-    args = parser.parse_args()
-    
-    decode_qr(args.image)
-
-if __name__ == '__main__':
-    main()
-'''
-        },
-        "base_converter": {
-            "description": "Multi-base encoding/decoding tool (base64, base32, hex, binary).",
-            "content": '''#!/usr/bin/env python3
-"""
-Multi-Base Converter
-Converts between various encoding schemes: base64, base32, hex, binary.
-"""
-import argparse
-import base64
-import binascii
-
-def auto_detect_and_decode(data):
-    """Try to automatically detect encoding and decode."""
-    results = []
-    
-    # Try Base64
-    try:
-        decoded = base64.b64decode(data)
-        if all(32 <= b <= 126 or b in (9, 10, 13) for b in decoded):
-            results.append(('Base64', decoded.decode('utf-8', errors='ignore')))
-    except:
-        pass
-    
-    # Try Base32
-    try:
-        decoded = base64.b32decode(data)
-        if all(32 <= b <= 126 or b in (9, 10, 13) for b in decoded):
-            results.append(('Base32', decoded.decode('utf-8', errors='ignore')))
-    except:
-        pass
-    
-    # Try Hex
-    try:
-        decoded = bytes.fromhex(data)
-        if all(32 <= b <= 126 or b in (9, 10, 13) for b in decoded):
-            results.append(('Hex', decoded.decode('utf-8', errors='ignore')))
-    except:
-        pass
-    
-    # Try Binary (groups of 8)
-    try:
-        data_clean = data.replace(' ', '')
-        if all(c in '01' for c in data_clean):
-            decoded = int(data_clean, 2).to_bytes((len(data_clean) + 7) // 8, 'big')
-            if all(32 <= b <= 126 or b in (9, 10, 13) for b in decoded):
-                results.append(('Binary', decoded.decode('utf-8', errors='ignore')))
-    except:
-        pass
-    
-    return results
-
-def encode_data(data, encoding):
-    """Encode data with specified encoding."""
-    data_bytes = data.encode('utf-8')
-    
-    if encoding == 'base64':
-        return base64.b64encode(data_bytes).decode()
-    elif encoding == 'base32':
-        return base64.b32encode(data_bytes).decode()
-    elif encoding == 'hex':
-        return data_bytes.hex()
-    elif encoding == 'binary':
-        return ' '.join(format(b, '08b') for b in data_bytes)
-
-def main():
-    parser = argparse.ArgumentParser(description="Multi-Base Converter")
-    parser.add_argument("data", help="Data to encode/decode")
-    parser.add_argument("-d", "--decode", action='store_true', help="Decode mode (auto-detect)")
-    parser.add_argument("-e", "--encode", choices=['base64', 'base32', 'hex', 'binary'], help="Encode with specified format")
-    args = parser.parse_args()
-    
-    if args.decode:
-        results = auto_detect_and_decode(args.data)
-        if results:
-            print("[+] Possible decodings:")
-            for encoding, decoded in results:
-                print(f"\\n{encoding}:")
-                print(f"  {decoded}")
-        else:
-            print("[-] Could not decode with any known encoding")
-    
-    elif args.encode:
-        encoded = encode_data(args.data, args.encode)
-        print(f"[+] {args.encode.upper()} encoded:")
-        print(encoded)
-    
-    else:
-        print("[-] Please specify --decode or --encode")
-
-if __name__ == '__main__':
-    main()
-'''
-        }
-    }
 }
 
-def generate_script(script_name: str, dest_dir: Path, *, force: bool = False) -> Path:
-    """
-    Generate a script by name in the target directory.
-    
-    Args:
-        script_name: The name of the script to generate (e.g. 'rsa_basic').
-        dest_dir: The directory where the script will be saved.
-        force: Overwrite an existing regular file when True.
-        
-    Returns:
-        Path to the generated script file.
-        
-    Raises:
-        ValueError: If the script name is not found or target is a symlink/non-regular file.
-        FileExistsError: If the target file exists and force is False.
-    """
-    # Search for the script across all categories
-    script_content = None
-    for category, scripts in SCRIPTS.items():
-        if script_name in scripts:
-            script_content = scripts[script_name]["content"]
-            break
-            
-    if script_content is None:
-        raise ValueError(f"Script '{script_name}' not found.")
 
-    dest_dir = Path(dest_dir)
+class _LazyScriptEntry(Mapping):
+    """Read-only mapping view for a packaged benign script template."""
+
+    def __init__(self, spec: TemplateSpec) -> None:
+        self._spec = spec
+
+    def __getitem__(self, key: str) -> str:
+        if key == "description":
+            return self._spec.description
+        if key == "content":
+            return load_benign_script_template(self._spec.name)
+        raise KeyError(key)
+
+    def __iter__(self) -> Iterator[str]:
+        yield "description"
+        yield "content"
+
+    def __contains__(self, key: object) -> bool:
+        return key in ("description", "content")
+
+    def __len__(self) -> int:
+        return 2
+
+
+class _ScriptCategoryProxy(Mapping):
+    """Read-only category mapping preserving exact script ordering."""
+
+    def __init__(self, category: str) -> None:
+        self._category = category
+        self._entries: Dict[str, object] = {}
+        if category in _LEGACY_SCRIPTS:
+            for name, info in _LEGACY_SCRIPTS[category].items():
+                self._entries[name] = info
+        for spec in BENIGN_SCRIPT_TEMPLATES.values():
+            if spec.category == category:
+                self._entries[spec.name] = _LazyScriptEntry(spec)
+
+    def __getitem__(self, key: str) -> object:
+        return self._entries[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._entries)
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+
+class _ScriptCatalogProxy(Mapping):
+    """Read-only SCRIPTS compatibility view without import-time resource I/O."""
+
+    def __init__(self) -> None:
+        self._categories: Dict[str, Mapping] = {
+            cat: _ScriptCategoryProxy(cat) for cat in SCRIPT_CATEGORY_ORDER
+        }
+
+    def __getitem__(self, key: str) -> Mapping:
+        return self._categories[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._categories)
+
+    def __len__(self) -> int:
+        return len(self._categories)
+
+
+SCRIPTS: Mapping[str, Mapping] = _ScriptCatalogProxy()
+
+
+def resolve_script_template(script_name: str) -> str:
+    """
+    Resolve script template text by name without executing or writing files.
+
+    Prefers packaged benign templates and falls back to legacy inline entries.
+    """
+    if get_benign_script_spec(script_name) is not None:
+        return load_benign_script_template(script_name)
+
+    for scripts in _LEGACY_SCRIPTS.values():
+        if script_name in scripts:
+            return scripts[script_name]["content"]
+
+    raise ValueError(f"Script '{script_name}' not found.")
+
+
+def publish_template_file(
+    content: str,
+    dest_path: Path,
+    *,
+    force: bool = False,
+    mode: int = 0o755,
+) -> Path:
+    """
+    Safely publish template text to ``dest_path``.
+
+    Enforces parent directory validation, symlink/non-regular target rejection,
+    explicit overwrite control, and atomic replacement on ``force=True``.
+    """
+    dest_path = Path(dest_path)
+    dest_dir = dest_path.parent
+
     if os.path.lexists(dest_dir):
         st_dir = os.lstat(dest_dir)
         if stat.S_ISLNK(st_dir.st_mode) or not stat.S_ISDIR(st_dir.st_mode):
             raise ValueError(f"Refusing unsafe non-directory destination: {dest_dir}")
     else:
         dest_dir.mkdir(parents=True, exist_ok=True)
-    file_path = dest_dir / f"{script_name}.py"
 
-    if os.path.lexists(file_path):
-        st = os.lstat(file_path)
+    if os.path.lexists(dest_path):
+        st = os.lstat(dest_path)
         if stat.S_ISLNK(st.st_mode):
-            raise ValueError(f"Refusing to overwrite symlink target: {file_path}")
+            raise ValueError(f"Refusing to overwrite symlink target: {dest_path}")
         if not stat.S_ISREG(st.st_mode):
-            raise ValueError(f"Refusing to overwrite non-regular file: {file_path}")
+            raise ValueError(f"Refusing to overwrite non-regular file: {dest_path}")
         if not force:
             raise FileExistsError(
-                f"Refusing to overwrite existing file '{file_path}'. Pass force=True / --force to overwrite."
+                f"Refusing to overwrite existing file '{dest_path}'. Pass force=True / --force to overwrite."
             )
-        write_text_file_atomic(file_path, script_content, mode=0o755, preserve_existing_mode=False)
+        write_text_file_atomic(dest_path, content, mode=mode, preserve_existing_mode=False)
     else:
-        if not write_text_file_exclusive(file_path, script_content, mode=0o755, preserve_existing_mode=False):
+        if not write_text_file_exclusive(dest_path, content, mode=mode, preserve_existing_mode=False):
             raise FileExistsError(
-                f"Refusing to overwrite existing file '{file_path}'. Pass force=True / --force to overwrite."
+                f"Refusing to overwrite existing file '{dest_path}'. Pass force=True / --force to overwrite."
             )
 
-    # Ensure executable on Unix-like systems when fchmod was unavailable
     if not hasattr(os, "fchmod"):
         try:
-            file_path.chmod(0o755)
+            dest_path.chmod(mode)
         except Exception as e:
             logger.warning(f"Could not make script executable: {e}")
-        
-    return file_path
+
+    return dest_path
+
+
+def generate_script(script_name: str, dest_dir: Path, *, force: bool = False) -> Path:
+    """
+    Generate a script by name in the target directory.
+
+    Args:
+        script_name: The name of the script to generate (e.g. 'rsa_basic').
+        dest_dir: The directory where the script will be saved.
+        force: Overwrite an existing regular file when True.
+
+    Returns:
+        Path to the generated script file.
+
+    Raises:
+        ValueError: If the script name is not found or target is a symlink/non-regular file.
+        FileExistsError: If the target file exists and force is False.
+    """
+    script_content = resolve_script_template(script_name)
+    file_path = Path(dest_dir) / f"{script_name}.py"
+    return publish_template_file(script_content, file_path, force=force, mode=0o755)
+
 
 def get_available_scripts() -> dict:
     """
@@ -2030,4 +1336,3 @@ def get_available_scripts() -> dict:
     for category, scripts in SCRIPTS.items():
         result[category] = {name: info["description"] for name, info in scripts.items()}
     return result
-

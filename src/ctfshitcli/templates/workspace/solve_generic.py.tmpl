@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""
+CTF Challenge: {{NAME}}
+Category: {{CATEGORY}}
+Date: {{DATE}}
+
+Usage:
+    python solve.py
+    python solve.py --host <host> --port <port>
+"""
+
+import argparse
+import sys
+from pathlib import Path
+
+# ─── Uncomment as needed ───────────────────────────────────────────────────
+# from pwn import *
+# import requests
+# from Crypto.Util.number import *
+# from z3 import *
+
+# ─── Configuration ─────────────────────────────────────────────────────────
+
+TARGET_HOST = "localhost"
+TARGET_PORT = 1337
+
+
+def solve(host: str = TARGET_HOST, port: int = TARGET_PORT) -> str:
+    """
+    Main solve function.
+    Returns the flag string on success, or raises an exception.
+    """
+    flag = ""
+
+    # ── Your exploit here ─────────────────────────────────────────────────
+
+    # TODO: Implement solution
+
+    # ─────────────────────────────────────────────────────────────────────
+
+    return flag
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Solve: {{NAME}} [{{CATEGORY}}]"
+    )
+    parser.add_argument("--host", default=TARGET_HOST)
+    parser.add_argument("--port", type=int, default=TARGET_PORT)
+    parser.add_argument("--debug", action="store_true")
+    args = parser.parse_args()
+
+    try:
+        flag = solve(host=args.host, port=args.port)
+        if flag:
+            print(f"[+] Flag: {flag}")
+            return 0
+        else:
+            print("[-] No flag obtained.", file=sys.stderr)
+            return 1
+    except KeyboardInterrupt:
+        print("\n[!] Aborted by user", file=sys.stderr)
+        return 130
+    except Exception as e:
+        print(f"[!] Error: {e}", file=sys.stderr)
+        if args.debug:
+            raise
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
