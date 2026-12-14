@@ -287,22 +287,36 @@ def _validate_non_negative_int(value: Any, field_name: str) -> int:
     return value
 
 
-def _validate_text_field(value: Any, field_name: str, max_bytes: int, *, allow_none: bool = False) -> str:
+def _validate_text_field_len(
+    value: Any,
+    field_name: str,
+    max_bytes: int,
+    *,
+    allow_none: bool = False,
+) -> Tuple[str, int]:
     if value is None:
         if allow_none:
-            return ""
+            return "", 0
         raise CacheValidationError(f"{field_name} must be a string, got None")
     if not isinstance(value, str):
         raise CacheValidationError(f"{field_name} must be a string, got {type(value).__name__}")
-    try:
-        encoded_len = len(value.encode("utf-8"))
-    except UnicodeEncodeError as exc:
-        raise CacheValidationError(f"{field_name} contains invalid Unicode.") from exc
+    if value.isascii():
+        encoded_len = len(value)
+    else:
+        try:
+            encoded_len = len(value.encode("utf-8"))
+        except UnicodeEncodeError as exc:
+            raise CacheValidationError(f"{field_name} contains invalid Unicode.") from exc
     if encoded_len > max_bytes:
         raise CacheResourceLimitError(
             f"Challenge field '{field_name}' exceeds limit ({encoded_len} > {max_bytes} bytes)."
         )
-    return value
+    return value, encoded_len
+
+
+def _validate_text_field(value: Any, field_name: str, max_bytes: int, *, allow_none: bool = False) -> str:
+    text, _ = _validate_text_field_len(value, field_name, max_bytes, allow_none=allow_none)
+    return text
 
 
 class OfflineCache:
@@ -406,12 +420,7 @@ class OfflineCache:
 
             self._conn = conn
             if self.expected_origin:
-                meta = self.get_metadata()
-                if meta.event_origin and meta.event_origin != self.expected_origin:
-                    raise CacheIdentityMismatchError(
-                        f"Offline cache belongs to event '{meta.event_origin}', "
-                        f"not active event '{self.expected_origin}'."
-                    )
+                self._verify_origin_in_snapshot(self._read_meta_dict(conn))
 
             logger.debug("Offline cache opened (%s): %s", "ro" if self.read_only else "rw", self.db_path)
         except Exception as exc:
@@ -549,11 +558,13 @@ class OfflineCache:
                     f"Synchronization exceeds maximum challenge limit ({self.limits.max_challenges_per_sync})."
                 )
 
-            name = _validate_text_field(ch.get("name", ""), "name", self.limits.max_name_bytes)
-            category = _validate_text_field(ch.get("category", ""), "category", self.limits.max_category_bytes)
+            name, name_bytes = _validate_text_field_len(ch.get("name", ""), "name", self.limits.max_name_bytes)
+            category, cat_bytes = _validate_text_field_len(
+                ch.get("category", ""), "category", self.limits.max_category_bytes
+            )
             raw_value = ch.get("value", 0)
             value = _validate_non_negative_int(0 if raw_value is None else raw_value, "value")
-            description = _validate_text_field(
+            description, desc_bytes = _validate_text_field_len(
                 ch.get("description"),
                 "description",
                 self.limits.max_description_bytes,
@@ -569,17 +580,20 @@ class OfflineCache:
                 raise CacheResourceLimitError(
                     f"Challenge #{cid} exceeds attachment count limit ({self.limits.max_files_per_challenge})."
                 )
-            files_list: List[str] = []
-            for entry in raw_files:
-                files_list.append(
-                    _validate_text_field(entry, "files[]", self.limits.max_file_entry_bytes)
-                )
-            files_json = json.dumps(files_list, ensure_ascii=True)
-            files_json_bytes = len(files_json.encode("utf-8"))
-            if files_json_bytes > self.limits.max_files_json_bytes:
-                raise CacheResourceLimitError(
-                    f"Challenge #{cid} serialized files_json exceeds {self.limits.max_files_json_bytes} bytes."
-                )
+            if not raw_files:
+                files_json = "[]"
+                files_json_bytes = 2
+            else:
+                files_list: List[str] = []
+                for entry in raw_files:
+                    entry_str, _ = _validate_text_field_len(entry, "files[]", self.limits.max_file_entry_bytes)
+                    files_list.append(entry_str)
+                files_json = json.dumps(files_list, ensure_ascii=True)
+                files_json_bytes = len(files_json)
+                if files_json_bytes > self.limits.max_files_json_bytes:
+                    raise CacheResourceLimitError(
+                        f"Challenge #{cid} serialized files_json exceeds {self.limits.max_files_json_bytes} bytes."
+                    )
 
             solved_raw = ch.get("solved_by_me", False)
             if not isinstance(solved_raw, bool):
@@ -587,13 +601,7 @@ class OfflineCache:
                     f"Challenge #{cid} 'solved_by_me' must be a boolean, got {solved_raw!r}"
                 )
 
-            aggregate_bytes += (
-                len(name.encode("utf-8"))
-                + len(category.encode("utf-8"))
-                + len(description.encode("utf-8"))
-                + files_json_bytes
-                + 64
-            )
+            aggregate_bytes += name_bytes + cat_bytes + desc_bytes + files_json_bytes + 64
             if aggregate_bytes > self.limits.max_sync_aggregate_bytes:
                 raise CacheResourceLimitError(
                     f"Synchronization payload exceeds aggregate byte limit ({self.limits.max_sync_aggregate_bytes} bytes)."
@@ -786,32 +794,40 @@ class OfflineCache:
                 except sqlite3.Error:
                     pass
 
+    def _build_metadata(
+        self,
+        conn: sqlite3.Connection,
+        meta: Dict[str, str],
+        *,
+        row_count: Optional[int] = None,
+    ) -> CacheMetadata:
+        is_legacy = not bool(meta)
+        resolved_count = row_count if row_count is not None else self.count()
+        last_sync = meta.get("last_sync_at") or self.get_last_sync_time()
+        parsed_sync = _parse_iso_timestamp(last_sync)
+        is_stale = True
+        if parsed_sync is not None:
+            age = (datetime.now(timezone.utc) - parsed_sync).total_seconds()
+            is_stale = age > self.limits.stale_after_seconds
+
+        return CacheMetadata(
+            event_origin=meta.get("event_origin"),
+            event_name=meta.get("event_name"),
+            last_sync_at=last_sync,
+            snapshot_mode=meta.get("snapshot_mode", "legacy" if is_legacy else "upsert"),
+            team_state=meta.get("team_state", "legacy" if is_legacy else "unavailable"),
+            team_synced_at=meta.get("team_synced_at"),
+            is_legacy=is_legacy,
+            is_stale=is_stale,
+            row_count=resolved_count,
+        )
+
     def get_metadata(self) -> CacheMetadata:
         """Return cache provenance, freshness, team-solve availability, and row count."""
         conn = self._require_open()
         with self._read_transaction(conn):
             meta = self._read_meta_dict(conn)
-            is_legacy = not bool(meta)
-
-            row_count = self.count()
-            last_sync = meta.get("last_sync_at") or self.get_last_sync_time()
-            parsed_sync = _parse_iso_timestamp(last_sync)
-            is_stale = True
-            if parsed_sync is not None:
-                age = (datetime.now(timezone.utc) - parsed_sync).total_seconds()
-                is_stale = age > self.limits.stale_after_seconds
-
-            return CacheMetadata(
-                event_origin=meta.get("event_origin"),
-                event_name=meta.get("event_name"),
-                last_sync_at=last_sync,
-                snapshot_mode=meta.get("snapshot_mode", "legacy" if is_legacy else "upsert"),
-                team_state=meta.get("team_state", "legacy" if is_legacy else "unavailable"),
-                team_synced_at=meta.get("team_synced_at"),
-                is_legacy=is_legacy,
-                is_stale=is_stale,
-                row_count=row_count,
-            )
+            return self._build_metadata(conn, meta)
 
     def _verify_origin_in_snapshot(self, meta: Dict[str, str]) -> None:
         """Verify stored snapshot `event_origin` matches `expected_origin` (accepting legacy caches)."""
@@ -828,17 +844,14 @@ class OfflineCache:
         """Read validated challenges and matching cache metadata within one SQLite snapshot."""
         conn = self._require_open()
         with self._read_transaction(conn):
-            challenges = self.get_challenges(category)
-            cache_meta = self.get_metadata()
-            if (
-                self.expected_origin
-                and cache_meta.event_origin
-                and cache_meta.event_origin != self.expected_origin
-            ):
-                raise CacheIdentityMismatchError(
-                    f"Offline cache belongs to event '{cache_meta.event_origin}', "
-                    f"not active event '{self.expected_origin}'."
-                )
+            meta = self._read_meta_dict(conn)
+            self._verify_origin_in_snapshot(meta)
+            challenges = self._get_challenges_in_snapshot(conn, meta, category)
+            cache_meta = self._build_metadata(
+                conn,
+                meta,
+                row_count=len(challenges) if category is None else None,
+            )
             return challenges, cache_meta
 
     def get_challenges(
@@ -851,133 +864,161 @@ class OfflineCache:
         with self._read_transaction(conn):
             meta = self._read_meta_dict(conn)
             self._verify_origin_in_snapshot(meta)
-            team_state = meta.get("team_state", "legacy" if not meta else "unavailable")
-            team_unknown = team_state == "unavailable"
+            return self._get_challenges_in_snapshot(conn, meta, category)
 
-            step_interval = min(1000, self.limits.max_query_steps)
-            steps_executed = [0]
+    def _get_challenges_in_snapshot(
+        self,
+        conn: sqlite3.Connection,
+        meta: Dict[str, str],
+        category: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        team_state = meta.get("team_state", "legacy" if not meta else "unavailable")
+        team_unknown = team_state == "unavailable"
 
-            def _progress() -> int:
-                steps_executed[0] += step_interval
-                return 1 if steps_executed[0] >= self.limits.max_query_steps else 0
+        step_interval = min(1000, self.limits.max_query_steps)
+        steps_executed = [0]
 
-            cursor: Optional[sqlite3.Cursor] = None
-            conn.set_progress_handler(_progress, step_interval)
-            try:
-                limit_plus_one = self.limits.max_result_rows + 1
-                if category:
-                    cursor = conn.execute(
-                        "SELECT id, name, category, value, description, files_json, "
-                        "solved_by_me, solved_by_team, synced_at "
-                        "FROM challenges WHERE LOWER(category) = LOWER(?) LIMIT ?;",
-                        (category, limit_plus_one),
+        def _progress() -> int:
+            steps_executed[0] += step_interval
+            return 1 if steps_executed[0] >= self.limits.max_query_steps else 0
+
+        cursor: Optional[sqlite3.Cursor] = None
+        conn.set_progress_handler(_progress, step_interval)
+        try:
+            cursor = conn.cursor()
+            cursor.row_factory = None
+            limit_plus_one = self.limits.max_result_rows + 1
+            if category:
+                cursor.execute(
+                    "SELECT id, name, category, value, description, files_json, "
+                    "solved_by_me, solved_by_team, synced_at "
+                    "FROM challenges WHERE LOWER(category) = LOWER(?) LIMIT ?;",
+                    (category, limit_plus_one),
+                )
+            else:
+                cursor.execute(
+                    "SELECT id, name, category, value, description, files_json, "
+                    "solved_by_me, solved_by_team, synced_at "
+                    "FROM challenges ORDER BY category, value LIMIT ?;",
+                    (limit_plus_one,),
+                )
+
+            result: List[Dict[str, Any]] = []
+            total_bytes = 0
+            last_valid_synced_at: Optional[str] = None
+            max_rows = self.limits.max_result_rows
+            max_name_bytes = self.limits.max_name_bytes
+            max_category_bytes = self.limits.max_category_bytes
+            max_description_bytes = self.limits.max_description_bytes
+            max_files_json_bytes = self.limits.max_files_json_bytes
+            max_files_per_challenge = self.limits.max_files_per_challenge
+            max_file_entry_bytes = self.limits.max_file_entry_bytes
+            max_result_bytes = self.limits.max_result_bytes
+
+            for (
+                cid_raw,
+                name_raw,
+                cat_raw,
+                val_raw,
+                desc_raw,
+                files_json_raw,
+                sbm_raw,
+                sbt_raw,
+                synced_at,
+            ) in cursor:
+                if len(result) >= max_rows:
+                    raise CacheResourceLimitError(
+                        f"Cached query exceeded maximum result row limit ({max_rows})."
                     )
+
+                cid = _validate_positive_int(cid_raw, "challenges.id")
+                name, name_bytes = _validate_text_field_len(name_raw, "challenges.name", max_name_bytes)
+                cat, cat_bytes = _validate_text_field_len(cat_raw, "challenges.category", max_category_bytes)
+                val = _validate_non_negative_int(val_raw, "challenges.value")
+                desc, desc_bytes = _validate_text_field_len(
+                    desc_raw,
+                    "challenges.description",
+                    max_description_bytes,
+                    allow_none=True,
+                )
+
+                if not isinstance(files_json_raw, str):
+                    raise CacheValidationError(f"Challenge #{cid} has non-text files_json.")
+                if files_json_raw == "[]":
+                    files_json_bytes = 2
+                    files_parsed: List[Any] = []
                 else:
-                    cursor = conn.execute(
-                        "SELECT id, name, category, value, description, files_json, "
-                        "solved_by_me, solved_by_team, synced_at "
-                        "FROM challenges ORDER BY category, value LIMIT ?;",
-                        (limit_plus_one,),
-                    )
-
-                result: List[Dict[str, Any]] = []
-                total_bytes = 0
-
-                for row in cursor:
-                    if len(result) >= self.limits.max_result_rows:
+                    if files_json_raw.isascii():
+                        files_json_bytes = len(files_json_raw)
+                    else:
+                        try:
+                            files_json_bytes = len(files_json_raw.encode("utf-8"))
+                        except UnicodeEncodeError as exc:
+                            raise CacheValidationError(
+                                f"Challenge #{cid} files_json contains invalid Unicode."
+                            ) from exc
+                    if files_json_bytes > max_files_json_bytes:
                         raise CacheResourceLimitError(
-                            f"Cached query exceeded maximum result row limit ({self.limits.max_result_rows})."
-                        )
-
-                    cid = _validate_positive_int(row["id"], "challenges.id")
-                    name = _validate_text_field(row["name"], "challenges.name", self.limits.max_name_bytes)
-                    cat = _validate_text_field(row["category"], "challenges.category", self.limits.max_category_bytes)
-                    val = _validate_non_negative_int(row["value"], "challenges.value")
-                    desc = _validate_text_field(
-                        row["description"],
-                        "challenges.description",
-                        self.limits.max_description_bytes,
-                        allow_none=True,
-                    )
-
-                    files_json_raw = row["files_json"]
-                    if not isinstance(files_json_raw, str):
-                        raise CacheValidationError(f"Challenge #{cid} has non-text files_json.")
-                    try:
-                        files_json_bytes = len(files_json_raw.encode("utf-8"))
-                    except UnicodeEncodeError as exc:
-                        raise CacheValidationError(
-                            f"Challenge #{cid} files_json contains invalid Unicode."
-                        ) from exc
-                    if files_json_bytes > self.limits.max_files_json_bytes:
-                        raise CacheResourceLimitError(
-                            f"Challenge #{cid} stored files_json exceeds limit ({self.limits.max_files_json_bytes} bytes)."
+                            f"Challenge #{cid} stored files_json exceeds limit ({max_files_json_bytes} bytes)."
                         )
                     try:
                         files_parsed = json.loads(files_json_raw)
                     except (json.JSONDecodeError, ValueError, RecursionError) as exc:
                         raise CacheValidationError(f"Challenge #{cid} has malformed files_json.") from exc
-                    if not isinstance(files_parsed, list) or len(files_parsed) > self.limits.max_files_per_challenge:
+                    if not isinstance(files_parsed, list) or len(files_parsed) > max_files_per_challenge:
                         raise CacheValidationError(f"Challenge #{cid} has invalid files list.")
                     for entry in files_parsed:
-                        _validate_text_field(entry, "challenges.files[]", self.limits.max_file_entry_bytes)
+                        _validate_text_field_len(entry, "challenges.files[]", max_file_entry_bytes)
 
-                    sbm_raw = row["solved_by_me"]
-                    sbt_raw = row["solved_by_team"]
-                    if sbm_raw not in (0, 1) or sbt_raw not in (0, 1):
-                        raise CacheValidationError(f"Challenge #{cid} has invalid solved flag state.")
+                if sbm_raw not in (0, 1) or sbt_raw not in (0, 1):
+                    raise CacheValidationError(f"Challenge #{cid} has invalid solved flag state.")
 
-                    synced_at = row["synced_at"]
+                if not (isinstance(synced_at, str) and synced_at == last_valid_synced_at):
                     if _parse_iso_timestamp(synced_at) is None:
                         raise CacheValidationError(f"Challenge #{cid} has invalid synced_at timestamp.")
+                    last_valid_synced_at = synced_at
 
-                    total_bytes += (
-                        len(name.encode("utf-8"))
-                        + len(cat.encode("utf-8"))
-                        + len(desc.encode("utf-8"))
-                        + files_json_bytes
-                        + 64
+                total_bytes += name_bytes + cat_bytes + desc_bytes + files_json_bytes + 64
+                if total_bytes > max_result_bytes:
+                    raise CacheResourceLimitError(
+                        f"Cached query output exceeds byte limit ({max_result_bytes} bytes)."
                     )
-                    if total_bytes > self.limits.max_result_bytes:
-                        raise CacheResourceLimitError(
-                            f"Cached query output exceeds byte limit ({self.limits.max_result_bytes} bytes)."
-                        )
 
-                    result.append(
-                        {
-                            "id": cid,
-                            "name": name,
-                            "category": cat,
-                            "value": val,
-                            "description": desc,
-                            "files": files_parsed,
-                            "solved_by_me": bool(sbm_raw),
-                            "solved_by_team": None if team_unknown else bool(sbt_raw),
-                            "_cached_at": synced_at,
-                        }
-                    )
-                return result
-            except sqlite3.OperationalError as exc:
-                if "interrupted" in str(exc).lower():
-                    raise CacheResourceLimitError("Offline cache query exceeded execution step limit.") from exc
-                if _is_locked_error(exc):
-                    raise CacheLockedError(f"Offline cache read locked: {exc}") from exc
-                if _is_corrupt_error(exc):
-                    raise CacheCorruptError(f"Offline cache database is corrupt: {exc}") from exc
-                raise
-            except sqlite3.DatabaseError as exc:
-                if _is_corrupt_error(exc):
-                    raise CacheCorruptError(f"Offline cache database is corrupt: {exc}") from exc
-                raise
+                result.append(
+                    {
+                        "id": cid,
+                        "name": name,
+                        "category": cat,
+                        "value": val,
+                        "description": desc,
+                        "files": files_parsed,
+                        "solved_by_me": bool(sbm_raw),
+                        "solved_by_team": None if team_unknown else bool(sbt_raw),
+                        "_cached_at": synced_at,
+                    }
+                )
+            return result
+        except sqlite3.OperationalError as exc:
+            if "interrupted" in str(exc).lower():
+                raise CacheResourceLimitError("Offline cache query exceeded execution step limit.") from exc
+            if _is_locked_error(exc):
+                raise CacheLockedError(f"Offline cache read locked: {exc}") from exc
+            if _is_corrupt_error(exc):
+                raise CacheCorruptError(f"Offline cache database is corrupt: {exc}") from exc
+            raise
+        except sqlite3.DatabaseError as exc:
+            if _is_corrupt_error(exc):
+                raise CacheCorruptError(f"Offline cache database is corrupt: {exc}") from exc
+            raise
+        finally:
+            try:
+                if cursor is not None:
+                    try:
+                        cursor.close()
+                    except sqlite3.Error:
+                        pass
             finally:
-                try:
-                    if cursor is not None:
-                        try:
-                            cursor.close()
-                        except sqlite3.Error:
-                            pass
-                finally:
-                    conn.set_progress_handler(None, 0)
+                conn.set_progress_handler(None, 0)
 
     def get_last_sync_time(self) -> Optional[str]:
         """Return the most recent synced_at timestamp stored in the cache."""

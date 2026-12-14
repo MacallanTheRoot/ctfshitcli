@@ -73,9 +73,15 @@ def build_download_policies(
 
 def compute_challenge_stats(challenges: Sequence[Dict[str, Any]]) -> Tuple[int, int, int]:
     """Return (solved_count, earned_points, total_points) for a sequence of challenge dicts."""
-    solved = sum(1 for c in challenges if c.get("solved_by_me") is True)
-    earned = sum((c.get("value") or 0) for c in challenges if c.get("solved_by_me") is True)
-    total = sum((c.get("value") or 0) for c in challenges)
+    solved = 0
+    earned = 0
+    total = 0
+    for ch in challenges:
+        pts = ch.get("value") or 0
+        total += pts
+        if ch.get("solved_by_me") is True:
+            solved += 1
+            earned += pts
     return solved, earned, total
 
 
@@ -103,25 +109,22 @@ def list_challenges_offline(
     cache_limits: Optional[CacheLimits] = None,
 ) -> OfflineChallengeListResult:
     """Inspect and read challenges from the local SQLite offline cache without network calls."""
-    from ctfshitcli.offline_cache import OfflineCache, inspect_cache
+    import os
+    import sqlite3
 
-    inspection = inspect_cache(workspace_root, limits=cache_limits, expected_origin=expected_origin)
-    if inspection.status == "missing":
+    from ctfshitcli.offline_cache import OfflineCache, get_cache_path
+
+    if not os.path.lexists(get_cache_path(workspace_root)):
         return OfflineChallengeListResult(status="missing", category=category)
-    if inspection.status == "empty":
-        return OfflineChallengeListResult(status="empty_snapshot", category=category)
-    if inspection.status != "ok":
-        return OfflineChallengeListResult(
-            status="error",
-            category=category,
-            error=inspection.error or f"Cache state: {inspection.status}",
-        )
 
     try:
         with OfflineCache(workspace_root, limits=cache_limits, read_only=True, expected_origin=expected_origin) as cache:
             challenges, cache_meta = cache.get_challenges_with_metadata(category)
-    except (OfflineCacheError, OSError) as exc:
+    except (OfflineCacheError, sqlite3.DatabaseError, OSError) as exc:
         return OfflineChallengeListResult(status="error", category=category, error=str(exc))
+
+    if cache_meta.row_count == 0:
+        return OfflineChallengeListResult(status="empty_snapshot", category=category)
 
     if not challenges:
         return OfflineChallengeListResult(
