@@ -9,10 +9,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
-from ctfshitcli.offline_cache import CacheMetadata
 from ctfshitcli.submission_outcomes import NormalizedSubmissionOutcome, SubmissionOutcome
+
+if TYPE_CHECKING:
+    from ctfshitcli.offline_cache import CacheMetadata
 
 __all__ = [
     "BulkPullResult",

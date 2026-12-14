@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-import asyncio
 import sys
 
 import click
 
 from ctfshitcli import cli_context
-from ctfshitcli.api_client import APIError
-from ctfshitcli.scoreboard_tracker import ScoreboardTracker, default_change_callback
+from ctfshitcli.exceptions import APIError
 from ctfshitcli.ui_renderer import (
     console,
     print_header,
@@ -39,6 +37,10 @@ def cmd_track(ctx, teams, limit):
       ctf track
       ctf track --teams "MyTeam" "Rivals" --limit 20
     """
+    import asyncio
+
+    from ctfshitcli.scoreboard_tracker import ScoreboardTracker, default_change_callback
+
     config = cli_context.load_config(ctx.obj)
 
     async def _run():

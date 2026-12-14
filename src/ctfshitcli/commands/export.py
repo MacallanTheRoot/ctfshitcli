@@ -9,7 +9,6 @@ import click
 
 from ctfshitcli.ui_renderer import console, render_error, render_info, render_warning
 from ctfshitcli.workspace_manager import find_workspace_root
-from ctfshitcli.writeup_exporter import export_writeups_detailed
 
 
 @click.group("export")
@@ -22,6 +21,8 @@ def cmd_export_group():
 @click.option("--out", "-o", default="writeups.md", help="Output Markdown file.")
 def cmd_export_writeups(out):
     """Export solved challenges to a Markdown writeup."""
+    from ctfshitcli.writeup_exporter import export_writeups_detailed
+
     root = find_workspace_root()
     if not root:
         render_error("No Workspace", "Run 'ctf init' first.")

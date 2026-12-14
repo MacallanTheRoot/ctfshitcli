@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import sqlite3
 from pathlib import Path
-from typing import Any, Callable, Optional, Set
+from typing import TYPE_CHECKING, Any, Callable, Optional, Set
 
-from ctfshitcli.api_client import CTFdAPIClient
 from ctfshitcli.exceptions import (
     APIError,
     AuthenticationError,
@@ -14,7 +12,10 @@ from ctfshitcli.exceptions import (
     OfflineCacheError,
 )
 from ctfshitcli.models import SyncOfflineResult
-from ctfshitcli.offline_cache import CacheLimits, OfflineCache, canonical_event_origin
+
+if TYPE_CHECKING:
+    from ctfshitcli.api_client import CTFdAPIClient
+    from ctfshitcli.offline_cache import CacheLimits
 
 
 def parse_team_solve_ids(team_info: Any) -> Optional[Set[int]]:
@@ -49,6 +50,10 @@ async def sync_offline_cache(
     and ``asyncio.CancelledError``. Non-authentication ``APIError`` on the optional
     team-solves endpoint is recorded as a warning and does not abort publication.
     """
+    import sqlite3
+
+    from ctfshitcli.offline_cache import OfflineCache, canonical_event_origin
+
     expected_origin = canonical_event_origin(ctf_url)
     api_base_url = getattr(api, "base_url", None)
     if isinstance(api_base_url, str) and api_base_url.strip():

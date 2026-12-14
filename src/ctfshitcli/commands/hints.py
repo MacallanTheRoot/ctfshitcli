@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-import asyncio
 import sys
 
 import click
 
 from ctfshitcli import cli_context
-from ctfshitcli.hint_manager import HintManager
 from ctfshitcli.ui_renderer import render_error
 from ctfshitcli.workspace_manager import detect_challenge_context
 
@@ -24,6 +22,10 @@ def cmd_hint_group():
 @click.pass_context
 def cmd_hint_list(ctx, challenge_id):
     """List hints for a challenge."""
+    import asyncio
+
+    from ctfshitcli.hint_manager import HintManager
+
     config = cli_context.load_config(ctx.obj)
     cid = challenge_id
     if cid is None:
@@ -48,6 +50,10 @@ def cmd_hint_list(ctx, challenge_id):
 @click.pass_context
 def cmd_hint_unlock(ctx, hint_id, yes):
     """Unlock a specific hint."""
+    import asyncio
+
+    from ctfshitcli.hint_manager import HintManager
+
     config = cli_context.load_config(ctx.obj)
 
     async def _run():

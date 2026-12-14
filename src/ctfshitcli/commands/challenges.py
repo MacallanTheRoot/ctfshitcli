@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import sys
 from pathlib import Path
 from typing import Optional
@@ -104,6 +103,8 @@ def cmd_list(ctx, category, flat, no_cache, offline):
         sys.exit(0)
 
     config = cli_context.load_config(ctx.obj)
+
+    import asyncio
 
     async def _run() -> int:
         from rich.status import Status
@@ -239,6 +240,8 @@ def cmd_pull(
         raise click.UsageError(str(exc), ctx=ctx) from exc
 
     config = cli_context.load_config(ctx.obj)
+
+    import asyncio
 
     # ── BULK SYNC MODE ────────────────────────────────────────────────────────
     if pull_all:
@@ -436,6 +439,8 @@ def cmd_pull(
 @click.pass_context
 def cmd_categories(ctx):
     """List all challenge categories with solve statistics."""
+    import asyncio
+
     config = cli_context.load_config(ctx.obj)
 
     async def _run() -> int:

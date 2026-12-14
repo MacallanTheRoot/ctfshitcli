@@ -30,8 +30,6 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX platforms
     fcntl = None  # type: ignore[assignment]
 
-from yarl import URL
-
 _security_logger = logging.getLogger(__name__)
 
 REDACTED_PLACEHOLDER = "[REDACTED]"
@@ -1314,6 +1312,8 @@ def parse_http_origin(url: str, *, allow_userinfo: bool = False) -> HttpOrigin:
         raise ValueError(f"Invalid URL port: {port}")
 
     canon_host = _canonicalize_host(parsed.hostname)
+
+    from yarl import URL
 
     try:
         yarl_url = URL(raw)

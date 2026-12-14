@@ -2,21 +2,18 @@
 
 from __future__ import annotations
 
-import asyncio
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import click
 
 from ctfshitcli import cli_context
-from ctfshitcli.config_manager import (
-    ConfigManager,
-    WorkspaceConfigError,
-    load_from_env,
-    resolve_config,
-)
+from ctfshitcli.exceptions import WorkspaceConfigError
 from ctfshitcli.ui_renderer import render_error
+
+if TYPE_CHECKING:
+    from ctfshitcli.config_manager import ConfigManager
 
 
 @click.group("ai")
@@ -40,6 +37,10 @@ def cmd_ai_group():
 @click.pass_context
 def cmd_ai_analyze(ctx, dry_run, yes):
     """Analyze the current challenge directory with AI."""
+    import asyncio
+
+    from ctfshitcli.config_manager import load_from_env, resolve_config
+
     config: Optional[ConfigManager] = None
     if dry_run:
         env_path = (ctx.obj or {}).get("env")
