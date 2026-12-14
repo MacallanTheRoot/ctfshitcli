@@ -1190,6 +1190,9 @@ class _LazyScriptEntry(Mapping):
         yield "description"
         yield "content"
 
+    def __contains__(self, key: object) -> bool:
+        return key in ("description", "content")
+
     def __len__(self) -> int:
         return 2
 

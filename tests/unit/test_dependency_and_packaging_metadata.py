@@ -132,7 +132,11 @@ def test_all_src_third_party_imports_map_to_declared_runtime_dependencies() -> N
         "yarl": "yarl",
     }
 
-    stdlib_names: FrozenSet[str] = getattr(sys, "stdlib_module_names", frozenset())
+    stdlib_names: FrozenSet[str] = getattr(
+        sys,
+        "stdlib_module_names",
+        frozenset({"fcntl", "msvcrt", "winreg"}),
+    )
     stdlib_dir = Path(os.__file__).resolve().parent
 
     def _is_stdlib(mod: str) -> bool:

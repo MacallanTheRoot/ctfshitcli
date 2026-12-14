@@ -61,6 +61,9 @@ def test_scripts_mapping_compatibility_view_preserves_order_and_lazy_content() -
     total_scripts = sum(len(cat_scripts) for cat_scripts in SCRIPTS.values())
     assert total_scripts == 25
     assert "base_converter" in SCRIPTS["Misc"]
+    assert "description" in SCRIPTS["Misc"]["base_converter"]
+    assert "content" in SCRIPTS["Misc"]["base_converter"]
+    assert "nonexistent" not in SCRIPTS["Misc"]["base_converter"]
     assert "Multi-base" in SCRIPTS["Misc"]["base_converter"]["description"]
     assert "base64" in SCRIPTS["Misc"]["base_converter"]["content"]
     assert "ret2libc" in SCRIPTS["Pwn"]

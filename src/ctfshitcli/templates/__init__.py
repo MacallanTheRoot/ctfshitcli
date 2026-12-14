@@ -8,6 +8,7 @@ workspace scaffolding templates and utility analysis script templates via
 from __future__ import annotations
 
 import importlib.resources as importlib_resources
+import re
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Dict, Mapping, Optional, Tuple
@@ -251,14 +252,13 @@ def render_workspace_template(
     key: str,
     replacements: Optional[Mapping[str, str]] = None,
 ) -> str:
-    """Load and deterministically render a benign workspace template."""
+    """Load and deterministically render a benign workspace template in a single pass."""
     content = load_workspace_template(key)
     if not replacements:
         return content
-    rendered = content
-    for token, value in replacements.items():
-        rendered = rendered.replace(f"{{{{{token}}}}}", str(value))
-    return rendered
+    token_map = {f"{{{{{token}}}}}": str(value) for token, value in replacements.items()}
+    pattern = re.compile("|".join(re.escape(k) for k in sorted(token_map, key=len, reverse=True)))
+    return pattern.sub(lambda match: token_map[match.group(0)], content)
 
 
 def get_benign_script_spec(script_name: str) -> Optional[TemplateSpec]:

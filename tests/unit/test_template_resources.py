@@ -70,9 +70,12 @@ def test_workspace_templates_lookup_utf8_and_rendering(
     ast.parse(solve_web, filename="solve_web.py")
     assert "session.verify = True" in solve_web
 
-    # Literal braces / $ in replacement values must not break rendering
-    rendered = render_workspace_template("readme", {"TITLE": "Test {braces} $var", "CATEGORY_UPPER": "MISC"})
-    assert "# Test {braces} $var" in rendered
+    # Literal braces / $ / registered-token names in replacement values must not be re-processed
+    rendered = render_workspace_template(
+        "readme",
+        {"TITLE": "Test {braces} $var {{CATEGORY_UPPER}}", "CATEGORY_UPPER": "MISC"},
+    )
+    assert "# Test {braces} $var {{CATEGORY_UPPER}}" in rendered
 
 
 @pytest.mark.unit
