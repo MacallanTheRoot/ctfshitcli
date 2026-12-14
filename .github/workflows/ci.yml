@@ -160,7 +160,7 @@ jobs:
       - name: Install build and metadata tools
         run: |
           python -m pip install --upgrade pip
-          python -m pip install "build>=1.2.0" "twine>=5.0.0"
+          python -m pip install "build>=1.2.0" "twine>=6.1.0"
 
       - name: Build sdist and wheel
         run: |
@@ -176,10 +176,18 @@ jobs:
           assert len(wheels) == 1, f"Expected 1 wheel, got {wheels}"
           with zipfile.ZipFile(wheels[0]) as zf:
               names = zf.namelist()
+              metadata_files = [n for n in names if n.endswith(".dist-info/METADATA")]
+              assert len(metadata_files) == 1, f"Expected 1 METADATA entry, got {metadata_files}"
+              metadata_text = zf.read(metadata_files[0]).decode("utf-8")
           forbidden = ("tests/", "scripts/", "quality/", ".github/", "src/", "main.py")
           leaked = [n for n in names if n.startswith(forbidden)]
           assert not leaked, f"Forbidden paths in wheel: {leaked}"
           assert "ctfshitcli/__init__.py" in names and "ctfshitcli/cli.py" in names
+          assert "ctfshitcli/templates/__init__.py" in names
+          assert "ctfshitcli/templates/workspace/readme.md.tmpl" in names
+          assert "ctfshitcli/templates/scripts/base_converter.py.tmpl" in names
+          assert any(n.endswith(".dist-info/licenses/LICENSE") for n in names), "Missing LICENSE in dist-info/licenses"
+          assert "License-Expression: MIT" in metadata_text, "Missing PEP 639 License-Expression: MIT"
           assert "csl_ctf_entry.py" in names
           print(f"Wheel OK: {len(names)} entries, 0 leaked dev/legacy paths")
           PY
@@ -203,5 +211,7 @@ jobs:
           cd ci-smoke
           /tmp/venv-wheel/bin/ctf add web/smoke-chal --id 1 --points 100
           /tmp/venv-wheel/bin/ctf script list > /dev/null
+          /tmp/venv-wheel/bin/ctf script generate base_converter > /dev/null
+          test -f base_converter.py
           /tmp/venv-sdist/bin/ctf --help > /dev/null
           /tmp/venv-sdist/bin/python -m ctfshitcli --help > /dev/null
