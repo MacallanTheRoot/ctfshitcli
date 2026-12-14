@@ -12,7 +12,7 @@ v2.0 Additions:
 """
 
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 from urllib.parse import urlsplit
 
 from rich.console import Console, Group
@@ -34,6 +34,175 @@ def _safe_markup_text(value: object, *, preserve_newlines: bool = False) -> str:
 
 # ─── Challenges ───────────────────────────────────────────────────────────────
 
+
+def _fast_plain_text(value: object) -> str:
+    """Convert an untrusted cell value to safe plain text without Rich markup parsing."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(value)
+    return strip_control_chars(str(value))
+
+
+def _fit_cell_text(text: str, width: int, justify: str, no_wrap: bool) -> Optional[str]:
+    """Fit single-line text to `width` using Rich cell width rules, or return None if wrapping needed."""
+    from rich.cells import cell_len, set_cell_size
+
+    clen = cell_len(text)
+    if clen > width:
+        if not no_wrap:
+            return None
+        if width <= 1:
+            return "…"[:width]
+        return set_cell_size(text, width - 1) + "…"
+    pad = width - clen
+    if pad == 0:
+        return text
+    if justify == "right":
+        return (" " * pad) + text
+    if justify == "center":
+        left = pad // 2
+        return (" " * left) + text + (" " * (pad - left))
+    return text + (" " * pad)
+
+
+class _FastChallengeTable:
+    """Direct Rich Segment renderable for fixed-width challenge tables with exact Table fallback."""
+
+    def __init__(
+        self,
+        title_markup: str,
+        columns: Sequence[Tuple[str, str, int, str, bool]],
+        rows: Sequence[Tuple[Tuple[str, Optional[str]], ...]],
+        *,
+        border_style: str = "bright_black",
+        header_style: str = "bold cyan",
+        min_width: Optional[int] = None,
+    ) -> None:
+        self.title_markup = title_markup
+        self.columns = tuple(columns)
+        self.rows = rows
+        self.border_style = border_style
+        self.header_style = header_style
+        self.min_width = min_width
+
+    def _build_fallback_table(self) -> Any:
+        from rich.table import Table
+
+        table = Table(
+            title=self.title_markup,
+            border_style=self.border_style,
+            header_style=self.header_style,
+            show_lines=False,
+            expand=False,
+            min_width=self.min_width,
+        )
+        for hdr, style, width, justify, no_wrap in self.columns:
+            table.add_column(hdr, style=style, width=width, justify=justify, no_wrap=no_wrap)  # type: ignore[arg-type]
+        for row in self.rows:
+            cells: List[str] = []
+            for text, override in row:
+                escaped = escape(text)
+                if override is not None:
+                    cells.append(f"[{override}]{escaped}[/{override}]")
+                else:
+                    cells.append(escaped)
+            table.add_row(*cells)
+        return table
+
+    def __rich_console__(self, target_console: Console, options: Any):
+        from rich.cells import cell_len
+        from rich.segment import Segment
+
+        widths = [c[2] for c in self.columns]
+        total_width = sum(w + 2 for w in widths) + len(widths) + 1
+        if (
+            not self.rows
+            or options.max_width < total_width
+            or (self.min_width is not None and total_width < self.min_width)
+        ):
+            yield from target_console.render(self._build_fallback_table(), options)
+            return
+
+        col_meta = [(c[2], c[3], c[4]) for c in self.columns]
+        formatted_rows: List[List[Tuple[str, int, int, Optional[str]]]] = []
+        for row in self.rows:
+            frow: List[Tuple[str, int, int, Optional[str]]] = []
+            for (raw_text, override), (col_w, justify, no_wrap) in zip(row, col_meta):
+                if "\n" in raw_text or "\r" in raw_text:
+                    yield from target_console.render(self._build_fallback_table(), options)
+                    return
+                if override is not None and justify == "left":
+                    clen = cell_len(raw_text)
+                    if clen > col_w:
+                        yield from target_console.render(self._build_fallback_table(), options)
+                        return
+                    frow.append((raw_text, 0, col_w - clen, override))
+                else:
+                    fitted = _fit_cell_text(raw_text, col_w, justify, no_wrap)
+                    if fitted is None:
+                        yield from target_console.render(self._build_fallback_table(), options)
+                        return
+                    frow.append((fitted, 0, 0, override))
+            formatted_rows.append(frow)
+
+        nl = Segment.line()
+        bstyle = target_console.get_style(self.border_style)
+        title_text = target_console.render_str(self.title_markup, style="table.title", justify="center")
+        title_opts = options.update_width(total_width)
+        for line in target_console.render_lines(title_text, title_opts, pad=True):
+            yield from line
+            yield nl
+
+        yield Segment("┏" + "┳".join("━" * (w + 2) for w in widths) + "┓", bstyle)
+        yield nl
+
+        hstyle = target_console.get_style("table.header") + target_console.get_style(self.header_style)
+        bar_heavy = Segment("┃", bstyle)
+        sp_h = Segment(" ", hstyle)
+        yield bar_heavy
+        for hdr, _style, col_w, justify, _no_wrap in self.columns:
+            fitted_hdr = _fit_cell_text(hdr, col_w, justify, True)
+            if fitted_hdr is None:
+                fitted_hdr = hdr[:col_w]
+            yield sp_h
+            yield Segment(fitted_hdr, hstyle)
+            yield sp_h
+            yield bar_heavy
+        yield nl
+
+        yield Segment("┡" + "╇".join("━" * (w + 2) for w in widths) + "┩", bstyle)
+        yield nl
+
+        base_cell = target_console.get_style("table.cell")
+        col_styles = [base_cell + target_console.get_style(c[1]) for c in self.columns]
+        sp_cols = [Segment(" ", st) for st in col_styles]
+        override_cache: Dict[Tuple[int, str], Any] = {}
+        bar = Segment("│", bstyle)
+
+        for frow in formatted_rows:
+            yield bar
+            for idx, (text_seg, _pad_l, pad_r, override) in enumerate(frow):
+                cstyle = col_styles[idx]
+                sp_c = sp_cols[idx]
+                yield sp_c
+                if override is not None:
+                    key = (idx, override)
+                    ostyle = override_cache.get(key)
+                    if ostyle is None:
+                        ostyle = cstyle + target_console.get_style(override)
+                        override_cache[key] = ostyle
+                    yield Segment(text_seg, ostyle)
+                    if pad_r:
+                        yield Segment(" " * pad_r, cstyle)
+                else:
+                    yield Segment(text_seg, cstyle)
+                yield sp_c
+                yield bar
+            yield nl
+
+        yield Segment("└" + "┴".join("─" * (w + 2) for w in widths) + "┘", bstyle)
+        yield nl
+
+
 def render_challenges_table(
     challenges: List[Dict[str, Any]],
     show_files: bool = True,
@@ -45,47 +214,49 @@ def render_challenges_table(
         challenges: List of challenge dicts from CTFd API.
         show_files: Whether to show file count column.
     """
-    from rich.table import Table
-
-    table = Table(
-        title="[bold cyan]⚑ Available Challenges[/bold cyan]",
-        border_style="bright_black",
-        header_style="bold cyan",
-        show_lines=False,
-        expand=False,
-    )
-
-    table.add_column("#",         style="dim cyan",     width=5,  justify="right")
-    table.add_column("Name",      style="bold white",   width=28, no_wrap=True)
-    table.add_column("Category",  style="magenta",      width=14)
-    table.add_column("Pts",       style="yellow",       width=6,  justify="right")
-    table.add_column("Status",    style="white",        width=14)
+    columns: List[Tuple[str, str, int, str, bool]] = [
+        ("#", "dim cyan", 5, "right", False),
+        ("Name", "bold white", 28, "left", True),
+        ("Category", "magenta", 14, "left", False),
+        ("Pts", "yellow", 6, "right", False),
+        ("Status", "white", 14, "left", False),
+    ]
     if show_files:
-        table.add_column("Files", style="bright_black", width=6,  justify="center")
+        columns.append(("Files", "bright_black", 6, "center", False))
 
+    rows: List[Tuple[Tuple[str, Optional[str]], ...]] = []
     for ch in challenges:
-        ch_id = _safe_markup_text(ch.get("id", "?"))
-        name = _safe_markup_text(ch.get("name", "Unknown"))
-        category = _safe_markup_text(ch.get("category") or "—")
-        points = _safe_markup_text(ch.get("value", 0) if ch.get("value") is not None else 0)
+        ch_id = _fast_plain_text(ch.get("id", "?"))
+        name = _fast_plain_text(ch.get("name", "Unknown"))
+        category = _fast_plain_text(ch.get("category") or "—")
+        raw_val = ch.get("value", 0)
+        points = _fast_plain_text(raw_val if raw_val is not None else 0)
         row_solved = ch.get("solved_by_me") is True
         row_team_solved = ch.get("solved_by_team") is True
 
         if row_solved:
-            status = "[bold green]✔ Siz Çözdünüz[/bold green]"
+            status_cell: Tuple[str, Optional[str]] = ("✔ Siz Çözdünüz", "bold green")
         elif row_team_solved:
-            status = "[bold blue]✔ Takım Çözdü[/bold blue]"
+            status_cell = ("✔ Takım Çözdü", "bold blue")
         else:
-            status = "[red]○ Çözülmedi[/red]"
+            status_cell = ("○ Çözülmedi", "red")
 
         if show_files:
             files_list = ch.get("files") or []
             file_count = str(len(files_list)) if files_list else "—"
-            table.add_row(ch_id, name, category, points, status, file_count)
+            rows.append(((ch_id, None), (name, None), (category, None), (points, None), status_cell, (file_count, None)))
         else:
-            table.add_row(ch_id, name, category, points, status)
+            rows.append(((ch_id, None), (name, None), (category, None), (points, None), status_cell))
 
-    console.print(table)
+    console.print(
+        _FastChallengeTable(
+            "[bold cyan]⚑ Available Challenges[/bold cyan]",
+            columns,
+            rows,
+            border_style="bright_black",
+            header_style="bold cyan",
+        )
+    )
 
 
 def render_challenges_by_category(
@@ -103,28 +274,25 @@ def render_challenges_by_category(
 
     from collections import defaultdict
 
-    from rich.table import Table
-
     groups: Dict[str, list] = defaultdict(list)
+    total_solved = 0
+    total_team_solved = 0
     for ch in challenges:
         cat = ch.get("category", "Uncategorized")
         groups[cat].append(ch)
+        if ch.get("solved_by_me") is True:
+            total_solved += 1
+        elif ch.get("solved_by_team") is True:
+            total_team_solved += 1
 
-    # Category colour palette (cycles)
-    COLOURS = [
+    COLOURS = (
         "cyan", "magenta", "yellow", "green", "blue",
         "bright_cyan", "bright_magenta", "bright_yellow",
-    ]
-
-    total = len(challenges)
-    total_solved = sum(1 for c in challenges if c.get("solved_by_me") is True)
-    total_team_solved = sum(
-        1 for c in challenges if c.get("solved_by_me") is not True and c.get("solved_by_team") is True
     )
 
+    total = len(challenges)
     team_part = f" · [bold blue]{total_team_solved}[/bold blue] team" if total_team_solved else ""
 
-    # Header
     console.print()
     console.print(
         Panel(
@@ -141,51 +309,60 @@ def render_challenges_by_category(
 
     for idx, (category, chs) in enumerate(sorted(groups.items())):
         colour = COLOURS[idx % len(COLOURS)]
-        cat_solved = sum(1 for c in chs if c.get("solved_by_me") is True)
-        cat_total = len(chs)
-        cat_pts = sum((c.get("value") or 0) for c in chs)
-        solved_pts = sum((c.get("value") or 0) for c in chs if c.get("solved_by_me") is True)
-
-        cat_label    = _safe_markup_text(str(category).upper())
-        table = Table(
-            title=(
-                f"[bold {colour}]{cat_label}[/bold {colour}]  "
-                f"[dim]{cat_solved}/{cat_total} solved · "
-                f"{solved_pts}/{cat_pts} pts[/dim]"
-            ),
-            border_style="bright_black",
-            header_style=f"bold {colour}",
-            show_lines=False,
-            expand=False,
-            min_width=60,
-        )
-        table.add_column("ID",     style="dim",          width=5,  justify="right")
-        table.add_column("Name",   style="bold white",   width=30, no_wrap=True)
-        table.add_column("Pts",    style="yellow",       width=6,  justify="right")
-        table.add_column("Status", width=14)
-        table.add_column("Files",  style="bright_black", width=5,  justify="center")
+        cat_solved = 0
+        cat_pts = 0
+        solved_pts = 0
+        rows: List[Tuple[Tuple[str, Optional[str]], ...]] = []
 
         for ch in sorted(chs, key=lambda x: x.get("value") or 0):
+            raw_val = ch.get("value")
+            pts_val = raw_val or 0
+            cat_pts += pts_val
             row_solved = ch.get("solved_by_me") is True
             row_team_solved = ch.get("solved_by_team") is True
+            if row_solved:
+                cat_solved += 1
+                solved_pts += pts_val
+                status_cell: Tuple[str, Optional[str]] = ("✔ Siz Çözdünüz", "bold green")
+            elif row_team_solved:
+                status_cell = ("✔ Takım Çözdü", "bold blue")
+            else:
+                status_cell = ("○ Çözülmedi", "red")
+
             files_list = ch.get("files") or []
             file_cnt = len(files_list)
-
-            if row_solved:
-                status = "[bold green]✔ Siz Çözdünüz[/bold green]"
-            elif row_team_solved:
-                status = "[bold blue]✔ Takım Çözdü[/bold blue]"
-            else:
-                status = "[red]○ Çözülmedi[/red]"
-            table.add_row(
-                _safe_markup_text(ch.get("id", "?")),
-                _safe_markup_text(ch.get("name", "Unknown")),
-                _safe_markup_text(ch.get("value", 0) if ch.get("value") is not None else 0),
-                status,
-                str(file_cnt) if file_cnt else "—",
+            rows.append(
+                (
+                    (_fast_plain_text(ch.get("id", "?")), None),
+                    (_fast_plain_text(ch.get("name", "Unknown")), None),
+                    (_fast_plain_text(raw_val if raw_val is not None else 0), None),
+                    status_cell,
+                    (str(file_cnt) if file_cnt else "—", None),
+                )
             )
 
-        console.print(table)
+        cat_label = _safe_markup_text(str(category).upper())
+        columns: Tuple[Tuple[str, str, int, str, bool], ...] = (
+            ("ID", "dim", 5, "right", False),
+            ("Name", "bold white", 30, "left", True),
+            ("Pts", "yellow", 6, "right", False),
+            ("Status", "white", 14, "left", False),
+            ("Files", "bright_black", 5, "center", False),
+        )
+        console.print(
+            _FastChallengeTable(
+                (
+                    f"[bold {colour}]{cat_label}[/bold {colour}]  "
+                    f"[dim]{cat_solved}/{len(chs)} solved · "
+                    f"{solved_pts}/{cat_pts} pts[/dim]"
+                ),
+                columns,
+                rows,
+                border_style="bright_black",
+                header_style=f"bold {colour}",
+                min_width=60,
+            )
+        )
         console.print()
 
 
