@@ -274,3 +274,85 @@ def test_update_workspace_config_avoids_pydantic_import(tmp_path: Path) -> None:
     proc = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True, timeout=15)
     assert proc.returncode == 0, proc.stderr
     assert (cfg_path.stat().st_mode & 0o777) == 0o600
+
+
+@pytest.mark.unit
+def test_fast_table_falls_back_for_ascii_only_and_legacy_windows() -> None:
+    """_FastChallengeTable delegates to rich.table.Table for legacy_windows and ascii_only consoles."""
+    dataset = [
+        {
+            "id": 1,
+            "name": "Alpha",
+            "category": "web",
+            "value": 100,
+            "solved_by_me": True,
+            "solved_by_team": False,
+            "files": ["a.zip"],
+        },
+        {
+            "id": 2,
+            "name": "Beta",
+            "category": "crypto",
+            "value": 200,
+            "solved_by_me": False,
+            "solved_by_team": False,
+            "files": [],
+        },
+    ]
+    orig_console = ui_renderer.console
+    try:
+        # 1. legacy_windows=True (triggers options.legacy_windows and ASCII/legacy box substitution)
+        ref_legacy = Console(
+            file=io.StringIO(),
+            width=100,
+            highlight=False,
+            legacy_windows=True,
+            force_terminal=False,
+            safe_box=True,
+        )
+        fast_legacy_buf = io.StringIO()
+        ui_renderer.console = Console(
+            file=fast_legacy_buf,
+            width=100,
+            highlight=False,
+            legacy_windows=True,
+            force_terminal=False,
+            safe_box=True,
+        )
+        ref_legacy_out = _reference_flat_table(dataset, True, ref_legacy)
+        ui_renderer.render_challenges_table(dataset, show_files=True)
+        assert fast_legacy_buf.getvalue() == ref_legacy_out
+        assert "┏" not in fast_legacy_buf.getvalue()
+
+        # 2. options.ascii_only=True via encoding="ascii"
+        class _AsciiIO(io.StringIO):
+            @property
+            def encoding(self) -> str:  # type: ignore[override]
+                return "ascii"
+
+        ref_ascii_buf = _AsciiIO()
+        ref_ascii = Console(
+            file=ref_ascii_buf,
+            width=100,
+            highlight=False,
+            force_terminal=False,
+            safe_box=True,
+        )
+        fast_ascii_buf = _AsciiIO()
+        ui_renderer.console = Console(
+            file=fast_ascii_buf,
+            width=100,
+            highlight=False,
+            force_terminal=False,
+            safe_box=True,
+        )
+        assert ref_ascii.options.ascii_only is True
+        assert ui_renderer.console.options.ascii_only is True
+
+        ref_ascii_out = _reference_flat_table(dataset, True, ref_ascii)
+        ui_renderer.render_challenges_table(dataset, show_files=True)
+        assert fast_ascii_buf.getvalue() == ref_ascii_out
+        assert "┏" not in fast_ascii_buf.getvalue()
+        assert "+" in fast_ascii_buf.getvalue() or "-" in fast_ascii_buf.getvalue()
+    finally:
+        ui_renderer.console = orig_console

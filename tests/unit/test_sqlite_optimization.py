@@ -134,3 +134,20 @@ def test_utf8_byte_limits_surrogates_and_rollback_preserved(tmp_path: Path) -> N
     with OfflineCache(tmp_path, read_only=True) as ro:
         rows = ro.get_challenges()
         assert [r["id"] for r in rows] == [1]
+
+
+@pytest.mark.unit
+def test_empty_files_json_still_enforces_max_files_json_bytes(tmp_path: Path) -> None:
+    """Empty files=[] ('[]', 2 bytes) must still enforce CacheLimits.max_files_json_bytes on write and read."""
+    origin = canonical_event_origin("https://event.example")
+
+    with OfflineCache(tmp_path, limits=CacheLimits(max_files_json_bytes=1)) as strict_cache:
+        with pytest.raises(CacheResourceLimitError, match="files_json"):
+            strict_cache.replace_snapshot([_sample(1)], event_origin=origin)
+
+    with OfflineCache(tmp_path) as normal_cache:
+        normal_cache.replace_snapshot([_sample(1)], event_origin=origin)
+
+    with OfflineCache(tmp_path, limits=CacheLimits(max_files_json_bytes=1)) as strict_read_cache:
+        with pytest.raises(CacheResourceLimitError, match="files_json"):
+            strict_read_cache.get_challenges()

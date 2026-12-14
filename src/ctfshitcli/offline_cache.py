@@ -590,10 +590,10 @@ class OfflineCache:
                     files_list.append(entry_str)
                 files_json = json.dumps(files_list, ensure_ascii=True)
                 files_json_bytes = len(files_json)
-                if files_json_bytes > self.limits.max_files_json_bytes:
-                    raise CacheResourceLimitError(
-                        f"Challenge #{cid} serialized files_json exceeds {self.limits.max_files_json_bytes} bytes."
-                    )
+            if files_json_bytes > self.limits.max_files_json_bytes:
+                raise CacheResourceLimitError(
+                    f"Challenge #{cid} serialized files_json exceeds {self.limits.max_files_json_bytes} bytes."
+                )
 
             solved_raw = ch.get("solved_by_me", False)
             if not isinstance(solved_raw, bool):
@@ -946,6 +946,10 @@ class OfflineCache:
                     raise CacheValidationError(f"Challenge #{cid} has non-text files_json.")
                 if files_json_raw == "[]":
                     files_json_bytes = 2
+                    if files_json_bytes > max_files_json_bytes:
+                        raise CacheResourceLimitError(
+                            f"Challenge #{cid} stored files_json exceeds limit ({max_files_json_bytes} bytes)."
+                        )
                     files_parsed: List[Any] = []
                 else:
                     if files_json_raw.isascii():

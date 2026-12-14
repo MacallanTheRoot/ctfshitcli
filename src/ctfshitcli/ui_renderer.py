@@ -117,6 +117,8 @@ class _FastChallengeTable:
         if (
             not self.rows
             or options.max_width < total_width
+            or options.ascii_only
+            or options.legacy_windows
             or (self.min_width is not None and total_width < self.min_width)
         ):
             yield from target_console.render(self._build_fallback_table(), options)
