@@ -19,8 +19,11 @@ from ctfshitcli.services import (
     list_challenges_offline,
     list_challenges_online,
     lookup_submission_history,
+    parse_team_solve_ids,
+    persist_local_submission_result,
     pull_all_challenges,
     pull_single_challenge,
+    resolve_pull_challenge_id,
     submit_bulk_flags_workflow,
     submit_manual_flag,
     summarize_categories,
@@ -95,15 +98,24 @@ async def test_sync_offline_cache_success_optional_team_and_auth_failures(
                 ctf_name="Mock CTF",
             )
 
-    # 4. Event identity mismatch raises CacheIdentityMismatchError without overwriting DB
+    # 4. Event identity mismatch raises CacheIdentityMismatchError BEFORE any API call or DB write
+    fresh_ws = tmp_path / "ws_fresh_mismatch"
+    fresh_ws.mkdir()
+    before_reqs = len(mock_ctfd_server.requests)
     with pytest.raises(CacheIdentityMismatchError):
         async with CTFdAPIClient(mock_ctfd_server.base_url, "ctfd_synthetic_token") as api:
             await sync_offline_cache(
                 api,
-                workspace_root=ws,
+                workspace_root=fresh_ws,
                 ctf_url="https://other-event.example.com",
                 ctf_name="Other",
             )
+    assert len(mock_ctfd_server.requests) == before_reqs
+    assert not get_cache_path(fresh_ws).exists()
+
+    # 5. parse_team_solve_ids treats non-empty invalid list as None, empty list as set()
+    assert parse_team_solve_ids({"solves": []}) == set()
+    assert parse_team_solve_ids({"solves": [{"challenge_id": None}]}) is None
 
 
 @pytest.mark.integration
@@ -487,3 +499,101 @@ async def test_submit_bulk_flags_workflow_and_configuration_service(
     with pytest.raises(APIError):
         async with CTFdAPIClient("http://127.0.0.1:1", "ctfd_synthetic_token", timeout=1, max_retries=0) as bad_api:
             await list_challenges_online(bad_api)
+
+
+@pytest.mark.integration
+async def test_delta_regression_guards(
+    mock_ctfd_server: MockCTFdServer,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ws = _make_ws(tmp_path, mock_ctfd_server, "ws_delta")
+    chal_dir = add_challenge("web/delta", challenge_id=1, points=100, workspace_root=ws)["root"]
+
+    # 1. resolve_pull_challenge_id accepts positive decimal string IDs and rejects invalid ones
+    (chal_dir / ".challenge.json").write_text(json.dumps({"id": "42", "name": "StrID"}), encoding="utf-8")
+    assert resolve_pull_challenge_id(None, cwd=chal_dir) == (42, "StrID")
+    for bad_id in (True, "-1", "abc", 0):
+        (chal_dir / ".challenge.json").write_text(json.dumps({"id": bad_id, "name": "Bad"}), encoding="utf-8")
+        with pytest.raises(ValueError, match="Provide --id"):
+            resolve_pull_challenge_id(None, cwd=chal_dir)
+
+    # 2. pull_single_challenge honors budget.limits when download_limits is omitted and slices per-call failures
+    dl_limits, shared_budget, _ = build_download_policies(max_file_mb=1, max_total_mb=10)
+    mock_ctfd_server.challenge_overrides[50] = {
+        "id": 50,
+        "name": "ChunkedTooBig",
+        "files": ["/files/chunked_big.bin"],
+        "description": "",
+    }
+    mock_ctfd_server.queue_response(
+        "GET",
+        "/files/chunked_big.bin",
+        200,
+        chunks=[b"A" * (600 * 1024), b"B" * (600 * 1024)],
+    )
+    async with CTFdAPIClient(mock_ctfd_server.base_url, "ctfd_synthetic_token") as api:
+        res_big = await pull_single_challenge(
+            api,
+            challenge_id=50,
+            dest_dir=tmp_path / "out_big",
+            budget=shared_budget,
+        )
+    assert res_big.downloaded_files == ()
+    assert len(res_big.failed_files) == 1
+
+    # Reusing the same budget for a clean challenge should report 0 failed_files for this call
+    mock_ctfd_server.challenge_overrides[51] = {
+        "id": 51,
+        "name": "Clean",
+        "files": ["/files/clean.bin"],
+        "description": "",
+    }
+    mock_ctfd_server.queue_response("GET", "/files/clean.bin", 200, raw_body=b"OK")
+    async with CTFdAPIClient(mock_ctfd_server.base_url, "ctfd_synthetic_token") as api:
+        res_clean = await pull_single_challenge(
+            api,
+            challenge_id=51,
+            dest_dir=tmp_path / "out_clean",
+            budget=shared_budget,
+        )
+    assert len(res_clean.downloaded_files) == 1
+    assert res_clean.failed_files == ()
+    assert len(shared_budget.failed_files) == 1
+
+    # 3. persist_local_submission_result rejects TOCTOU challenge ID mismatch under lock
+    (chal_dir / ".challenge.json").write_text(
+        json.dumps({"id": 2, "name": "Other", "solved": False, "flag": None}),
+        encoding="utf-8",
+    )
+    from ctfshitcli.models import FlagSubmissionResult
+
+    fake_sub = FlagSubmissionResult(
+        challenge_id=1,
+        challenge_name="Delta",
+        flag="flag{x}",
+        success=True,
+        correct=True,
+        message="Correct",
+        outcome=SubmissionOutcome.CORRECT,
+        remote_response_received=True,
+    )
+    hist_ok, meta_ok, warns = persist_local_submission_result(
+        challenge_dir=chal_dir,
+        challenge_id=1,
+        flag="flag{x}",
+        submission=fake_sub,
+    )
+    assert hist_ok is False
+    assert meta_ok is False
+    assert len(warns) == 2
+    assert json.loads((chal_dir / ".challenge.json").read_text(encoding="utf-8"))["solved"] is False
+
+    # 4. update_workspace_setting surfaces post-write inspect_cache OSError as warning
+    monkeypatch.setattr(
+        "ctfshitcli.services.configuration.inspect_cache",
+        lambda *a, **kw: (_ for _ in ()).throw(OSError("cache unreadable")),
+    )
+    cfg_res = update_workspace_setting("url", "https://warn-only.example.com", workspace_root=ws)
+    assert cfg_res.canonical_key == "ctf_url"
+    assert any("Could not inspect offline cache" in w for w in cfg_res.warnings)

@@ -178,7 +178,7 @@ class FlagSubmissionResult:
 class HistoryLoadResult:
     """Explicit load outcome distinguishing missing, valid, and unreadable/oversized history."""
 
-    attempts: List[Dict[str, Any]]
+    attempts: List[Dict[str, Any]] = field(repr=False)
     status: str  # "ok" | "missing" | "error"
     error: Optional[str]
     path: Path
@@ -322,7 +322,7 @@ class SubmissionHistoryLookupResult:
 
     challenge_id: int
     status: str  # "ok" | "missing" | "error"
-    attempts: Tuple[Dict[str, Any], ...] = ()
+    attempts: Tuple[Dict[str, Any], ...] = field(default=(), repr=False)
     source_dir: Optional[Path] = None
     error: Optional[str] = None
 

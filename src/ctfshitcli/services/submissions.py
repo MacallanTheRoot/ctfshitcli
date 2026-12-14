@@ -95,6 +95,7 @@ def persist_local_submission_result(
         result=submission.outcome.value,
         message=submission.message or submission.error or "",
         source="submit",
+        expected_challenge_id=challenge_id,
     )
     submission.local_history_persisted = persisted_hist
     if not persisted_hist:
@@ -106,6 +107,7 @@ def persist_local_submission_result(
             if submission.outcome == SubmissionOutcome.CORRECT:
                 updated = workspace_manager.update_challenge_meta(
                     challenge_dir=challenge_dir,
+                    expected_challenge_id=challenge_id,
                     solved=True,
                     flag=flag,
                 )
@@ -113,6 +115,7 @@ def persist_local_submission_result(
                 # Never overwrite an existing verified flag on an unverified already_solved response.
                 updated = workspace_manager.update_challenge_meta(
                     challenge_dir=challenge_dir,
+                    expected_challenge_id=challenge_id,
                     solved=True,
                 )
             metadata_persisted = updated

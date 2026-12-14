@@ -148,3 +148,19 @@ def test_service_result_model_invariants() -> None:
 
     hist_res = models.HistoryLoadResult(attempts=[], status="missing", error=None, path=Path("attempts.json"))
     assert hist_res.status == "missing"
+
+    stored_flag = "flag{history_secret_flag_value}"
+    hist_with_flag = models.HistoryLoadResult(
+        attempts=[{"challenge_id": 1, "flag": stored_flag, "result": "correct"}],
+        status="ok",
+        error=None,
+        path=Path("attempts.json"),
+    )
+    assert stored_flag not in repr(hist_with_flag)
+
+    lookup_with_flag = models.SubmissionHistoryLookupResult(
+        challenge_id=1,
+        status="ok",
+        attempts=({"challenge_id": 1, "flag": stored_flag, "result": "correct"},),
+    )
+    assert stored_flag not in repr(lookup_with_flag)

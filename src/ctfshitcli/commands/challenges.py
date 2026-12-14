@@ -326,6 +326,8 @@ def cmd_pull(
                         on_warning=_on_warning,
                         on_error=_on_error,
                     )
+                    if progress_ctx is not None and task_id is not None:
+                        progress_ctx.update(task_id, description="[green]Done[/green]")  # type: ignore[arg-type]
                 except APIError as exc:
                     if status_ctx is not None:
                         status_ctx.__exit__(None, None, None)
@@ -334,8 +336,6 @@ def cmd_pull(
                     return 1
                 finally:
                     if progress_ctx is not None:
-                        if task_id is not None:
-                            progress_ctx.update(task_id, description="[green]Done[/green]")  # type: ignore[arg-type]
                         progress_ctx.__exit__(None, None, None)
                     if status_ctx is not None:
                         status_ctx.__exit__(None, None, None)

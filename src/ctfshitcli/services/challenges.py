@@ -201,6 +201,12 @@ def resolve_pull_challenge_id(
         raw_id = meta["id"]
         if not isinstance(raw_id, bool) and isinstance(raw_id, int) and raw_id > 0:
             return raw_id, str(meta.get("name", "?"))
+        if isinstance(raw_id, str):
+            stripped = raw_id.strip()
+            if stripped.isascii() and stripped.isdigit():
+                parsed_id = int(stripped)
+                if parsed_id > 0:
+                    return parsed_id, str(meta.get("name", "?"))
 
     raise ValueError("Provide --id, run inside a challenge directory, or use --all.")
 
@@ -223,9 +229,14 @@ async def pull_single_challenge(
     if isinstance(challenge_id, bool) or not isinstance(challenge_id, int) or challenge_id <= 0:
         raise ValueError(f"Challenge ID must be a positive integer, got {challenge_id!r}.")
 
-    active_limits = download_limits or DownloadLimits()
-    active_budget = budget or DownloadBudget(active_limits)
+    active_limits = (
+        download_limits
+        if download_limits is not None
+        else (budget.limits if budget is not None else DownloadLimits())
+    )
+    active_budget = budget if budget is not None else DownloadBudget(active_limits)
     active_archive_limits = archive_limits or ArchiveLimits()
+    initial_failed_count = len(active_budget.failed_files)
 
     try:
         downloaded = await file_downloader.download_challenge_files(
@@ -244,7 +255,7 @@ async def pull_single_challenge(
             challenge_id=challenge_id,
             dest_dir=dest_dir,
             downloaded_files=tuple(downloaded),
-            failed_files=tuple(active_budget.failed_files),
+            failed_files=tuple(active_budget.failed_files[initial_failed_count:]),
             auto_detected_name=auto_detected_name,
         )
     except ValueError as exc:
@@ -252,7 +263,7 @@ async def pull_single_challenge(
             challenge_id=challenge_id,
             dest_dir=dest_dir,
             downloaded_files=(),
-            failed_files=tuple(active_budget.failed_files),
+            failed_files=tuple(active_budget.failed_files[initial_failed_count:]),
             no_files_message=str(exc),
             auto_detected_name=auto_detected_name,
         )
@@ -283,8 +294,12 @@ async def pull_all_challenges(
     if not challenges:
         return BulkPullResult(total_challenges=0, scaffolded_count=0, challenges_with_files=0)
 
-    active_limits = download_limits or DownloadLimits()
-    shared_budget = budget or DownloadBudget(active_limits)
+    active_limits = (
+        download_limits
+        if download_limits is not None
+        else (budget.limits if budget is not None else DownloadLimits())
+    )
+    shared_budget = budget if budget is not None else DownloadBudget(active_limits)
     active_archive_limits = archive_limits or ArchiveLimits()
 
     scaffolded = 0

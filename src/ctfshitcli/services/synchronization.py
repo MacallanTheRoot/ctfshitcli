@@ -7,7 +7,12 @@ from pathlib import Path
 from typing import Any, Callable, Optional, Set
 
 from ctfshitcli.api_client import CTFdAPIClient
-from ctfshitcli.exceptions import APIError, AuthenticationError, OfflineCacheError
+from ctfshitcli.exceptions import (
+    APIError,
+    AuthenticationError,
+    CacheIdentityMismatchError,
+    OfflineCacheError,
+)
 from ctfshitcli.models import SyncOfflineResult
 from ctfshitcli.offline_cache import CacheLimits, OfflineCache, canonical_event_origin
 
@@ -16,12 +21,15 @@ def parse_team_solve_ids(team_info: Any) -> Optional[Set[int]]:
     """Extract valid positive integer challenge IDs from a CTFd team solves payload."""
     if not isinstance(team_info, dict) or not isinstance(team_info.get("solves"), list):
         return None
+    solves = team_info["solves"]
     parsed_ids: Set[int] = set()
-    for item in team_info["solves"]:
+    for item in solves:
         if isinstance(item, dict):
             cid = item.get("challenge_id")
             if isinstance(cid, int) and not isinstance(cid, bool) and cid > 0:
                 parsed_ids.add(cid)
+    if solves and not parsed_ids:
+        return None
     return parsed_ids
 
 
@@ -41,6 +49,15 @@ async def sync_offline_cache(
     and ``asyncio.CancelledError``. Non-authentication ``APIError`` on the optional
     team-solves endpoint is recorded as a warning and does not abort publication.
     """
+    expected_origin = canonical_event_origin(ctf_url)
+    api_base_url = getattr(api, "base_url", None)
+    if isinstance(api_base_url, str) and api_base_url.strip():
+        api_origin = canonical_event_origin(api_base_url)
+        if api_origin != expected_origin:
+            raise CacheIdentityMismatchError(
+                f"API client origin ({api_origin}) does not match sync ctf_url origin ({expected_origin})."
+            )
+
     challenges = await api.get_challenges()
 
     team_solves: Optional[Set[int]] = None
@@ -56,7 +73,6 @@ async def sync_offline_cache(
         if on_warning is not None:
             on_warning(msg)
 
-    expected_origin = canonical_event_origin(ctf_url)
     try:
         with OfflineCache(workspace_root, limits=cache_limits, expected_origin=expected_origin) as cache:
             count = cache.replace_snapshot(

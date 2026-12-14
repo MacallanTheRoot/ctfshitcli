@@ -48,8 +48,8 @@ def _run_import_probe(modules: list[str], forbidden: list[str], tmp_path: Path, 
 @pytest.mark.cli
 @pytest.mark.unit
 @pytest.mark.parametrize("optimize", [False, True])
-def test_services_import_without_cli_click_or_rich(tmp_path: Path, optimize: bool) -> None:
-    """Importing exceptions, models, or any service does not import CLI, Click, or Rich."""
+def test_services_import_without_cli_or_click(tmp_path: Path, optimize: bool) -> None:
+    """Importing exceptions, models, or any service does not import CLI or Click."""
     service_modules = [
         "ctfshitcli.exceptions",
         "ctfshitcli.models",
