@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import logging
 import os
+import types
 from pathlib import Path
 from typing import List, Optional, Tuple
 
@@ -440,7 +441,7 @@ async def test_midstream_cancellation_and_deadline_cleanup_and_session_closure(
         return resp
 
     app.router.add_get("/cdn/slow.bin", handle_slow)
-    app.router.add_get("/cdn/deadline.bin", handle_two_chunks)
+    app.router.add_get("/cdn/two_chunks.bin", handle_two_chunks)
 
     runner = web.AppRunner(app)
     await runner.setup()
@@ -499,15 +500,21 @@ async def test_midstream_cancellation_and_deadline_cleanup_and_session_closure(
                 clock["now"] += 10.0
             return clock["now"]
 
-        monkeypatch.setattr(file_downloader.time, "monotonic", _advancing_monotonic)
+        monkeypatch.setattr(
+            file_downloader,
+            "time",
+            types.SimpleNamespace(monotonic=_advancing_monotonic),
+        )
         async with aiohttp.ClientSession() as trusted_sess2:
-            with pytest.raises(APIError, match="deadline"):
+            with pytest.raises(APIError, match="Download request deadline exceeded") as exc_info:
                 await download_file(
                     trusted_sess2,
-                    f"http://127.0.0.1:{ext_port}/cdn/deadline.bin",
+                    f"http://127.0.0.1:{ext_port}/cdn/two_chunks.bin",
                     target,
                     limits=DownloadLimits(request_timeout_seconds=1.0),
                 )
+            assert isinstance(exc_info.value.__cause__, asyncio.TimeoutError)
+            assert calls["n"] >= 3
             assert target.read_bytes() == b"KEEP-EXISTING"
             assert not [p for p in tmp_path.iterdir() if ".part" in p.name]
     finally:
