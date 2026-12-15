@@ -1,0 +1,504 @@
+"""Human-readable English and Turkish localization catalogue (`T6.9`).
+
+Stdlib-only module with zero Click, Rich, Pydantic, or network dependencies.
+Machine-readable JSON keys, enum values, diagnostic check IDs, CLI command/option
+names, and exit codes are intentionally never translated.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import contextvars
+import os
+import re
+from typing import Any, Dict, FrozenSet, Iterator, Mapping, Optional, Tuple
+
+SUPPORTED_LANGUAGES: Tuple[str, ...] = ("en", "tr")
+DEFAULT_LANGUAGE: str = "en"
+LANG_ENV_VAR: str = "CTF_LANG"
+
+_LANGUAGE_VAR: contextvars.ContextVar[str] = contextvars.ContextVar("ctfshitcli_lang", default=DEFAULT_LANGUAGE)
+_PLACEHOLDER_RE = re.compile(r"\{([A-Za-z0-9_]+)\}")
+
+
+_EN: Dict[str, str] = {
+    # Banner
+    "banner.developed_by": "developed by macallantheroot",
+    # Generic alerts
+    "alert.error": "Error",
+    "alert.success": "Success",
+    "alert.info": "Info",
+    "alert.warning": "Warning",
+    # Config load errors
+    "config.not_found_title": "Configuration Not Found",
+    "config.invalid_title": "Configuration Invalid",
+    # Challenge tables & offline list
+    "table.available_challenges": "Available Challenges",
+    "table.ctf_challenges": "CTF Challenges",
+    "table.col.id_hash": "#",
+    "table.col.id": "ID",
+    "table.col.name": "Name",
+    "table.col.category": "Category",
+    "table.col.points": "Pts",
+    "table.col.status": "Status",
+    "table.col.files": "Files",
+    "table.status.solved_by_me": "Solved",
+    "table.status.solved_by_team": "Team Solved",
+    "table.status.unsolved": "Unsolved",
+    "table.summary_grouped": "{total} challenges across {categories} categories  ·  {solved} solved{team_part}  ({remaining} remaining)",
+    "table.summary_team_part": " · {team_solved} team",
+    "table.category_header_meta": "{solved}/{total} solved · {earned}/{points} pts",
+    "table.empty_title": "No challenges found",
+    "table.empty_detail": "The challenge list is empty.",
+    "offline.footer_filtered": "showing {matched} of {dataset_total} cached · {solved}/{matched} solved · {earned}/{total} pts",
+    "offline.footer_all": "{solved}/{count} solved · {earned}/{total} pts",
+    "offline.cache_prefix": "cache: {notes}",
+    "offline.no_cache_title": "No Cache",
+    "offline.no_cache_detail": "Run 'ctf sync --offline' first.",
+    "offline.no_challenges_title": "No Challenges Found",
+    "offline.no_challenges_empty_snapshot": "No challenges{filter_desc} (cached snapshot is empty).",
+    "offline.no_challenges_filtered": "No challenges{filter_desc}.",
+    "offline.filter_category": "in [{category}]",
+    "offline.filter_search": "matching {search}",
+    "offline.filter_state": "with state={state}",
+    "offline.error_title": "Offline Cache Error",
+    "offline.error_default": "Offline cache error",
+    "offline.config_error_title": "Configuration Error",
+    "offline.profile_error_title": "Profile Error",
+    "offline.cache_note.synced": "synced {timestamp}",
+    "offline.cache_note.stale": "stale",
+    "offline.cache_note.legacy": "legacy cache (unverified event provenance)",
+    "offline.cache_note.unverified_origin": "unverified event provenance",
+    "offline.cache_note.team_unavailable": "team solves unavailable",
+    "offline.cache_note.team_retained": "team solves retained/stale",
+    # Doctor
+    "doctor.title": "Local Diagnostics",
+    "doctor.workspace_none": "none",
+    "doctor.header_meta": "(v{app_version} | Python {python_version} | workspace: {workspace})",
+    "doctor.col.check": "Check",
+    "doctor.col.status": "Status",
+    "doctor.col.finding": "Finding & Remediation",
+    "doctor.sev.PASS": "PASS",
+    "doctor.sev.WARNING": "WARNING",
+    "doctor.sev.FAIL": "FAIL",
+    "doctor.sev.NOT_APPLICABLE": "N/A",
+    "doctor.fix_prefix": "Fix: {remediation}",
+    "doctor.summary": "Summary: {pass_count} pass, {warning_count} warning, {fail_count} fail, {na_count} n/a",
+    # Status
+    "status.title": "Workspace Status",
+    "status.label.workspace": "Workspace:",
+    "status.label.event": "Event:",
+    "status.label.config": "Config:",
+    "status.label.current_dir": "Current Dir:",
+    "status.label.local_metadata": "Local Metadata:",
+    "status.label.offline_cache": "Offline Cache:",
+    "status.val.not_set": "<not set>",
+    "status.val.unavailable": "<unavailable>",
+    "status.val.plain_unavailable": "unavailable",
+    "status.val.valid": "valid",
+    "status.val.invalid": "invalid",
+    "status.val.unknown": "unknown",
+    "status.val.fresh": "fresh",
+    "status.val.stale": "stale",
+    "status.val.legacy": "legacy",
+    "status.val.unverified": "unverified",
+    "status.local_line": "{solved}/{total} solved ({unsolved} unsolved)",
+    "status.local_partial": " (partial)",
+    "status.local_meta_errors": " ({count} metadata error(s))",
+    "status.cache_line": "{solved}/{total} solved ({earned}/{points} pts) ({freshness}, origin: {origin})",
+    "status.cache_synced": " synced {timestamp}",
+    "status.table.local_categories": "Local Categories",
+    "status.table.cached_categories": "Cached Categories",
+    "status.col.category": "Category",
+    "status.col.total": "Total",
+    "status.col.solved": "Solved",
+    "status.col.points": "Points",
+    "status.warning_title": "Status Warning",
+    "status.error_title": "Status Error",
+    "status.profile_error_title": "Profile Error",
+    # Profiles
+    "profile.no_profiles_title": "No Profiles",
+    "profile.no_profiles_detail": "No local profiles registered yet. Run 'ctf profile add <name>' inside a workspace.",
+    "profile.table.title": "Local Workspace Profiles",
+    "profile.col.active": "Active",
+    "profile.col.name": "Name",
+    "profile.col.event": "Event",
+    "profile.col.workspace": "Workspace Path",
+    "profile.col.status": "Status",
+    "profile.status.ready": "ready",
+    "profile.status.cached_suffix": " (cached)",
+    "profile.status.unavailable": "unavailable",
+    "profile.show.title": "Local Profile",
+    "profile.show.active_tag": "(active)",
+    "profile.show.label.name": "Name:",
+    "profile.show.label.workspace": "Workspace:",
+    "profile.show.label.valid": "Valid:",
+    "profile.show.label.cache": "Cache:",
+    "profile.show.label.event": "Event:",
+    "profile.show.label.default_flat": "Default Flat:",
+    "profile.show.label.description": "Description:",
+    "profile.show.label.issues": "Issues:",
+    "profile.show.val.yes": "yes",
+    "profile.show.val.no": "no",
+    "profile.show.val.present": "present",
+    "profile.show.val.missing": "missing",
+    "profile.err.registry_title": "Profile Registry Error",
+    "profile.err.inspect_title": "Profile Inspection Failed",
+    "profile.err.add_title": "Profile Add Failed",
+    "profile.err.use_title": "Profile Selection Failed",
+    "profile.err.remove_title": "Profile Removal Failed",
+    "profile.ok.added_title": "Profile Added",
+    "profile.ok.updated_title": "Profile Updated",
+    "profile.ok.activated_title": "Active Profile Updated",
+    "profile.ok.removed_title": "Profile Removed",
+    "profile.ok.removed_detail": "Removed local profile '{name}' (workspace files untouched).",
+    # Interactive local browser (T6.5)
+    "browse.title": "Local Challenge Browser",
+    "browse.subtitle": "Read-only offline cache browser · page {page}/{total_pages} · {shown} item(s)",
+    "browse.col.index": "#",
+    "browse.col.id": "ID",
+    "browse.col.name": "Name",
+    "browse.col.category": "Category",
+    "browse.col.points": "Pts",
+    "browse.col.status": "Status",
+    "browse.col.files": "Files",
+    "browse.controls_list": "Actions: [1-{max_idx}] inspect | [c] categories | [n] next | [p] prev | [q] quit",
+    "browse.controls_subview": "Actions: [b/Enter] back to list | [q] quit",
+    "browse.prompt": "Select action",
+    "browse.detail.title": "Challenge #{id} — {name}",
+    "browse.detail.category": "Category:",
+    "browse.detail.points": "Points:",
+    "browse.detail.status": "Status:",
+    "browse.detail.team_solved": "Team Solved:",
+    "browse.detail.files": "Cached Files:",
+    "browse.detail.local_dir": "Local Directory:",
+    "browse.detail.local_present": "{relpath} (present)",
+    "browse.detail.local_missing": "not scaffolded locally",
+    "browse.detail.cache_origin": "Cache Origin:",
+    "browse.detail.cache_synced": "Last Sync:",
+    "browse.detail.cache_freshness": "Cache Freshness:",
+    "browse.detail.readonly_note": "Read-only local view: no downloads, flag submissions, hints, or scripts are triggered.",
+    "browse.val.yes": "yes",
+    "browse.val.no": "no",
+    "browse.val.unknown": "unknown",
+    "browse.categories.title": "Category & Solved Summary",
+    "browse.categories.col.category": "Category",
+    "browse.categories.col.total": "Total",
+    "browse.categories.col.solved": "Solved",
+    "browse.categories.col.team": "Team",
+    "browse.categories.col.remaining": "Remaining",
+    "browse.categories.col.points": "Points",
+    "browse.truncated_notice": "Showing first {shown} of {total} cached challenges (browser limit).",
+    "browse.non_tty_title": "Interactive Terminal Required",
+    "browse.non_tty_detail": "'ctf list --offline --interactive' requires an interactive TTY. Omit --interactive for non-interactive output.",
+    "browse.invalid_selection": "Invalid selection '{choice}'. Enter 1-{max_idx}, c, n, p, or q.",
+    "browse.invalid_subview": "Invalid selection '{choice}'. Press Enter or 'b' to go back, or 'q' to quit.",
+    "browse.invalid_control": "Input rejected: control characters or overly long input are not allowed.",
+    "browse.session_limit_title": "Interactive Session Ended",
+    "browse.session_limit_detail": "Stopped after reaching the interactive input safety limit.",
+    "browse.closed_info": "Exited local challenge browser (workspace unchanged).",
+    "browse.eof_cancelled": "Interactive browser closed on EOF (workspace unchanged).",
+    "browse.interrupted": "Interactive browser cancelled by user (workspace unchanged).",
+}
+
+
+_TR: Dict[str, str] = {
+    # Banner
+    "banner.developed_by": "geliştirici: macallantheroot",
+    # Generic alerts
+    "alert.error": "Hata",
+    "alert.success": "Başarılı",
+    "alert.info": "Bilgi",
+    "alert.warning": "Uyarı",
+    # Config load errors
+    "config.not_found_title": "Yapılandırma Bulunamadı",
+    "config.invalid_title": "Geçersiz Yapılandırma",
+    # Challenge tables & offline list
+    "table.available_challenges": "Mevcut Sorular",
+    "table.ctf_challenges": "CTF Soruları",
+    "table.col.id_hash": "#",
+    "table.col.id": "ID",
+    "table.col.name": "Ad",
+    "table.col.category": "Kategori",
+    "table.col.points": "Puan",
+    "table.col.status": "Durum",
+    "table.col.files": "Dosya",
+    "table.status.solved_by_me": "Siz Çözdünüz",
+    "table.status.solved_by_team": "Takım Çözdü",
+    "table.status.unsolved": "Çözülmedi",
+    "table.summary_grouped": "{categories} kategoride toplam {total} soru  ·  {solved} çözüldü{team_part}  ({remaining} kalan)",
+    "table.summary_team_part": " · {team_solved} takım",
+    "table.category_header_meta": "{solved}/{total} çözüldü · {earned}/{points} puan",
+    "table.empty_title": "Soru bulunamadı",
+    "table.empty_detail": "Soru listesi boş.",
+    "offline.footer_filtered": "önbellekteki {dataset_total} sorudan {matched} tanesi gösteriliyor · {solved}/{matched} çözüldü · {earned}/{total} puan",
+    "offline.footer_all": "{solved}/{count} çözüldü · {earned}/{total} puan",
+    "offline.cache_prefix": "önbellek: {notes}",
+    "offline.no_cache_title": "Önbellek Yok",
+    "offline.no_cache_detail": "Önce 'ctf sync --offline' komutunu çalıştırın.",
+    "offline.no_challenges_title": "Soru Bulunamadı",
+    "offline.no_challenges_empty_snapshot": "{filter_desc} koşuluna uygun soru yok (önbellek anlık görüntüsü boş).",
+    "offline.no_challenges_filtered": "{filter_desc} koşuluna uygun soru bulunamadı.",
+    "offline.filter_category": "[{category}] kategorisinde",
+    "offline.filter_search": "{search} ile eşleşen",
+    "offline.filter_state": "durum={state} olan",
+    "offline.error_title": "Çevrimdışı Önbellek Hatası",
+    "offline.error_default": "Çevrimdışı önbellek hatası",
+    "offline.config_error_title": "Yapılandırma Hatası",
+    "offline.profile_error_title": "Profil Hatası",
+    "offline.cache_note.synced": "senkronizasyon: {timestamp}",
+    "offline.cache_note.stale": "eski",
+    "offline.cache_note.legacy": "eski biçim önbellek (doğrulanmamış etkinlik kaynağı)",
+    "offline.cache_note.unverified_origin": "doğrulanmamış etkinlik kaynağı",
+    "offline.cache_note.team_unavailable": "takım çözümleri kullanılamıyor",
+    "offline.cache_note.team_retained": "takım çözümleri önceki senkronizasyondan korundu",
+    # Doctor
+    "doctor.title": "Yerel Tanılama",
+    "doctor.workspace_none": "yok",
+    "doctor.header_meta": "(v{app_version} | Python {python_version} | çalışma alanı: {workspace})",
+    "doctor.col.check": "Kontrol",
+    "doctor.col.status": "Durum",
+    "doctor.col.finding": "Bulgu ve Çözüm",
+    "doctor.sev.PASS": "GEÇTİ",
+    "doctor.sev.WARNING": "UYARI",
+    "doctor.sev.FAIL": "HATA",
+    "doctor.sev.NOT_APPLICABLE": "YOK",
+    "doctor.fix_prefix": "Çözüm: {remediation}",
+    "doctor.summary": "Özet: {pass_count} geçti, {warning_count} uyarı, {fail_count} hata, {na_count} uygulanamaz",
+    # Status
+    "status.title": "Çalışma Alanı Durumu",
+    "status.label.workspace": "Çalışma Alanı:",
+    "status.label.event": "Etkinlik:",
+    "status.label.config": "Yapılandırma:",
+    "status.label.current_dir": "Geçerli Dizin:",
+    "status.label.local_metadata": "Yerel Üstveri:",
+    "status.label.offline_cache": "Çevrimdışı Önbellek:",
+    "status.val.not_set": "<ayarlanmadı>",
+    "status.val.unavailable": "<kullanılamıyor>",
+    "status.val.plain_unavailable": "kullanılamıyor",
+    "status.val.valid": "geçerli",
+    "status.val.invalid": "geçersiz",
+    "status.val.unknown": "bilinmiyor",
+    "status.val.fresh": "güncel",
+    "status.val.stale": "eski",
+    "status.val.legacy": "eski biçim",
+    "status.val.unverified": "doğrulanmamış",
+    "status.local_line": "{solved}/{total} çözüldü ({unsolved} çözülmedi)",
+    "status.local_partial": " (kısmi)",
+    "status.local_meta_errors": " ({count} üstveri hatası)",
+    "status.cache_line": "{solved}/{total} çözüldü ({earned}/{points} puan) ({freshness}, kaynak: {origin})",
+    "status.cache_synced": " senkronizasyon {timestamp}",
+    "status.table.local_categories": "Yerel Kategoriler",
+    "status.table.cached_categories": "Önbellekteki Kategoriler",
+    "status.col.category": "Kategori",
+    "status.col.total": "Toplam",
+    "status.col.solved": "Çözülen",
+    "status.col.points": "Puan",
+    "status.warning_title": "Durum Uyarısı",
+    "status.error_title": "Durum Hatası",
+    "status.profile_error_title": "Profil Hatası",
+    # Profiles
+    "profile.no_profiles_title": "Profil Yok",
+    "profile.no_profiles_detail": "Henüz kayıtlı yerel profil yok. Bir çalışma alanı içinde 'ctf profile add <ad>' komutunu çalıştırın.",
+    "profile.table.title": "Yerel Çalışma Alanı Profilleri",
+    "profile.col.active": "Etkin",
+    "profile.col.name": "Ad",
+    "profile.col.event": "Etkinlik",
+    "profile.col.workspace": "Çalışma Alanı Yolu",
+    "profile.col.status": "Durum",
+    "profile.status.ready": "hazır",
+    "profile.status.cached_suffix": " (önbellekli)",
+    "profile.status.unavailable": "kullanılamıyor",
+    "profile.show.title": "Yerel Profil",
+    "profile.show.active_tag": "(etkin)",
+    "profile.show.label.name": "Ad:",
+    "profile.show.label.workspace": "Çalışma Alanı:",
+    "profile.show.label.valid": "Geçerli:",
+    "profile.show.label.cache": "Önbellek:",
+    "profile.show.label.event": "Etkinlik:",
+    "profile.show.label.default_flat": "Varsayılan Düz:",
+    "profile.show.label.description": "Açıklama:",
+    "profile.show.label.issues": "Sorunlar:",
+    "profile.show.val.yes": "evet",
+    "profile.show.val.no": "hayır",
+    "profile.show.val.present": "mevcut",
+    "profile.show.val.missing": "eksik",
+    "profile.err.registry_title": "Profil Kayıt Hatası",
+    "profile.err.inspect_title": "Profil İnceleme Hatası",
+    "profile.err.add_title": "Profil Ekleme Hatası",
+    "profile.err.use_title": "Profil Seçim Hatası",
+    "profile.err.remove_title": "Profil Silme Hatası",
+    "profile.ok.added_title": "Profil Eklendi",
+    "profile.ok.updated_title": "Profil Güncellendi",
+    "profile.ok.activated_title": "Etkin Profil Güncellendi",
+    "profile.ok.removed_title": "Profil Kaldırıldı",
+    "profile.ok.removed_detail": "Yerel '{name}' profili kaldırıldı (çalışma alanı dosyalarına dokunulmadı).",
+    # Interactive local browser (T6.5)
+    "browse.title": "Yerel Soru Tarayıcısı",
+    "browse.subtitle": "Salt okunur çevrimdışı önbellek · sayfa {page}/{total_pages} · {shown} kayıt",
+    "browse.col.index": "#",
+    "browse.col.id": "ID",
+    "browse.col.name": "Ad",
+    "browse.col.category": "Kategori",
+    "browse.col.points": "Puan",
+    "browse.col.status": "Durum",
+    "browse.col.files": "Dosya",
+    "browse.controls_list": "İşlemler: [1-{max_idx}] incele | [c] kategoriler | [n] sonraki | [p] önceki | [q] çıkış",
+    "browse.controls_subview": "İşlemler: [b/Enter] listeye dön | [q] çıkış",
+    "browse.prompt": "Seçiminiz",
+    "browse.detail.title": "Soru #{id} — {name}",
+    "browse.detail.category": "Kategori:",
+    "browse.detail.points": "Puan:",
+    "browse.detail.status": "Durum:",
+    "browse.detail.team_solved": "Takım Çözdü:",
+    "browse.detail.files": "Önbellekteki Dosya:",
+    "browse.detail.local_dir": "Yerel Dizin:",
+    "browse.detail.local_present": "{relpath} (mevcut)",
+    "browse.detail.local_missing": "yerelde oluşturulmamış",
+    "browse.detail.cache_origin": "Önbellek Kaynağı:",
+    "browse.detail.cache_synced": "Son Senkronizasyon:",
+    "browse.detail.cache_freshness": "Önbellek Durumu:",
+    "browse.detail.readonly_note": "Salt okunur yerel görünüm: dosya indirme, bayrak gönderimi, ipucu veya betik çalıştırılmaz.",
+    "browse.val.yes": "evet",
+    "browse.val.no": "hayır",
+    "browse.val.unknown": "bilinmiyor",
+    "browse.categories.title": "Kategori ve Çözüm Özeti",
+    "browse.categories.col.category": "Kategori",
+    "browse.categories.col.total": "Toplam",
+    "browse.categories.col.solved": "Çözülen",
+    "browse.categories.col.team": "Takım",
+    "browse.categories.col.remaining": "Kalan",
+    "browse.categories.col.points": "Puan",
+    "browse.truncated_notice": "Önbellekteki {total} sorunun ilk {shown} tanesi gösteriliyor (tarayıcı sınırı).",
+    "browse.non_tty_title": "Etkileşimli Terminal Gerekli",
+    "browse.non_tty_detail": "'ctf list --offline --interactive' komutu etkileşimli bir TTY gerektirir. Etkileşimsiz çıktı için --interactive kullanmayın.",
+    "browse.invalid_selection": "Geçersiz seçim '{choice}'. 1-{max_idx}, c, n, p veya q girin.",
+    "browse.invalid_subview": "Geçersiz seçim '{choice}'. Geri dönmek için Enter veya 'b', çıkmak için 'q' girin.",
+    "browse.invalid_control": "Girdi reddedildi: denetim karakterleri veya aşırı uzun girdiler kabul edilmez.",
+    "browse.session_limit_title": "Etkileşimli Oturum Sonlandırıldı",
+    "browse.session_limit_detail": "Etkileşimli girdi güvenlik sınırına ulaşıldığı için oturum kapatıldı.",
+    "browse.closed_info": "Yerel soru tarayıcısından çıkıldı (çalışma alanı değiştirilmedi).",
+    "browse.eof_cancelled": "Etkileşimli tarayıcı EOF ile kapatıldı (çalışma alanı değiştirilmedi).",
+    "browse.interrupted": "Etkileşimli tarayıcı kullanıcı tarafından iptal edildi (çalışma alanı değiştirilmedi).",
+}
+
+
+CATALOGUES: Dict[str, Dict[str, str]] = {
+    "en": _EN,
+    "tr": _TR,
+}
+
+
+def normalize_language(raw: Optional[str]) -> Optional[str]:
+    """Normalize a raw language code ('en'/'tr', case-insensitive) or return None if invalid."""
+    if raw is None or not isinstance(raw, str):
+        return None
+    cleaned = raw.strip().lower()
+    if cleaned in SUPPORTED_LANGUAGES:
+        return cleaned
+    return None
+
+
+def resolve_language(
+    cli_lang: Optional[str] = None,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> str:
+    """Resolve display language with explicit precedence: `--lang` > `CTF_LANG` > `'en'`.
+
+    Never infers language from ambient `LANG`/`LC_ALL` or workspace data.
+    """
+    if cli_lang is not None:
+        norm = normalize_language(cli_lang)
+        if norm is None:
+            raise ValueError(f"Unsupported language {cli_lang!r}; expected one of {SUPPORTED_LANGUAGES}.")
+        return norm
+
+    env_map = os.environ if env is None else env
+    raw_env = env_map.get(LANG_ENV_VAR)
+    norm_env = normalize_language(raw_env)
+    if norm_env is not None:
+        return norm_env
+
+    return DEFAULT_LANGUAGE
+
+
+def get_language() -> str:
+    """Return the active display language for the current execution context."""
+    return _LANGUAGE_VAR.get()
+
+
+def set_language(lang: str) -> contextvars.Token[str]:
+    """Set the active display language in the current ContextVar and return its reset token."""
+    norm = normalize_language(lang)
+    if norm is None:
+        raise ValueError(f"Unsupported language {lang!r}; expected one of {SUPPORTED_LANGUAGES}.")
+    return _LANGUAGE_VAR.set(norm)
+
+
+def reset_language(token: contextvars.Token[str]) -> None:
+    """Reset the active display language using a ContextVar token."""
+    _LANGUAGE_VAR.reset(token)
+
+
+@contextlib.contextmanager
+def language_context(lang: Optional[str]) -> Iterator[str]:
+    """Temporarily activate a resolved display language for the duration of a block."""
+    resolved = resolve_language(lang) if lang is not None else get_language()
+    token = set_language(resolved)
+    try:
+        yield resolved
+    finally:
+        reset_language(token)
+
+
+def t(key: str, *, lang: Optional[str] = None, **kwargs: Any) -> str:
+    """Translate `key` using `lang` (or active context), falling back to `'en'` then `key`."""
+    active_lang = normalize_language(lang) if lang is not None else get_language()
+    if active_lang is None:
+        active_lang = DEFAULT_LANGUAGE
+
+    template = CATALOGUES.get(active_lang, _EN).get(key)
+    if template is None:
+        template = _EN.get(key, key)
+
+    if not kwargs:
+        return template
+    try:
+        return template.format(**kwargs)
+    except (KeyError, ValueError, IndexError):
+        en_template = _EN.get(key, key)
+        try:
+            return en_template.format(**kwargs)
+        except (KeyError, ValueError, IndexError):
+            return en_template
+
+
+def _extract_placeholders(template: str) -> FrozenSet[str]:
+    return frozenset(_PLACEHOLDER_RE.findall(template))
+
+
+def validate_catalogue_completeness() -> Tuple[str, ...]:
+    """Verify exact EN/TR key parity, non-empty values, and matching format placeholders."""
+    issues: list[str] = []
+    en_keys = set(_EN.keys())
+    tr_keys = set(_TR.keys())
+
+    for missing in sorted(en_keys - tr_keys):
+        issues.append(f"Missing Turkish translation for key {missing!r}")
+    for extra in sorted(tr_keys - en_keys):
+        issues.append(f"Unexpected Turkish-only key {extra!r}")
+
+    for key in sorted(en_keys & tr_keys):
+        en_val = _EN[key]
+        tr_val = _TR[key]
+        if not isinstance(en_val, str) or not en_val.strip():
+            issues.append(f"Empty English value for key {key!r}")
+        if not isinstance(tr_val, str) or not tr_val.strip():
+            issues.append(f"Empty Turkish value for key {key!r}")
+        en_ph = _extract_placeholders(en_val)
+        tr_ph = _extract_placeholders(tr_val)
+        if en_ph != tr_ph:
+            issues.append(f"Placeholder mismatch for key {key!r}: en={sorted(en_ph)} vs tr={sorted(tr_ph)}")
+
+    return tuple(issues)

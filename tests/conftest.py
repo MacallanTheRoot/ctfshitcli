@@ -27,6 +27,7 @@ _ISOLATED_ENV_VARS = (
     "DISCORD_WEBHOOK_URL",
     "LLM_API_KEY",
     "FLAG_FORMAT",
+    "CTF_LANG",
     "HTTP_PROXY",
     "HTTPS_PROXY",
     "ALL_PROXY",

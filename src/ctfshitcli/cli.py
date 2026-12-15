@@ -15,7 +15,9 @@ from rich.align import Align
 from rich.panel import Panel as RichPanel
 
 from ctfshitcli.commands import register_commands
+from ctfshitcli.i18n import reset_language, resolve_language, set_language, t
 from ctfshitcli.security import CredentialRedactionFilter, RedactingFormatter
+from ctfshitcli.terminal_theme import THEME_TOKENS
 from ctfshitcli.ui_renderer import console
 
 # ── Logging ───────────────────────────────────────────────────────────────────
@@ -60,17 +62,20 @@ def _setup_logging(level: str) -> None:
 
 
 def _print_banner() -> None:
+    brand_style = THEME_TOKENS["brand"]
+    border_style = THEME_TOKENS["border"]
+    accent_style = THEME_TOKENS["accent_secondary"]
     content = Align.center(
-        "[bold white]CSC - CtfShitCli[/bold white]\n"
-        "[dim]developed by macallantheroot[/dim]\n"
-        "[dim cyan]github.com/macallanTheRoot[/dim cyan]",
+        f"[{brand_style}]CSC - CtfShitCli[/{brand_style}]\n"
+        f"[dim]{t('banner.developed_by')}[/dim]\n"
+        f"[{accent_style}]github.com/macallanTheRoot[/{accent_style}]",
         vertical="middle",
     )
     console.print(
         Align.center(
             RichPanel(
                 content,
-                border_style="cyan",
+                border_style=border_style,
                 padding=(0, 6),
                 expand=False,
             )
@@ -118,10 +123,19 @@ _READ_ONLY_NO_FILE_LOG_COMMANDS = frozenset({"doctor", "status", "profile", "com
     show_default=True,
     help="Log verbosity (ctf_client.log).",
 )
+@click.option(
+    "--lang",
+    type=click.Choice(["en", "tr"], case_sensitive=False),
+    default=None,
+    help="Display language for local human-readable output (en or tr; overrides CTF_LANG).",
+)
 @click.pass_context
-def cli(ctx: click.Context, env: Optional[Path], log_level: str) -> None:
+def cli(ctx: click.Context, env: Optional[Path], log_level: str, lang: Optional[str]) -> None:
     """CSC-CtfShitCli — CTFd workspace and API management."""
     ctx.ensure_object(dict)
+    effective_lang = resolve_language(lang)
+    lang_token = set_language(effective_lang)
+    ctx.call_on_close(lambda: reset_language(lang_token))
     raw_sub_args = ctx.obj.get("_raw_sub_args", ())
     is_read_only_no_log = ctx.invoked_subcommand in _READ_ONLY_NO_FILE_LOG_COMMANDS or (
         ctx.invoked_subcommand == "list" and "--offline" in raw_sub_args
@@ -143,6 +157,7 @@ def cli(ctx: click.Context, env: Optional[Path], log_level: str) -> None:
     ctx.ensure_object(dict)
     ctx.obj["env"] = env
     ctx.obj["log_level"] = log_level
+    ctx.obj["lang"] = effective_lang
     if ctx.invoked_subcommand is None:
         console.print(ctx.get_help())
 
