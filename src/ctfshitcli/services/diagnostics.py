@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 from ctfshitcli import __version__ as APP_VERSION
 from ctfshitcli.models import DiagnosticCheck, DiagnosticSeverity, DoctorReport
 from ctfshitcli.security import (
+    parse_http_origin,
     read_safe_json_file,
     redact_text,
     supports_dir_fd,
@@ -239,6 +240,12 @@ def _check_dependency_limitations(py_ver: Tuple[int, int, int]) -> DiagnosticChe
     )
 
 
+def _safe_origin_from_url(url: str) -> str:
+    """Extract canonical non-secret `scheme://host:port` stripping any URL userinfo."""
+    origin = parse_http_origin(url, allow_userinfo=True)
+    return f"{origin.scheme}://{origin.host}:{origin.port}"
+
+
 def _inspect_config_and_validity(
     *,
     cwd: Path,
@@ -258,7 +265,6 @@ def _inspect_config_and_validity(
         validate_llm_api_key_value,
         validate_log_level_value,
     )
-    from ctfshitcli.offline_cache import canonical_event_origin
 
     target_source = "none"
     target_path: Optional[Path] = None
@@ -371,7 +377,7 @@ def _inspect_config_and_validity(
         if has_url:
             try:
                 clean_url = validate_ctf_url_value(env_vals["CTF_URL"])
-                expected_origin = canonical_event_origin(clean_url)
+                expected_origin = _safe_origin_from_url(clean_url)
             except ValueError as exc:
                 errors.append(redact_text(str(exc)))
         else:
@@ -509,7 +515,7 @@ def _inspect_config_and_validity(
     if "ctf_url" in raw and raw["ctf_url"] is not None:
         try:
             clean_url = validate_ctf_url_value(raw["ctf_url"])
-            expected_origin = canonical_event_origin(clean_url)
+            expected_origin = _safe_origin_from_url(clean_url)
         except ValueError as exc:
             errors.append(redact_text(str(exc)))
     else:

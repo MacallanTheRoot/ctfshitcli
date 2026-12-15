@@ -27,6 +27,7 @@ from ctfshitcli.models import (
 )
 from ctfshitcli.security import (
     ensure_contained_path,
+    parse_http_origin,
     read_safe_json_at_fd,
     read_safe_json_file,
     redact_text,
@@ -307,7 +308,7 @@ def collect_workspace_status(
     import sqlite3
 
     from ctfshitcli.config_manager import resolve_event_url
-    from ctfshitcli.offline_cache import OfflineCache, canonical_event_origin, get_cache_path
+    from ctfshitcli.offline_cache import OfflineCache, get_cache_path
 
     resolved_cwd = Path(cwd or Path.cwd()).resolve()
     active_limits = limits or WorkspaceStatusLimits()
@@ -363,7 +364,8 @@ def collect_workspace_status(
             workspace_root=workspace_root if config_valid is not False else None,
         )
         if raw_url:
-            event_origin = canonical_event_origin(raw_url)
+            origin = parse_http_origin(raw_url, allow_userinfo=True)
+            event_origin = f"{origin.scheme}://{origin.host}:{origin.port}"
         elif config_valid is not False:
             warnings.append("No CTFd event URL configured; cache event provenance cannot be verified.")
     except (FileNotFoundError, ValueError, OSError) as exc:

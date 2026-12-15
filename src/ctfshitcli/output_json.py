@@ -138,6 +138,7 @@ def serialize_status_report(report: WorkspaceStatusReport) -> Dict[str, Any]:
         "command": "status",
         "status": str(report.status),
         "data": {
+            "data_source": "local_only",
             "workspace": {
                 "found": bool(report.workspace_found),
                 "root": redact_text(str(report.workspace_root)) if report.workspace_root is not None else None,
