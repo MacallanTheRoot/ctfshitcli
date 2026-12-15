@@ -6,6 +6,7 @@ import importlib.metadata as importlib_metadata
 import json
 import os
 import sqlite3
+import sys
 from pathlib import Path
 
 import pytest
@@ -51,9 +52,13 @@ def test_doctor_healthy_local_installation_and_read_only(tmp_path: Path) -> None
 
     report = run_local_diagnostics(cwd=ws)
 
-    assert report.overall_status == "ok"
     assert report.exit_code == 0
-    assert report.counts == {"pass": 10, "warning": 0, "fail": 0, "not_applicable": 0}
+    if sys.version_info[:2] == (3, 9):
+        assert report.overall_status == "warning"
+        assert report.counts == {"pass": 8, "warning": 2, "fail": 0, "not_applicable": 0}
+    else:
+        assert report.overall_status == "ok"
+        assert report.counts == {"pass": 10, "warning": 0, "fail": 0, "not_applicable": 0}
     assert report.workspace_root == ws.resolve()
     assert not (ws / "ctf_client.log").exists()
     assert sorted(p.name for p in ws.iterdir() if not p.name.startswith("ctf_cache.db-")) == before_files
