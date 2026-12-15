@@ -73,7 +73,14 @@ def test_def002_grouped_list_distinguishes_unsolved_challenges(
     res = cli_runner.invoke(cli, ["list", "--offline"])
     assert res.exit_code == 0
     out = strip_ansi(res.output)
-    assert "Çözülmedi" in out
+    assert "Unsolved" in out
+    assert "Solved" in out
+
+    res_tr = cli_runner.invoke(cli, ["--lang", "tr", "list", "--offline"])
+    assert res_tr.exit_code == 0
+    out_tr = strip_ansi(res_tr.output)
+    assert "Çözülmedi" in out_tr
+    assert "Siz Çözdünüz" in out_tr
 
 
 @pytest.mark.cli
