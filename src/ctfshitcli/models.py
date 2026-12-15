@@ -8,6 +8,7 @@ Zero Click, Rich, UI, or network-client dependencies.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
@@ -24,6 +25,9 @@ __all__ = [
     "ChallengeIdentityResolution",
     "ChallengePullFailure",
     "ConfigUpdateResult",
+    "DiagnosticCheck",
+    "DiagnosticSeverity",
+    "DoctorReport",
     "FlagSubmissionResult",
     "HistoryLoadResult",
     "ManualSubmissionResult",
@@ -339,3 +343,40 @@ class ConfigUpdateResult:
     is_sensitive: bool = False
     cache_identity_mismatch: bool = False
     warnings: Tuple[str, ...] = ()
+
+
+class DiagnosticSeverity(str, Enum):
+    """Severity levels for local diagnostic checks."""
+
+    PASS = "PASS"
+    WARNING = "WARNING"
+    FAIL = "FAIL"
+    NOT_APPLICABLE = "NOT_APPLICABLE"
+
+
+@dataclass(frozen=True)
+class DiagnosticCheck:
+    """Single read-only local diagnostic check result."""
+
+    id: str
+    title: str
+    severity: DiagnosticSeverity
+    summary: str
+    remediation: Optional[str] = None
+    details: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class DoctorReport:
+    """Aggregated local diagnostic report for `ctf doctor`."""
+
+    overall_status: str  # "ok" | "warning" | "error"
+    exit_code: int
+    app_version: str
+    python_version: str
+    cwd: Path
+    workspace_root: Optional[Path]
+    checks: Tuple[DiagnosticCheck, ...]
+    counts: Dict[str, int]
+    warnings: Tuple[str, ...] = ()
+    errors: Tuple[str, ...] = ()

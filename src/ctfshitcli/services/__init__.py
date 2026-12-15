@@ -18,6 +18,7 @@ if TYPE_CHECKING:
         summarize_categories,
     )
     from ctfshitcli.services.configuration import update_workspace_setting
+    from ctfshitcli.services.diagnostics import run_local_diagnostics
     from ctfshitcli.services.submissions import (
         format_flag,
         lookup_submission_history,
@@ -45,6 +46,7 @@ _EXPORTS: Dict[str, Tuple[str, str]] = {
     "pull_single_challenge": ("ctfshitcli.services.challenges", "pull_single_challenge"),
     "resolve_pull_challenge_id": ("ctfshitcli.services.challenges", "resolve_pull_challenge_id"),
     "resolve_submission_target": ("ctfshitcli.services.submissions", "resolve_submission_target"),
+    "run_local_diagnostics": ("ctfshitcli.services.diagnostics", "run_local_diagnostics"),
     "submit_bulk_flags_workflow": ("ctfshitcli.services.submissions", "submit_bulk_flags_workflow"),
     "submit_manual_flag": ("ctfshitcli.services.submissions", "submit_manual_flag"),
     "summarize_categories": ("ctfshitcli.services.challenges", "summarize_categories"),
@@ -66,6 +68,7 @@ __all__ = [
     "pull_single_challenge",
     "resolve_pull_challenge_id",
     "resolve_submission_target",
+    "run_local_diagnostics",
     "submit_bulk_flags_workflow",
     "submit_manual_flag",
     "summarize_categories",

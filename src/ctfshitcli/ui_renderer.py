@@ -20,7 +20,7 @@ from rich.markup import escape
 from rich.panel import Panel
 from rich.text import Text
 
-from ctfshitcli.security import REDACTED_PLACEHOLDER, redact_value, sanitize_url, strip_control_chars
+from ctfshitcli.security import REDACTED_PLACEHOLDER, redact_text, redact_value, sanitize_url, strip_control_chars
 
 # ─── Global Console ───────────────────────────────────────────────────────────
 # force_terminal=True ensures colours render in all environments
@@ -823,3 +823,56 @@ def print_loading(message: str) -> None:
 def clear_line() -> None:
     """Clear the current terminal line."""
     console.print(" " * 100, end="\r")
+
+
+# ─── Diagnostics & Workspace Status (Phase 6A) ────────────────────────────────
+
+
+def render_doctor_report(report: Any) -> None:
+    """Render local diagnostic checks as a restrained Rich table and summary."""
+    from rich.table import Table
+
+    severity_styles = {
+        "PASS": ("PASS", "bold green"),
+        "WARNING": ("WARNING", "bold yellow"),
+        "FAIL": ("FAIL", "bold red"),
+        "NOT_APPLICABLE": ("N/A", "dim"),
+    }
+
+    ws_display = _safe_markup_text(redact_text(str(report.workspace_root))) if report.workspace_root else "none"
+    console.print(
+        f"\n[bold cyan]Local Diagnostics[/bold cyan] "
+        f"[dim](v{_safe_markup_text(report.app_version)} | Python {_safe_markup_text(report.python_version)} | "
+        f"workspace: {ws_display})[/dim]"
+    )
+
+    table = Table(
+        border_style="bright_black",
+        header_style="bold cyan",
+        show_lines=False,
+        expand=False,
+    )
+    table.add_column("Check", style="bold white", width=24)
+    table.add_column("Status", width=9)
+    table.add_column("Finding & Remediation", style="white")
+
+    for chk in report.checks:
+        sev_val = chk.severity.value if hasattr(chk.severity, "value") else str(chk.severity)
+        badge_text, style = severity_styles.get(sev_val, (sev_val, "white"))
+        finding = _safe_markup_text(redact_text(chk.summary))
+        if chk.remediation:
+            finding = f"{finding}\n[dim]Fix: {_safe_markup_text(redact_text(chk.remediation))}[/dim]"
+        table.add_row(
+            _safe_markup_text(chk.id),
+            f"[{style}]{badge_text}[/{style}]",
+            finding,
+        )
+
+    console.print(table)
+    counts = report.counts
+    console.print(
+        f"[dim]Summary: {counts.get('pass', 0)} pass, "
+        f"{counts.get('warning', 0)} warning, "
+        f"{counts.get('fail', 0)} fail, "
+        f"{counts.get('not_applicable', 0)} n/a[/dim]\n"
+    )

@@ -9,6 +9,7 @@ import click
 from ctfshitcli.commands.ai import cmd_ai_group
 from ctfshitcli.commands.challenges import cmd_categories, cmd_list, cmd_pull, cmd_scrape
 from ctfshitcli.commands.config import cmd_config, cmd_set
+from ctfshitcli.commands.doctor import cmd_doctor
 from ctfshitcli.commands.export import cmd_export_group
 from ctfshitcli.commands.hints import cmd_hint_group
 from ctfshitcli.commands.scoreboard import cmd_track
@@ -37,6 +38,7 @@ TOP_LEVEL_COMMANDS: Tuple[click.Command, ...] = (
     cmd_sync,
     cmd_script_group,
     cmd_ai_group,
+    cmd_doctor,
 )
 
 
