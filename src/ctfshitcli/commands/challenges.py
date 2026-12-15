@@ -85,8 +85,26 @@ def _format_localized_cache_notes(result) -> str:
 @click.option("--offline", is_flag=True, help="Read from local offline cache.")
 @click.option("--json", "as_json", is_flag=True, help="Emit structured JSON output (requires --offline).")
 @click.option("--profile", default=None, help="Use a registered local profile workspace (requires --offline).")
+@click.option(
+    "--interactive",
+    "-i",
+    is_flag=True,
+    help="Browse cached challenges interactively (local read-only; requires --offline).",
+)
 @click.pass_context
-def cmd_list(ctx, category, search, solved_only, unsolved_only, flat, no_cache, offline, as_json, profile):
+def cmd_list(
+    ctx,
+    category,
+    search,
+    solved_only,
+    unsolved_only,
+    flat,
+    no_cache,
+    offline,
+    as_json,
+    profile,
+    interactive,
+):
     """
     List challenges, grouped by category.
 
@@ -96,6 +114,7 @@ def cmd_list(ctx, category, search, solved_only, unsolved_only, flat, no_cache, 
       ctf list --category web   # Web only
       ctf list --flat           # Flat table
       ctf list --offline --search sqli --unsolved
+      ctf list --offline --interactive
     """
     if solved_only and unsolved_only:
         raise click.UsageError("--solved and --unsolved cannot be used together.", ctx=ctx)
@@ -105,6 +124,10 @@ def cmd_list(ctx, category, search, solved_only, unsolved_only, flat, no_cache, 
         raise click.UsageError("--json is only supported with --offline.", ctx=ctx)
     if profile is not None and not offline:
         raise click.UsageError("--profile on 'list' is only supported with --offline.", ctx=ctx)
+    if interactive and not offline:
+        raise click.UsageError("--interactive requires --offline.", ctx=ctx)
+    if interactive and as_json:
+        raise click.UsageError("--interactive and --json cannot be used together.", ctx=ctx)
 
     solved_filter = "solved" if solved_only else ("unsolved" if unsolved_only else None)
     clean_search: Optional[str] = None
@@ -292,6 +315,11 @@ def cmd_list(ctx, category, search, solved_only, unsolved_only, flat, no_cache, 
                 t("offline.no_challenges_filtered", filter_desc=filter_desc),
             )
             sys.exit(0)
+
+        if interactive:
+            from ctfshitcli.services.browser import run_interactive_browser
+
+            sys.exit(run_interactive_browser(result, workspace_root=root))
 
         challenges = list(result.challenges)
         if flat or profile_default_flat:
