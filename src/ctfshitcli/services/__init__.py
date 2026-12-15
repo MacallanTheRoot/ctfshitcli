@@ -21,6 +21,14 @@ if TYPE_CHECKING:
     )
     from ctfshitcli.services.configuration import update_workspace_setting
     from ctfshitcli.services.diagnostics import run_local_diagnostics
+    from ctfshitcli.services.profiles import (
+        add_profile,
+        list_profiles,
+        remove_profile,
+        resolve_profile_workspace,
+        show_profile,
+        use_profile,
+    )
     from ctfshitcli.services.status import collect_workspace_status
     from ctfshitcli.services.submissions import (
         format_flag,
@@ -33,6 +41,7 @@ if TYPE_CHECKING:
     from ctfshitcli.services.synchronization import parse_team_solve_ids, sync_offline_cache
 
 _EXPORTS: Dict[str, Tuple[str, str]] = {
+    "add_profile": ("ctfshitcli.services.profiles", "add_profile"),
     "build_cache_notes": ("ctfshitcli.services.challenges", "build_cache_notes"),
     "build_download_policies": ("ctfshitcli.services.challenges", "build_download_policies"),
     "collect_workspace_status": ("ctfshitcli.services.status", "collect_workspace_status"),
@@ -41,6 +50,7 @@ _EXPORTS: Dict[str, Tuple[str, str]] = {
     "format_flag": ("ctfshitcli.services.submissions", "format_flag"),
     "list_challenges_offline": ("ctfshitcli.services.challenges", "list_challenges_offline"),
     "list_challenges_online": ("ctfshitcli.services.challenges", "list_challenges_online"),
+    "list_profiles": ("ctfshitcli.services.profiles", "list_profiles"),
     "lookup_submission_history": ("ctfshitcli.services.submissions", "lookup_submission_history"),
     "parse_team_solve_ids": ("ctfshitcli.services.synchronization", "parse_team_solve_ids"),
     "persist_local_submission_result": (
@@ -49,18 +59,23 @@ _EXPORTS: Dict[str, Tuple[str, str]] = {
     ),
     "pull_all_challenges": ("ctfshitcli.services.challenges", "pull_all_challenges"),
     "pull_single_challenge": ("ctfshitcli.services.challenges", "pull_single_challenge"),
+    "remove_profile": ("ctfshitcli.services.profiles", "remove_profile"),
+    "resolve_profile_workspace": ("ctfshitcli.services.profiles", "resolve_profile_workspace"),
     "resolve_pull_challenge_id": ("ctfshitcli.services.challenges", "resolve_pull_challenge_id"),
     "resolve_submission_target": ("ctfshitcli.services.submissions", "resolve_submission_target"),
     "run_local_diagnostics": ("ctfshitcli.services.diagnostics", "run_local_diagnostics"),
+    "show_profile": ("ctfshitcli.services.profiles", "show_profile"),
     "submit_bulk_flags_workflow": ("ctfshitcli.services.submissions", "submit_bulk_flags_workflow"),
     "submit_manual_flag": ("ctfshitcli.services.submissions", "submit_manual_flag"),
     "summarize_categories": ("ctfshitcli.services.challenges", "summarize_categories"),
     "sync_offline_cache": ("ctfshitcli.services.synchronization", "sync_offline_cache"),
     "update_workspace_setting": ("ctfshitcli.services.configuration", "update_workspace_setting"),
+    "use_profile": ("ctfshitcli.services.profiles", "use_profile"),
     "validate_offline_search_query": ("ctfshitcli.services.challenges", "validate_offline_search_query"),
 }
 
 __all__ = [
+    "add_profile",
     "build_cache_notes",
     "build_download_policies",
     "collect_workspace_status",
@@ -69,19 +84,24 @@ __all__ = [
     "format_flag",
     "list_challenges_offline",
     "list_challenges_online",
+    "list_profiles",
     "lookup_submission_history",
     "parse_team_solve_ids",
     "persist_local_submission_result",
     "pull_all_challenges",
     "pull_single_challenge",
+    "remove_profile",
+    "resolve_profile_workspace",
     "resolve_pull_challenge_id",
     "resolve_submission_target",
     "run_local_diagnostics",
+    "show_profile",
     "submit_bulk_flags_workflow",
     "submit_manual_flag",
     "summarize_categories",
     "sync_offline_cache",
     "update_workspace_setting",
+    "use_profile",
     "validate_offline_search_query",
 ]
 
