@@ -884,7 +884,7 @@ def render_status_report(report: Any) -> None:
 
     if not report.workspace_found:
         for err in report.errors:
-            render_error("Workspace Status", _safe_markup_text(redact_text(err)))
+            render_error("Workspace Status", redact_text(err))
         return
 
     event_disp = _safe_markup_text(redact_text(report.event_name or "<not set>"))
@@ -911,9 +911,9 @@ def render_status_report(report: Any) -> None:
             f"({report.local_challenges_unsolved} unsolved)"
         )
         if report.local_scan_truncated:
-            local_line += " [partial]"
+            local_line += " (partial)"
         if report.local_metadata_errors:
-            local_line += f" [{report.local_metadata_errors} metadata error(s)]"
+            local_line += f" ({report.local_metadata_errors} metadata error(s))"
     else:
         local_line = "unavailable"
     lines.append(f"[bold]Local Metadata:[/bold] {local_line}")
@@ -924,7 +924,7 @@ def render_status_report(report: Any) -> None:
         cache_line = (
             f"{report.cache_challenges_solved}/{report.cache_challenges_total} solved "
             f"({report.cache_earned_points}/{report.cache_total_points} pts) "
-            f"[{freshness}, origin: {_safe_markup_text(prov)}]"
+            f"({freshness}, origin: {_safe_markup_text(prov)})"
         )
         if report.cache_last_sync_at:
             cache_line += f" synced {_safe_markup_text(report.cache_last_sync_at)}"
@@ -955,7 +955,7 @@ def render_status_report(report: Any) -> None:
         local_table.add_column("Total", width=7, justify="right")
         local_table.add_column("Solved", style="green", width=7, justify="right")
         for row in report.local_categories:
-            local_table.add_row(_safe_markup_text(row.category), str(row.total), str(row.solved))
+            local_table.add_row(_safe_markup_text(redact_text(row.category)), str(row.total), str(row.solved))
         console.print(local_table)
 
     if report.cache_categories:
@@ -972,7 +972,7 @@ def render_status_report(report: Any) -> None:
         cache_table.add_column("Points", style="yellow", width=9, justify="right")
         for row in report.cache_categories:
             cache_table.add_row(
-                _safe_markup_text(row.category),
+                _safe_markup_text(redact_text(row.category)),
                 str(row.total),
                 str(row.solved),
                 str(row.points),
@@ -980,7 +980,7 @@ def render_status_report(report: Any) -> None:
         console.print(cache_table)
 
     for warn in report.warnings:
-        render_warning("Status Warning", _safe_markup_text(redact_text(warn)))
+        render_warning("Status Warning", redact_text(warn))
     for err in report.errors:
-        render_error("Status Error", _safe_markup_text(redact_text(err)))
+        render_error("Status Error", redact_text(err))
     console.print()

@@ -423,6 +423,11 @@ def _inspect_config_and_validity(
                 validate_flag_format_value(env_vals["FLAG_FORMAT"])
             except ValueError as exc:
                 errors.append(redact_text(str(exc)))
+        if env_vals.get("LLM_API_KEY"):
+            try:
+                validate_llm_api_key_value(env_vals["LLM_API_KEY"])
+            except ValueError as exc:
+                errors.append(redact_text(str(exc)))
 
         if errors:
             valid = DiagnosticCheck(

@@ -238,6 +238,56 @@ def test_human_rendering_markup_control_char_safety_and_ascii_fallback(
     rendered = buf.getvalue()
     assert "app_version" in rendered
     assert "Workspace Status" in rendered
+    assert "(fresh, origin: https://ctf.example.com:443)" in rendered
+
+
+@pytest.mark.unit
+def test_render_status_report_preserves_partial_and_avoids_double_escape(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Partial/stale badges are not stripped as Rich markup and warnings are not double-escaped."""
+    from ctfshitcli.models import WorkspaceStatusReport
+
+    buf = io.StringIO()
+    test_console = Console(file=buf, force_terminal=False, width=120, color_system=None)
+    monkeypatch.setattr(ui_renderer, "console", test_console)
+
+    rep = WorkspaceStatusReport(
+        status="partial",
+        exit_code=0,
+        workspace_found=True,
+        workspace_root=tmp_path,
+        cwd=tmp_path,
+        config_available=True,
+        config_valid=True,
+        config_source="workspace",
+        event_name="TestCTF",
+        event_origin="https://ctf.example.com:443",
+        local_challenges_available=True,
+        local_challenges_total=2,
+        local_challenges_solved=1,
+        local_challenges_unsolved=1,
+        local_metadata_errors=1,
+        local_scan_truncated=True,
+        cache_status="ok",
+        cache_available=True,
+        cache_challenges_total=2,
+        cache_challenges_solved=1,
+        cache_earned_points=100,
+        cache_total_points=200,
+        cache_is_stale=True,
+        cache_is_legacy=False,
+        cache_event_origin="https://ctf.example.com:443",
+        warnings=("Skipped [invalid] metadata",),
+    )
+    ui_renderer.render_status_report(rep)
+    out = buf.getvalue()
+    assert "(partial)" in out
+    assert "(1 metadata error(s))" in out
+    assert "(stale, origin: https://ctf.example.com:443)" in out
+    assert "Skipped [invalid] metadata" in out
+    assert "\\[invalid]" not in out
 
 
 @pytest.mark.unit
