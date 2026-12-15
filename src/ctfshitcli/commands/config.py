@@ -78,8 +78,39 @@ def _prompt_config_value(canonical_key: str) -> str:
     return entered
 
 
+_STATIC_SET_KEYS = (
+    "token",
+    "ctf_token",
+    "url",
+    "ctf_url",
+    "name",
+    "ctf_name",
+    "timeout",
+    "api_timeout",
+    "retries",
+    "max_retries",
+    "poll",
+    "poll_interval",
+    "log",
+    "log_level",
+    "discord",
+    "discord_webhook_url",
+    "discord_include_flag",
+    "llm",
+    "llm_api_key",
+    "flag_format",
+)
+
+
+def _complete_set_key(ctx: click.Context, param: click.Parameter, incomplete: str):
+    from click.shell_completion import CompletionItem
+
+    prefix = incomplete.lower()
+    return [CompletionItem(k) for k in _STATIC_SET_KEYS if k.startswith(prefix)]
+
+
 @click.command("set")
-@click.argument("key")
+@click.argument("key", shell_complete=_complete_set_key)
 @click.argument("value", required=False, default=None)
 @click.option(
     "--prompt",

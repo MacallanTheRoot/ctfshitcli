@@ -95,7 +95,7 @@ class CSCGroup(click.Group):
         return super().resolve_command(ctx, args)
 
 
-_READ_ONLY_NO_FILE_LOG_COMMANDS = frozenset({"doctor", "status", "profile"})
+_READ_ONLY_NO_FILE_LOG_COMMANDS = frozenset({"doctor", "status", "profile", "completion"})
 
 
 @click.group(
