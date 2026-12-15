@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     )
     from ctfshitcli.services.configuration import update_workspace_setting
     from ctfshitcli.services.diagnostics import run_local_diagnostics
+    from ctfshitcli.services.status import collect_workspace_status
     from ctfshitcli.services.submissions import (
         format_flag,
         lookup_submission_history,
@@ -32,6 +33,7 @@ if TYPE_CHECKING:
 _EXPORTS: Dict[str, Tuple[str, str]] = {
     "build_cache_notes": ("ctfshitcli.services.challenges", "build_cache_notes"),
     "build_download_policies": ("ctfshitcli.services.challenges", "build_download_policies"),
+    "collect_workspace_status": ("ctfshitcli.services.status", "collect_workspace_status"),
     "compute_challenge_stats": ("ctfshitcli.services.challenges", "compute_challenge_stats"),
     "format_flag": ("ctfshitcli.services.submissions", "format_flag"),
     "list_challenges_offline": ("ctfshitcli.services.challenges", "list_challenges_offline"),
@@ -57,6 +59,7 @@ _EXPORTS: Dict[str, Tuple[str, str]] = {
 __all__ = [
     "build_cache_notes",
     "build_download_policies",
+    "collect_workspace_status",
     "compute_challenge_stats",
     "format_flag",
     "list_challenges_offline",
