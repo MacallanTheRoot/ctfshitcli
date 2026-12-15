@@ -11,7 +11,9 @@ from rich.markup import escape
 
 from ctfshitcli import cli_context
 from ctfshitcli.exceptions import APIError
+from ctfshitcli.i18n import t
 from ctfshitcli.security import redact_text
+from ctfshitcli.terminal_theme import glyphs_for_console
 from ctfshitcli.services.challenges import (
     build_download_policies,
     list_challenges_offline,
@@ -41,12 +43,36 @@ def _format_offline_filter_desc(
 ) -> str:
     parts = []
     if category:
-        parts.append(f"in [{category}]")
+        parts.append(t("offline.filter_category", category=category))
     if search:
-        parts.append(f"matching {search!r}")
+        parts.append(t("offline.filter_search", search=repr(search)))
     if solved_filter:
-        parts.append(f"with state={solved_filter}")
+        parts.append(t("offline.filter_state", state=solved_filter))
     return (" " + " ".join(parts)) if parts else ""
+
+
+def _format_localized_cache_notes(result) -> str:
+    meta = getattr(result, "cache_meta", None)
+    if meta is not None:
+        notes = []
+        if meta.last_sync_at:
+            notes.append(t("offline.cache_note.synced", timestamp=meta.last_sync_at))
+        if meta.is_stale:
+            notes.append(t("offline.cache_note.stale"))
+        if meta.is_legacy:
+            notes.append(t("offline.cache_note.legacy"))
+        elif not meta.event_origin:
+            notes.append(t("offline.cache_note.unverified_origin"))
+        if meta.team_state == "unavailable":
+            notes.append(t("offline.cache_note.team_unavailable"))
+        elif meta.team_state == "retained_stale":
+            notes.append(t("offline.cache_note.team_retained"))
+    else:
+        notes = list(getattr(result, "cache_notes", ()))
+    if not notes:
+        return ""
+    sep = f" {glyphs_for_console(console).bullet} "
+    return t("offline.cache_prefix", notes=_safe_markup_text(sep.join(notes)))
 
 
 @click.command("list")
@@ -120,7 +146,7 @@ def cmd_list(ctx, category, search, solved_only, unsolved_only, flat, no_cache, 
                         )
                     )
                     sys.exit(1)
-                render_error("Profile Error", redact_text(str(exc)))
+                render_error(t("offline.profile_error_title"), redact_text(str(exc)))
                 sys.exit(1)
         else:
             root = find_workspace_root()
@@ -146,7 +172,7 @@ def cmd_list(ctx, category, search, solved_only, unsolved_only, flat, no_cache, 
                     )
                 )
                 sys.exit(1)
-            render_error("No Cache", "Run 'ctf sync --offline' first.")
+            render_error(t("offline.no_cache_title"), t("offline.no_cache_detail"))
             sys.exit(1)
 
         try:
@@ -177,7 +203,7 @@ def cmd_list(ctx, category, search, solved_only, unsolved_only, flat, no_cache, 
                     )
                 )
                 sys.exit(1)
-            render_error("Configuration Error", redact_text(str(exc)))
+            render_error(t("offline.config_error_title"), redact_text(str(exc)))
             sys.exit(1)
 
         result = list_challenges_offline(
@@ -246,21 +272,24 @@ def cmd_list(ctx, category, search, solved_only, unsolved_only, flat, no_cache, 
             sys.exit(1 if result.status in ("missing", "error") else 0)
         filter_desc = redact_text(_format_offline_filter_desc(category, clean_search, solved_filter))
         if result.status == "missing":
-            render_error("No Cache", "Run 'ctf sync --offline' first.")
+            render_error(t("offline.no_cache_title"), t("offline.no_cache_detail"))
             sys.exit(1)
         if result.status == "empty_snapshot":
             render_info(
-                "No Challenges Found",
-                f"No challenges{filter_desc} (cached snapshot is empty).",
+                t("offline.no_challenges_title"),
+                t("offline.no_challenges_empty_snapshot", filter_desc=filter_desc),
             )
             sys.exit(0)
         if result.status == "error":
-            render_error("Offline Cache Error", redact_text(result.error or "Offline cache error"))
+            render_error(
+                t("offline.error_title"),
+                redact_text(result.error or t("offline.error_default")),
+            )
             sys.exit(1)
         if result.status == "empty_filtered":
             render_info(
-                "No Challenges Found",
-                f"No challenges{filter_desc}.",
+                t("offline.no_challenges_title"),
+                t("offline.no_challenges_filtered", filter_desc=filter_desc),
             )
             sys.exit(0)
 
@@ -272,18 +301,33 @@ def cmd_list(ctx, category, search, solved_only, unsolved_only, flat, no_cache, 
 
         if (clean_search is not None or solved_filter is not None) and result.dataset_total_count is not None:
             console.print(
-                f"[dim]  showing {len(challenges)} of {result.dataset_total_count} cached · "
-                f"{result.solved_count}/{len(challenges)} solved · "
-                f"{result.earned_points}/{result.total_points} pts[/dim]"
+                "[dim]  "
+                + t(
+                    "offline.footer_filtered",
+                    matched=len(challenges),
+                    dataset_total=result.dataset_total_count,
+                    solved=result.solved_count,
+                    earned=result.earned_points,
+                    total=result.total_points,
+                )
+                + "[/dim]"
             )
         else:
             console.print(
-                f"[dim]  {result.solved_count}/{len(challenges)} solved · "
-                f"{result.earned_points}/{result.total_points} pts[/dim]"
+                "[dim]  "
+                + t(
+                    "offline.footer_all",
+                    solved=result.solved_count,
+                    count=len(challenges),
+                    earned=result.earned_points,
+                    total=result.total_points,
+                )
+                + "[/dim]"
             )
 
-        if result.cache_notes:
-            console.print(f"[dim]  cache: {_safe_markup_text(' · '.join(result.cache_notes))}[/dim]\n")
+        cache_note_line = _format_localized_cache_notes(result)
+        if cache_note_line:
+            console.print(f"[dim]  {cache_note_line}[/dim]\n")
         else:
             console.print()
         sys.exit(0)

@@ -20,11 +20,12 @@ from rich.markup import escape
 from rich.panel import Panel
 from rich.text import Text
 
+from ctfshitcli.i18n import t
 from ctfshitcli.security import REDACTED_PLACEHOLDER, redact_text, redact_value, sanitize_url, strip_control_chars
+from ctfshitcli.terminal_theme import THEME_TOKENS, category_palette, create_console, glyphs_for_console
 
 # ─── Global Console ───────────────────────────────────────────────────────────
-# force_terminal=True ensures colours render in all environments
-console = Console(highlight=False)
+console = create_console()
 
 
 def _safe_markup_text(value: object, *, preserve_newlines: bool = False) -> str:
@@ -73,15 +74,15 @@ class _FastChallengeTable:
         columns: Sequence[Tuple[str, str, int, str, bool]],
         rows: Sequence[Tuple[Tuple[str, Optional[str]], ...]],
         *,
-        border_style: str = "bright_black",
-        header_style: str = "bold cyan",
+        border_style: Optional[str] = None,
+        header_style: Optional[str] = None,
         min_width: Optional[int] = None,
     ) -> None:
         self.title_markup = title_markup
         self.columns = tuple(columns)
         self.rows = rows
-        self.border_style = border_style
-        self.header_style = header_style
+        self.border_style = border_style if border_style is not None else str(THEME_TOKENS["border_subtle"])
+        self.header_style = header_style if header_style is not None else str(THEME_TOKENS["table_header"])
         self.min_width = min_width
 
     def _build_fallback_table(self) -> Any:
@@ -216,47 +217,58 @@ def render_challenges_table(
         challenges: List of challenge dicts from CTFd API.
         show_files: Whether to show file count column.
     """
+    glyphs = glyphs_for_console(console)
     columns: List[Tuple[str, str, int, str, bool]] = [
-        ("#", "dim cyan", 5, "right", False),
-        ("Name", "bold white", 28, "left", True),
-        ("Category", "magenta", 14, "left", False),
-        ("Pts", "yellow", 6, "right", False),
-        ("Status", "white", 14, "left", False),
+        (t("table.col.id_hash"), str(THEME_TOKENS["muted"]), 5, "right", False),
+        (t("table.col.name"), str(THEME_TOKENS["primary"]), 28, "left", True),
+        (t("table.col.category"), str(THEME_TOKENS["accent_secondary"]), 14, "left", False),
+        (t("table.col.points"), str(THEME_TOKENS["points"]), 6, "right", False),
+        (t("table.col.status"), "", 15, "left", False),
     ]
     if show_files:
-        columns.append(("Files", "bright_black", 6, "center", False))
+        columns.append((t("table.col.files"), str(THEME_TOKENS["muted"]), 6, "center", False))
 
     rows: List[Tuple[Tuple[str, Optional[str]], ...]] = []
     for ch in challenges:
         ch_id = _fast_plain_text(ch.get("id", "?"))
         name = _fast_plain_text(ch.get("name", "Unknown"))
-        category = _fast_plain_text(ch.get("category") or "—")
+        category = _fast_plain_text(ch.get("category") or glyphs.dash)
         raw_val = ch.get("value", 0)
         points = _fast_plain_text(raw_val if raw_val is not None else 0)
         row_solved = ch.get("solved_by_me") is True
         row_team_solved = ch.get("solved_by_team") is True
 
         if row_solved:
-            status_cell: Tuple[str, Optional[str]] = ("✔ Siz Çözdünüz", "bold green")
+            status_cell: Tuple[str, Optional[str]] = (
+                f"{glyphs.solved} {t('table.status.solved_by_me')}",
+                str(THEME_TOKENS["success"]),
+            )
         elif row_team_solved:
-            status_cell = ("✔ Takım Çözdü", "bold blue")
+            status_cell = (
+                f"{glyphs.team_solved} {t('table.status.solved_by_team')}",
+                str(THEME_TOKENS["team"]),
+            )
         else:
-            status_cell = ("○ Çözülmedi", "red")
+            status_cell = (
+                f"{glyphs.unsolved} {t('table.status.unsolved')}",
+                str(THEME_TOKENS["error"]),
+            )
 
         if show_files:
             files_list = ch.get("files") or []
-            file_count = str(len(files_list)) if files_list else "—"
+            file_count = str(len(files_list)) if files_list else glyphs.dash
             rows.append(((ch_id, None), (name, None), (category, None), (points, None), status_cell, (file_count, None)))
         else:
             rows.append(((ch_id, None), (name, None), (category, None), (points, None), status_cell))
 
+    heading_style = THEME_TOKENS["heading"]
     console.print(
         _FastChallengeTable(
-            "[bold cyan]⚑ Available Challenges[/bold cyan]",
+            f"[{heading_style}]{glyphs.flag} {t('table.available_challenges')}[/{heading_style}]",
             columns,
             rows,
-            border_style="bright_black",
-            header_style="bold cyan",
+            border_style=str(THEME_TOKENS["border_subtle"]),
+            header_style=str(THEME_TOKENS["table_header"]),
         )
     )
 
@@ -271,11 +283,12 @@ def render_challenges_by_category(
         challenges: List of challenge dicts from CTFd API.
     """
     if not challenges:
-        render_info("No challenges found", "The challenge list is empty.")
+        render_info(t("table.empty_title"), t("table.empty_detail"))
         return
 
     from collections import defaultdict
 
+    glyphs = glyphs_for_console(console)
     groups: Dict[str, list] = defaultdict(list)
     total_solved = 0
     total_team_solved = 0
@@ -287,30 +300,39 @@ def render_challenges_by_category(
         elif ch.get("solved_by_team") is True:
             total_team_solved += 1
 
-    COLOURS = (
-        "cyan", "magenta", "yellow", "green", "blue",
-        "bright_cyan", "bright_magenta", "bright_yellow",
+    colours = category_palette()
+    total = len(challenges)
+    team_style = THEME_TOKENS["team"]
+    team_part = (
+        t("table.summary_team_part", team_solved=f"[{team_style}]{total_team_solved}[/{team_style}]")
+        if total_team_solved
+        else ""
     )
 
-    total = len(challenges)
-    team_part = f" · [bold blue]{total_team_solved}[/bold blue] team" if total_team_solved else ""
-
+    heading_style = THEME_TOKENS["heading"]
+    accent2_style = THEME_TOKENS["subheading"]
+    success_style = THEME_TOKENS["success"]
+    primary_style = THEME_TOKENS["primary"]
     console.print()
     console.print(
         Panel(
-            f"[bold white]{total}[/bold white] challenges across "
-            f"[bold cyan]{len(groups)}[/bold cyan] categories  ·  "
-            f"[bold green]{total_solved}[/bold green] solved{team_part}  "
-            f"[dim]({total - total_solved} remaining)[/dim]",
-            title="[bold cyan]⚑  CTF Challenges[/bold cyan]",
-            border_style="cyan",
+            t(
+                "table.summary_grouped",
+                total=f"[{primary_style}]{total}[/{primary_style}]",
+                categories=f"[{accent2_style}]{len(groups)}[/{accent2_style}]",
+                solved=f"[{success_style}]{total_solved}[/{success_style}]",
+                team_part=team_part,
+                remaining=total - total_solved,
+            ),
+            title=f"[{heading_style}]{glyphs.flag}  {t('table.ctf_challenges')}[/{heading_style}]",
+            border_style=str(THEME_TOKENS["border"]),
             expand=False,
         )
     )
     console.print()
 
     for idx, (category, chs) in enumerate(sorted(groups.items())):
-        colour = COLOURS[idx % len(COLOURS)]
+        colour = colours[idx % len(colours)]
         cat_solved = 0
         cat_pts = 0
         solved_pts = 0
@@ -325,11 +347,20 @@ def render_challenges_by_category(
             if row_solved:
                 cat_solved += 1
                 solved_pts += pts_val
-                status_cell: Tuple[str, Optional[str]] = ("✔ Siz Çözdünüz", "bold green")
+                status_cell: Tuple[str, Optional[str]] = (
+                    f"{glyphs.solved} {t('table.status.solved_by_me')}",
+                    str(THEME_TOKENS["success"]),
+                )
             elif row_team_solved:
-                status_cell = ("✔ Takım Çözdü", "bold blue")
+                status_cell = (
+                    f"{glyphs.team_solved} {t('table.status.solved_by_team')}",
+                    str(THEME_TOKENS["team"]),
+                )
             else:
-                status_cell = ("○ Çözülmedi", "red")
+                status_cell = (
+                    f"{glyphs.unsolved} {t('table.status.unsolved')}",
+                    str(THEME_TOKENS["error"]),
+                )
 
             files_list = ch.get("files") or []
             file_cnt = len(files_list)
@@ -339,28 +370,25 @@ def render_challenges_by_category(
                     (_fast_plain_text(ch.get("name", "Unknown")), None),
                     (_fast_plain_text(raw_val if raw_val is not None else 0), None),
                     status_cell,
-                    (str(file_cnt) if file_cnt else "—", None),
+                    (str(file_cnt) if file_cnt else glyphs.dash, None),
                 )
             )
 
         cat_label = _safe_markup_text(str(category).upper())
         columns: Tuple[Tuple[str, str, int, str, bool], ...] = (
-            ("ID", "dim", 5, "right", False),
-            ("Name", "bold white", 30, "left", True),
-            ("Pts", "yellow", 6, "right", False),
-            ("Status", "white", 14, "left", False),
-            ("Files", "bright_black", 5, "center", False),
+            (t("table.col.id"), str(THEME_TOKENS["muted"]), 5, "right", False),
+            (t("table.col.name"), str(THEME_TOKENS["primary"]), 30, "left", True),
+            (t("table.col.points"), str(THEME_TOKENS["points"]), 6, "right", False),
+            (t("table.col.status"), "", 15, "left", False),
+            (t("table.col.files"), str(THEME_TOKENS["muted"]), 5, "center", False),
         )
+        cat_meta = t("table.category_header_meta", solved=cat_solved, total=len(chs), earned=solved_pts, points=cat_pts)
         console.print(
             _FastChallengeTable(
-                (
-                    f"[bold {colour}]{cat_label}[/bold {colour}]  "
-                    f"[dim]{cat_solved}/{len(chs)} solved · "
-                    f"{solved_pts}/{cat_pts} pts[/dim]"
-                ),
+                f"[bold {colour}]{cat_label}[/bold {colour}]  [dim]{cat_meta}[/dim]",
                 columns,
                 rows,
-                border_style="bright_black",
+                border_style=str(THEME_TOKENS["border_subtle"]),
                 header_style=f"bold {colour}",
                 min_width=60,
             )
@@ -429,44 +457,61 @@ def render_flag_result(
 
 def render_error(message: str, details: Optional[str] = None) -> None:
     """Render an error panel."""
-    content = f"[bold white]{_safe_markup_text(redact_text(message))}[/bold white]"
+    glyphs = glyphs_for_console(console)
+    primary_style = THEME_TOKENS["primary"]
+    err_style = THEME_TOKENS["error"]
+    content = f"[{primary_style}]{_safe_markup_text(redact_text(message))}[/{primary_style}]"
     if details:
         content += f"\n[dim]{_safe_markup_text(redact_text(details), preserve_newlines=True)}[/dim]"
     console.print(
-        Panel(content, title="[bold red]✗  Error[/bold red]", style="red",
+        Panel(content, title=f"[{err_style}]{glyphs.error}  {t('alert.error')}[/{err_style}]", style="red",
               expand=False, padding=(0, 2))
     )
 
 
 def render_success(message: str, details: Optional[str] = None) -> None:
     """Render a success panel."""
-    content = f"[bold white]{_safe_markup_text(message)}[/bold white]"
+    glyphs = glyphs_for_console(console)
+    primary_style = THEME_TOKENS["primary"]
+    ok_style = THEME_TOKENS["success"]
+    content = f"[{primary_style}]{_safe_markup_text(message)}[/{primary_style}]"
     if details:
         content += f"\n[dim]{_safe_markup_text(details, preserve_newlines=True)}[/dim]"
     console.print(
-        Panel(content, title="[bold green]✔  Success[/bold green]", style="green",
+        Panel(content, title=f"[{ok_style}]{glyphs.success}  {t('alert.success')}[/{ok_style}]", style="green",
               expand=False, padding=(0, 2))
     )
 
 
 def render_info(message: str, details: Optional[str] = None) -> None:
     """Render an info panel."""
-    content = f"[bold white]{_safe_markup_text(message)}[/bold white]"
+    glyphs = glyphs_for_console(console)
+    primary_style = THEME_TOKENS["primary"]
+    info_style = THEME_TOKENS["info"]
+    content = f"[{primary_style}]{_safe_markup_text(message)}[/{primary_style}]"
     if details:
         content += f"\n[dim]{_safe_markup_text(details, preserve_newlines=True)}[/dim]"
     console.print(
-        Panel(content, title="[bold blue]ℹ  Info[/bold blue]", style="blue",
-              expand=False, padding=(0, 2))
+        Panel(
+            content,
+            title=f"[{info_style}]{glyphs.info}  {t('alert.info')}[/{info_style}]",
+            border_style=str(THEME_TOKENS["accent_secondary"]),
+            expand=False,
+            padding=(0, 2),
+        )
     )
 
 
 def render_warning(message: str, details: Optional[str] = None) -> None:
     """Render a warning panel."""
-    content = f"[bold white]{_safe_markup_text(redact_text(message))}[/bold white]"
+    glyphs = glyphs_for_console(console)
+    primary_style = THEME_TOKENS["primary"]
+    warn_style = THEME_TOKENS["warning"]
+    content = f"[{primary_style}]{_safe_markup_text(redact_text(message))}[/{primary_style}]"
     if details:
         content += f"\n[dim]{_safe_markup_text(redact_text(details), preserve_newlines=True)}[/dim]"
     console.print(
-        Panel(content, title="[bold yellow]⚠  Warning[/bold yellow]", style="yellow",
+        Panel(content, title=f"[{warn_style}]{glyphs.warning}  {t('alert.warning')}[/{warn_style}]", style="yellow",
               expand=False, padding=(0, 2))
     )
 
@@ -807,11 +852,12 @@ def _fmt_size(n: int) -> str:
 # ─── Header / Misc ────────────────────────────────────────────────────────────
 
 def print_header(text: str) -> None:
-    """Print a bold cyan rule header."""
+    """Print a restrained EMBER rule header."""
     from rich.rule import Rule
 
+    heading_style = THEME_TOKENS["heading"]
     console.print()
-    console.print(Rule(f"[bold cyan]{_safe_markup_text(text)}[/bold cyan]", style="cyan"))
+    console.print(Rule(f"[{heading_style}]{_safe_markup_text(text)}[/{heading_style}]", style=str(THEME_TOKENS["accent"])))
     console.print()
 
 
@@ -833,49 +879,60 @@ def render_doctor_report(report: Any) -> None:
     from rich.table import Table
 
     severity_styles = {
-        "PASS": ("PASS", "bold green"),
-        "WARNING": ("WARNING", "bold yellow"),
-        "FAIL": ("FAIL", "bold red"),
-        "NOT_APPLICABLE": ("N/A", "dim"),
+        "PASS": (t("doctor.sev.PASS"), str(THEME_TOKENS["success"])),
+        "WARNING": (t("doctor.sev.WARNING"), str(THEME_TOKENS["warning"])),
+        "FAIL": (t("doctor.sev.FAIL"), str(THEME_TOKENS["error"])),
+        "NOT_APPLICABLE": (t("doctor.sev.NOT_APPLICABLE"), str(THEME_TOKENS["muted"])),
     }
 
-    ws_display = _safe_markup_text(redact_text(str(report.workspace_root))) if report.workspace_root else "none"
-    console.print(
-        f"\n[bold cyan]Local Diagnostics[/bold cyan] "
-        f"[dim](v{_safe_markup_text(report.app_version)} | Python {_safe_markup_text(report.python_version)} | "
-        f"workspace: {ws_display})[/dim]"
+    ws_display = (
+        _safe_markup_text(redact_text(str(report.workspace_root)))
+        if report.workspace_root
+        else t("doctor.workspace_none")
     )
+    heading_style = THEME_TOKENS["heading"]
+    meta_txt = t(
+        "doctor.header_meta",
+        app_version=_safe_markup_text(report.app_version),
+        python_version=_safe_markup_text(report.python_version),
+        workspace=ws_display,
+    )
+    console.print(f"\n[{heading_style}]{t('doctor.title')}[/{heading_style}] [dim]{meta_txt}[/dim]")
 
     table = Table(
-        border_style="bright_black",
-        header_style="bold cyan",
+        border_style=str(THEME_TOKENS["border_subtle"]),
+        header_style=str(THEME_TOKENS["table_header"]),
         show_lines=False,
         expand=False,
     )
-    table.add_column("Check", style="bold white", width=24)
-    table.add_column("Status", width=9)
-    table.add_column("Finding & Remediation", style="white")
+    table.add_column(t("doctor.col.check"), style=str(THEME_TOKENS["primary"]), width=24)
+    table.add_column(t("doctor.col.status"), width=10)
+    table.add_column(t("doctor.col.finding"))
 
     for chk in report.checks:
         sev_val = chk.severity.value if hasattr(chk.severity, "value") else str(chk.severity)
-        badge_text, style = severity_styles.get(sev_val, (sev_val, "white"))
+        badge_text, style = severity_styles.get(sev_val, (sev_val, ""))
         finding = _safe_markup_text(redact_text(chk.summary))
         if chk.remediation:
-            finding = f"{finding}\n[dim]Fix: {_safe_markup_text(redact_text(chk.remediation))}[/dim]"
+            fix_line = t("doctor.fix_prefix", remediation=_safe_markup_text(redact_text(chk.remediation)))
+            finding = f"{finding}\n[dim]{fix_line}[/dim]"
+        badge_markup = f"[{style}]{badge_text}[/{style}]" if style else badge_text
         table.add_row(
             _safe_markup_text(chk.id),
-            f"[{style}]{badge_text}[/{style}]",
+            badge_markup,
             finding,
         )
 
     console.print(table)
     counts = report.counts
-    console.print(
-        f"[dim]Summary: {counts.get('pass', 0)} pass, "
-        f"{counts.get('warning', 0)} warning, "
-        f"{counts.get('fail', 0)} fail, "
-        f"{counts.get('not_applicable', 0)} n/a[/dim]\n"
+    summary_txt = t(
+        "doctor.summary",
+        pass_count=counts.get("pass", 0),
+        warning_count=counts.get("warning", 0),
+        fail_count=counts.get("fail", 0),
+        na_count=counts.get("not_applicable", 0),
     )
+    console.print(f"[dim]{summary_txt}[/dim]\n")
 
 
 def render_status_report(report: Any) -> None:
@@ -884,60 +941,82 @@ def render_status_report(report: Any) -> None:
 
     if not report.workspace_found:
         for err in report.errors:
-            render_error("Workspace Status", redact_text(err))
+            render_error(t("status.title"), redact_text(err))
         return
 
-    event_disp = _safe_markup_text(redact_text(report.event_name or "<not set>"))
-    origin_disp = _safe_markup_text(sanitize_url(report.event_origin)) if report.event_origin else "<unavailable>"
+    event_disp = _safe_markup_text(redact_text(report.event_name or t("status.val.not_set")))
+    origin_disp = (
+        _safe_markup_text(sanitize_url(report.event_origin))
+        if report.event_origin
+        else t("status.val.unavailable")
+    )
     ws_disp = _safe_markup_text(redact_text(str(report.workspace_root)))
 
+    if report.config_valid:
+        cfg_state = t("status.val.valid")
+    elif report.config_valid is False:
+        cfg_state = t("status.val.invalid")
+    else:
+        cfg_state = t("status.val.unknown")
+
     lines = [
-        f"[bold]Workspace:[/bold]      {ws_disp}",
-        f"[bold]Event:[/bold]          {event_disp} ({origin_disp})",
-        f"[bold]Config:[/bold]         {_safe_markup_text(report.config_source)} "
-        f"({'valid' if report.config_valid else 'invalid' if report.config_valid is False else 'unknown'})",
+        f"[bold]{t('status.label.workspace')}[/bold]      {ws_disp}",
+        f"[bold]{t('status.label.event')}[/bold]          {event_disp} ({origin_disp})",
+        f"[bold]{t('status.label.config')}[/bold]         {_safe_markup_text(report.config_source)} ({cfg_state})",
     ]
     if report.current_challenge_relpath:
         cid_txt = f"#{report.current_challenge_id} " if report.current_challenge_id else ""
         cname = report.current_challenge_name or ""
         lines.append(
-            f"[bold]Current Dir:[/bold]    {_safe_markup_text(redact_text(report.current_challenge_relpath))} "
+            f"[bold]{t('status.label.current_dir')}[/bold]    "
+            f"{_safe_markup_text(redact_text(report.current_challenge_relpath))} "
             f"({cid_txt}{_safe_markup_text(redact_text(cname))})"
         )
 
     if report.local_challenges_available and report.local_challenges_total is not None:
-        local_line = (
-            f"{report.local_challenges_solved}/{report.local_challenges_total} solved "
-            f"({report.local_challenges_unsolved} unsolved)"
+        local_line = t(
+            "status.local_line",
+            solved=report.local_challenges_solved,
+            total=report.local_challenges_total,
+            unsolved=report.local_challenges_unsolved,
         )
         if report.local_scan_truncated:
-            local_line += " (partial)"
+            local_line += t("status.local_partial")
         if report.local_metadata_errors:
-            local_line += f" ({report.local_metadata_errors} metadata error(s))"
+            local_line += t("status.local_meta_errors", count=report.local_metadata_errors)
     else:
-        local_line = "unavailable"
-    lines.append(f"[bold]Local Metadata:[/bold] {local_line}")
+        local_line = t("status.val.plain_unavailable")
+    lines.append(f"[bold]{t('status.label.local_metadata')}[/bold] {local_line}")
 
     if report.cache_available and report.cache_challenges_total is not None:
-        freshness = "stale" if report.cache_is_stale else "fresh"
-        prov = "legacy" if report.cache_is_legacy else (sanitize_url(report.cache_event_origin) if report.cache_event_origin else "unverified")
-        cache_line = (
-            f"{report.cache_challenges_solved}/{report.cache_challenges_total} solved "
-            f"({report.cache_earned_points}/{report.cache_total_points} pts) "
-            f"({freshness}, origin: {_safe_markup_text(prov)})"
+        freshness = t("status.val.stale") if report.cache_is_stale else t("status.val.fresh")
+        prov = (
+            t("status.val.legacy")
+            if report.cache_is_legacy
+            else (sanitize_url(report.cache_event_origin) if report.cache_event_origin else t("status.val.unverified"))
+        )
+        cache_line = t(
+            "status.cache_line",
+            solved=report.cache_challenges_solved,
+            total=report.cache_challenges_total,
+            earned=report.cache_earned_points,
+            points=report.cache_total_points,
+            freshness=freshness,
+            origin=_safe_markup_text(prov),
         )
         if report.cache_last_sync_at:
-            cache_line += f" synced {_safe_markup_text(report.cache_last_sync_at)}"
+            cache_line += t("status.cache_synced", timestamp=_safe_markup_text(report.cache_last_sync_at))
     else:
         cache_line = _safe_markup_text(report.cache_status)
-    lines.append(f"[bold]Offline Cache:[/bold]  {cache_line}")
+    lines.append(f"[bold]{t('status.label.offline_cache')}[/bold]  {cache_line}")
 
+    heading_style = THEME_TOKENS["heading"]
     console.print()
     console.print(
         Panel(
             "\n".join(lines),
-            title="[bold cyan]Workspace Status[/bold cyan]",
-            border_style="cyan",
+            title=f"[{heading_style}]{t('status.title')}[/{heading_style}]",
+            border_style=str(THEME_TOKENS["border"]),
             expand=False,
             padding=(1, 2),
         )
@@ -945,31 +1024,31 @@ def render_status_report(report: Any) -> None:
 
     if report.local_categories:
         local_table = Table(
-            title="[bold]Local Categories[/bold]",
-            border_style="bright_black",
-            header_style="bold cyan",
+            title=f"[{THEME_TOKENS['subheading']}]{t('status.table.local_categories')}[/{THEME_TOKENS['subheading']}]",
+            border_style=str(THEME_TOKENS["border_subtle"]),
+            header_style=str(THEME_TOKENS["table_header"]),
             show_lines=False,
             expand=False,
         )
-        local_table.add_column("Category", style="bold magenta", width=20)
-        local_table.add_column("Total", width=7, justify="right")
-        local_table.add_column("Solved", style="green", width=7, justify="right")
+        local_table.add_column(t("status.col.category"), style=str(THEME_TOKENS["accent_secondary"]), width=20)
+        local_table.add_column(t("status.col.total"), width=7, justify="right")
+        local_table.add_column(t("status.col.solved"), style=str(THEME_TOKENS["success"]), width=7, justify="right")
         for row in report.local_categories:
             local_table.add_row(_safe_markup_text(redact_text(row.category)), str(row.total), str(row.solved))
         console.print(local_table)
 
     if report.cache_categories:
         cache_table = Table(
-            title="[bold]Cached Categories[/bold]",
-            border_style="bright_black",
-            header_style="bold cyan",
+            title=f"[{THEME_TOKENS['subheading']}]{t('status.table.cached_categories')}[/{THEME_TOKENS['subheading']}]",
+            border_style=str(THEME_TOKENS["border_subtle"]),
+            header_style=str(THEME_TOKENS["table_header"]),
             show_lines=False,
             expand=False,
         )
-        cache_table.add_column("Category", style="bold magenta", width=20)
-        cache_table.add_column("Total", width=7, justify="right")
-        cache_table.add_column("Solved", style="green", width=7, justify="right")
-        cache_table.add_column("Points", style="yellow", width=9, justify="right")
+        cache_table.add_column(t("status.col.category"), style=str(THEME_TOKENS["accent_secondary"]), width=20)
+        cache_table.add_column(t("status.col.total"), width=7, justify="right")
+        cache_table.add_column(t("status.col.solved"), style=str(THEME_TOKENS["success"]), width=7, justify="right")
+        cache_table.add_column(t("status.col.points"), style=str(THEME_TOKENS["points"]), width=9, justify="right")
         for row in report.cache_categories:
             cache_table.add_row(
                 _safe_markup_text(redact_text(row.category)),
@@ -980,7 +1059,7 @@ def render_status_report(report: Any) -> None:
         console.print(cache_table)
 
     for warn in report.warnings:
-        render_warning("Status Warning", redact_text(warn))
+        render_warning(t("status.warning_title"), redact_text(warn))
     for err in report.errors:
-        render_error("Status Error", redact_text(err))
+        render_error(t("status.error_title"), redact_text(err))
     console.print()
