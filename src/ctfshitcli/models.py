@@ -8,6 +8,7 @@ Zero Click, Rich, UI, or network-client dependencies.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
@@ -19,19 +20,26 @@ if TYPE_CHECKING:
 __all__ = [
     "BulkPullResult",
     "BulkSubmissionWorkflowResult",
+    "CachedCategoryCount",
     "CategorySummaryResult",
     "CategorySummaryRow",
     "ChallengeIdentityResolution",
     "ChallengePullFailure",
     "ConfigUpdateResult",
+    "DiagnosticCheck",
+    "DiagnosticSeverity",
+    "DoctorReport",
     "FlagSubmissionResult",
     "HistoryLoadResult",
+    "LocalCategoryCount",
     "ManualSubmissionResult",
     "OfflineChallengeListResult",
     "OnlineChallengeListResult",
     "SinglePullResult",
     "SubmissionHistoryLookupResult",
     "SyncOfflineResult",
+    "WorkspaceStatusLimits",
+    "WorkspaceStatusReport",
 ]
 
 
@@ -339,3 +347,121 @@ class ConfigUpdateResult:
     is_sensitive: bool = False
     cache_identity_mismatch: bool = False
     warnings: Tuple[str, ...] = ()
+
+
+class DiagnosticSeverity(str, Enum):
+    """Severity levels for local diagnostic checks."""
+
+    PASS = "PASS"
+    WARNING = "WARNING"
+    FAIL = "FAIL"
+    NOT_APPLICABLE = "NOT_APPLICABLE"
+
+
+@dataclass(frozen=True)
+class DiagnosticCheck:
+    """Single read-only local diagnostic check result."""
+
+    id: str
+    title: str
+    severity: DiagnosticSeverity
+    summary: str
+    remediation: Optional[str] = None
+    details: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class DoctorReport:
+    """Aggregated local diagnostic report for `ctf doctor`."""
+
+    overall_status: str  # "ok" | "warning" | "error"
+    exit_code: int
+    app_version: str
+    python_version: str
+    cwd: Path
+    workspace_root: Optional[Path]
+    checks: Tuple[DiagnosticCheck, ...]
+    counts: Dict[str, int]
+    warnings: Tuple[str, ...] = ()
+    errors: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class WorkspaceStatusLimits:
+    """Finite resource boundaries enforced during local workspace status inspection."""
+
+    max_visited_entries: int = 5_000
+    max_traversal_depth: int = 16
+    max_discovered_metadata_files: int = 1_000
+    max_meta_bytes: int = 1 * 1024 * 1024
+
+    def __post_init__(self) -> None:
+        for name in (
+            "max_visited_entries",
+            "max_traversal_depth",
+            "max_discovered_metadata_files",
+            "max_meta_bytes",
+        ):
+            val = getattr(self, name)
+            if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+                raise ValueError(f"{name} must be a positive integer, got {val!r}")
+
+
+@dataclass(frozen=True)
+class LocalCategoryCount:
+    """Local workspace challenge count summary for a single category."""
+
+    category: str
+    total: int
+    solved: int
+
+
+@dataclass(frozen=True)
+class CachedCategoryCount:
+    """Offline cache challenge summary for a single category."""
+
+    category: str
+    total: int
+    solved: int
+    points: int
+
+
+@dataclass(frozen=True)
+class WorkspaceStatusReport:
+    """Aggregated read-only local workspace and offline cache status (`ctf status`)."""
+
+    status: str  # "ok" | "warning" | "partial" | "error"
+    exit_code: int
+    workspace_found: bool
+    workspace_root: Optional[Path]
+    cwd: Path
+    current_challenge_relpath: Optional[str] = None
+    current_challenge_id: Optional[int] = None
+    current_challenge_name: Optional[str] = None
+    config_available: bool = False
+    config_valid: Optional[bool] = None
+    config_source: str = "missing"  # "workspace" | "env" | "missing" | "invalid"
+    event_name: Optional[str] = None
+    event_origin: Optional[str] = None
+    local_challenges_available: bool = False
+    local_challenges_total: Optional[int] = None
+    local_challenges_solved: Optional[int] = None
+    local_challenges_unsolved: Optional[int] = None
+    local_metadata_errors: int = 0
+    local_scan_truncated: bool = False
+    local_categories: Tuple[LocalCategoryCount, ...] = ()
+    cache_status: str = "missing"
+    cache_available: bool = False
+    cache_challenges_total: Optional[int] = None
+    cache_challenges_solved: Optional[int] = None
+    cache_earned_points: Optional[int] = None
+    cache_total_points: Optional[int] = None
+    cache_last_sync_at: Optional[str] = None
+    cache_is_stale: Optional[bool] = None
+    cache_is_legacy: Optional[bool] = None
+    cache_event_origin: Optional[str] = None
+    cache_event_name: Optional[str] = None
+    cache_team_state: Optional[str] = None
+    cache_categories: Tuple[CachedCategoryCount, ...] = ()
+    warnings: Tuple[str, ...] = ()
+    errors: Tuple[str, ...] = ()

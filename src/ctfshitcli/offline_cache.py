@@ -170,6 +170,7 @@ class CacheMetadata:
     is_legacy: bool
     is_stale: bool
     row_count: int
+    schema_version: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -820,6 +821,7 @@ class OfflineCache:
             is_legacy=is_legacy,
             is_stale=is_stale,
             row_count=resolved_count,
+            schema_version=meta.get("schema_version"),
         )
 
     def get_metadata(self) -> CacheMetadata:
@@ -853,6 +855,100 @@ class OfflineCache:
                 row_count=len(challenges) if category is None else None,
             )
             return challenges, cache_meta
+
+    def get_status_summary(self) -> Tuple[List[Dict[str, Any]], CacheMetadata]:
+        """Read aggregated per-category summary and CacheMetadata within one SQLite snapshot."""
+        conn = self._require_open()
+        with self._read_transaction(conn):
+            meta = self._read_meta_dict(conn)
+            self._verify_origin_in_snapshot(meta)
+
+            step_interval = min(1000, self.limits.max_query_steps)
+            steps_executed = [0]
+
+            def _progress() -> int:
+                steps_executed[0] += step_interval
+                return 1 if steps_executed[0] >= self.limits.max_query_steps else 0
+
+            cursor: Optional[sqlite3.Cursor] = None
+            conn.set_progress_handler(_progress, step_interval)
+            try:
+                cursor = conn.cursor()
+                cursor.row_factory = None
+                limit_plus_one = self.limits.max_result_rows + 1
+                cursor.execute(
+                    "SELECT id, category, value, solved_by_me FROM challenges LIMIT ?;",
+                    (limit_plus_one,),
+                )
+
+                max_rows = self.limits.max_result_rows
+                max_category_bytes = self.limits.max_category_bytes
+                max_result_bytes = self.limits.max_result_bytes
+                total_rows = 0
+                total_bytes = 0
+                by_category: Dict[str, Dict[str, Any]] = {}
+
+                for cid_raw, cat_raw, val_raw, sbm_raw in cursor:
+                    if total_rows >= max_rows:
+                        raise CacheResourceLimitError(
+                            f"Cached query exceeded maximum result row limit ({max_rows})."
+                        )
+                    cid = _validate_positive_int(cid_raw, "challenges.id")
+                    cat, cat_bytes = _validate_text_field_len(
+                        cat_raw, "challenges.category", max_category_bytes
+                    )
+                    val = _validate_non_negative_int(val_raw, "challenges.value")
+                    if sbm_raw not in (0, 1):
+                        raise CacheValidationError(f"Challenge #{cid} has invalid solved flag state.")
+
+                    total_rows += 1
+                    total_bytes += cat_bytes + 32
+                    if total_bytes > max_result_bytes:
+                        raise CacheResourceLimitError(
+                            f"Cached query output exceeds byte limit ({max_result_bytes} bytes)."
+                        )
+
+                    cat_key = cat or "Uncategorized"
+                    bucket = by_category.get(cat_key)
+                    if bucket is None:
+                        bucket = {
+                            "category": cat_key,
+                            "total": 0,
+                            "solved": 0,
+                            "points": 0,
+                            "earned_points": 0,
+                        }
+                        by_category[cat_key] = bucket
+                    bucket["total"] += 1
+                    bucket["points"] += val
+                    if sbm_raw == 1:
+                        bucket["solved"] += 1
+                        bucket["earned_points"] += val
+
+                rows = [by_category[k] for k in sorted(by_category)]
+                cache_meta = self._build_metadata(conn, meta, row_count=total_rows)
+                return rows, cache_meta
+            except sqlite3.OperationalError as exc:
+                if "interrupted" in str(exc).lower():
+                    raise CacheResourceLimitError("Offline cache query exceeded execution step limit.") from exc
+                if _is_locked_error(exc):
+                    raise CacheLockedError(f"Offline cache read locked: {exc}") from exc
+                if _is_corrupt_error(exc):
+                    raise CacheCorruptError(f"Offline cache database is corrupt: {exc}") from exc
+                raise
+            except sqlite3.DatabaseError as exc:
+                if _is_corrupt_error(exc):
+                    raise CacheCorruptError(f"Offline cache database is corrupt: {exc}") from exc
+                raise
+            finally:
+                try:
+                    if cursor is not None:
+                        try:
+                            cursor.close()
+                        except sqlite3.Error:
+                            pass
+                finally:
+                    conn.set_progress_handler(None, 0)
 
     def get_challenges(
         self, category: Optional[str] = None

@@ -59,6 +59,9 @@ def test_services_import_without_cli_or_click(tmp_path: Path, optimize: bool) ->
         "ctfshitcli.services.challenges",
         "ctfshitcli.services.submissions",
         "ctfshitcli.services.configuration",
+        "ctfshitcli.services.diagnostics",
+        "ctfshitcli.services.status",
+        "ctfshitcli.output_json",
     ]
     forbidden = [
         "ctfshitcli.cli",
@@ -75,7 +78,7 @@ def test_services_import_without_cli_or_click(tmp_path: Path, optimize: bool) ->
 def test_exceptions_and_models_import_without_aiohttp(tmp_path: Path, optimize: bool) -> None:
     """Importing exceptions, models, or submission_outcomes does not import aiohttp."""
     _run_import_probe(
-        ["ctfshitcli.exceptions", "ctfshitcli.models", "ctfshitcli.submission_outcomes"],
+        ["ctfshitcli.exceptions", "ctfshitcli.models", "ctfshitcli.submission_outcomes", "ctfshitcli.output_json"],
         ["aiohttp", "click", "rich", "ctfshitcli.ui_renderer"],
         tmp_path,
         optimize=optimize,

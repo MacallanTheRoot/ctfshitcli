@@ -36,6 +36,8 @@ EXPECTED_TOP_LEVEL_ORDER = [
     "sync",
     "script",
     "ai",
+    "doctor",
+    "status",
 ]
 
 EXPECTED_MODULE_MAP = {
@@ -57,12 +59,14 @@ EXPECTED_MODULE_MAP = {
     "export": "ctfshitcli.commands.export",
     "script": "ctfshitcli.commands.script",
     "ai": "ctfshitcli.commands.ai",
+    "doctor": "ctfshitcli.commands.doctor",
+    "status": "ctfshitcli.commands.status",
 }
 
 
 @pytest.mark.cli
-def test_all_18_commands_and_6_subcommands_registered_with_module_ownership() -> None:
-    """All 18 top-level commands and 6 nested commands are registered once in exact order."""
+def test_all_20_commands_and_6_subcommands_registered_with_module_ownership() -> None:
+    """All 20 top-level commands and 6 nested commands are registered once in exact order."""
     assert list(cli.commands.keys()) == EXPECTED_TOP_LEVEL_ORDER
     assert [cmd.name for cmd in TOP_LEVEL_COMMANDS] == EXPECTED_TOP_LEVEL_ORDER
 

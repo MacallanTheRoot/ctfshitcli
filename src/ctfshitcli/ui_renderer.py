@@ -20,7 +20,7 @@ from rich.markup import escape
 from rich.panel import Panel
 from rich.text import Text
 
-from ctfshitcli.security import REDACTED_PLACEHOLDER, redact_value, sanitize_url, strip_control_chars
+from ctfshitcli.security import REDACTED_PLACEHOLDER, redact_text, redact_value, sanitize_url, strip_control_chars
 
 # ─── Global Console ───────────────────────────────────────────────────────────
 # force_terminal=True ensures colours render in all environments
@@ -823,3 +823,164 @@ def print_loading(message: str) -> None:
 def clear_line() -> None:
     """Clear the current terminal line."""
     console.print(" " * 100, end="\r")
+
+
+# ─── Diagnostics & Workspace Status (Phase 6A) ────────────────────────────────
+
+
+def render_doctor_report(report: Any) -> None:
+    """Render local diagnostic checks as a restrained Rich table and summary."""
+    from rich.table import Table
+
+    severity_styles = {
+        "PASS": ("PASS", "bold green"),
+        "WARNING": ("WARNING", "bold yellow"),
+        "FAIL": ("FAIL", "bold red"),
+        "NOT_APPLICABLE": ("N/A", "dim"),
+    }
+
+    ws_display = _safe_markup_text(redact_text(str(report.workspace_root))) if report.workspace_root else "none"
+    console.print(
+        f"\n[bold cyan]Local Diagnostics[/bold cyan] "
+        f"[dim](v{_safe_markup_text(report.app_version)} | Python {_safe_markup_text(report.python_version)} | "
+        f"workspace: {ws_display})[/dim]"
+    )
+
+    table = Table(
+        border_style="bright_black",
+        header_style="bold cyan",
+        show_lines=False,
+        expand=False,
+    )
+    table.add_column("Check", style="bold white", width=24)
+    table.add_column("Status", width=9)
+    table.add_column("Finding & Remediation", style="white")
+
+    for chk in report.checks:
+        sev_val = chk.severity.value if hasattr(chk.severity, "value") else str(chk.severity)
+        badge_text, style = severity_styles.get(sev_val, (sev_val, "white"))
+        finding = _safe_markup_text(redact_text(chk.summary))
+        if chk.remediation:
+            finding = f"{finding}\n[dim]Fix: {_safe_markup_text(redact_text(chk.remediation))}[/dim]"
+        table.add_row(
+            _safe_markup_text(chk.id),
+            f"[{style}]{badge_text}[/{style}]",
+            finding,
+        )
+
+    console.print(table)
+    counts = report.counts
+    console.print(
+        f"[dim]Summary: {counts.get('pass', 0)} pass, "
+        f"{counts.get('warning', 0)} warning, "
+        f"{counts.get('fail', 0)} fail, "
+        f"{counts.get('not_applicable', 0)} n/a[/dim]\n"
+    )
+
+
+def render_status_report(report: Any) -> None:
+    """Render local workspace and offline cache status in a restrained Rich layout."""
+    from rich.table import Table
+
+    if not report.workspace_found:
+        for err in report.errors:
+            render_error("Workspace Status", redact_text(err))
+        return
+
+    event_disp = _safe_markup_text(redact_text(report.event_name or "<not set>"))
+    origin_disp = _safe_markup_text(sanitize_url(report.event_origin)) if report.event_origin else "<unavailable>"
+    ws_disp = _safe_markup_text(redact_text(str(report.workspace_root)))
+
+    lines = [
+        f"[bold]Workspace:[/bold]      {ws_disp}",
+        f"[bold]Event:[/bold]          {event_disp} ({origin_disp})",
+        f"[bold]Config:[/bold]         {_safe_markup_text(report.config_source)} "
+        f"({'valid' if report.config_valid else 'invalid' if report.config_valid is False else 'unknown'})",
+    ]
+    if report.current_challenge_relpath:
+        cid_txt = f"#{report.current_challenge_id} " if report.current_challenge_id else ""
+        cname = report.current_challenge_name or ""
+        lines.append(
+            f"[bold]Current Dir:[/bold]    {_safe_markup_text(redact_text(report.current_challenge_relpath))} "
+            f"({cid_txt}{_safe_markup_text(redact_text(cname))})"
+        )
+
+    if report.local_challenges_available and report.local_challenges_total is not None:
+        local_line = (
+            f"{report.local_challenges_solved}/{report.local_challenges_total} solved "
+            f"({report.local_challenges_unsolved} unsolved)"
+        )
+        if report.local_scan_truncated:
+            local_line += " (partial)"
+        if report.local_metadata_errors:
+            local_line += f" ({report.local_metadata_errors} metadata error(s))"
+    else:
+        local_line = "unavailable"
+    lines.append(f"[bold]Local Metadata:[/bold] {local_line}")
+
+    if report.cache_available and report.cache_challenges_total is not None:
+        freshness = "stale" if report.cache_is_stale else "fresh"
+        prov = "legacy" if report.cache_is_legacy else (report.cache_event_origin or "verified")
+        cache_line = (
+            f"{report.cache_challenges_solved}/{report.cache_challenges_total} solved "
+            f"({report.cache_earned_points}/{report.cache_total_points} pts) "
+            f"({freshness}, origin: {_safe_markup_text(prov)})"
+        )
+        if report.cache_last_sync_at:
+            cache_line += f" synced {_safe_markup_text(report.cache_last_sync_at)}"
+    else:
+        cache_line = _safe_markup_text(report.cache_status)
+    lines.append(f"[bold]Offline Cache:[/bold]  {cache_line}")
+
+    console.print()
+    console.print(
+        Panel(
+            "\n".join(lines),
+            title="[bold cyan]Workspace Status[/bold cyan]",
+            border_style="cyan",
+            expand=False,
+            padding=(1, 2),
+        )
+    )
+
+    if report.local_categories:
+        local_table = Table(
+            title="[bold]Local Categories[/bold]",
+            border_style="bright_black",
+            header_style="bold cyan",
+            show_lines=False,
+            expand=False,
+        )
+        local_table.add_column("Category", style="bold magenta", width=20)
+        local_table.add_column("Total", width=7, justify="right")
+        local_table.add_column("Solved", style="green", width=7, justify="right")
+        for row in report.local_categories:
+            local_table.add_row(_safe_markup_text(redact_text(row.category)), str(row.total), str(row.solved))
+        console.print(local_table)
+
+    if report.cache_categories:
+        cache_table = Table(
+            title="[bold]Cached Categories[/bold]",
+            border_style="bright_black",
+            header_style="bold cyan",
+            show_lines=False,
+            expand=False,
+        )
+        cache_table.add_column("Category", style="bold magenta", width=20)
+        cache_table.add_column("Total", width=7, justify="right")
+        cache_table.add_column("Solved", style="green", width=7, justify="right")
+        cache_table.add_column("Points", style="yellow", width=9, justify="right")
+        for row in report.cache_categories:
+            cache_table.add_row(
+                _safe_markup_text(redact_text(row.category)),
+                str(row.total),
+                str(row.solved),
+                str(row.points),
+            )
+        console.print(cache_table)
+
+    for warn in report.warnings:
+        render_warning("Status Warning", redact_text(warn))
+    for err in report.errors:
+        render_error("Status Error", redact_text(err))
+    console.print()

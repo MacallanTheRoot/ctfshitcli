@@ -39,7 +39,7 @@ def test_phase4_entrypoints_commands_and_banner_compatibility(
     cli_runner: CliRunner,
     tmp_path: Path,
 ) -> None:
-    """All entrypoints, 18 top-level commands, 6 nested commands, hidden scrape, and single banner hold."""
+    """All entrypoints, 20 top-level commands, 6 nested commands, hidden scrape, and single banner hold."""
     assert csl_ctf_entry._bootstrap() is sys.modules["ctfshitcli.cli"]
     assert csl_ctf_entry.main is cli_main
     assert root_main.main is cli_main
@@ -64,6 +64,8 @@ def test_phase4_entrypoints_commands_and_banner_compatibility(
         "sync",
         "script",
         "ai",
+        "doctor",
+        "status",
     ]
     assert list(cli.commands.keys()) == expected_top
 

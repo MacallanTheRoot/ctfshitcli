@@ -90,6 +90,9 @@ class CSCGroup(click.Group):
         return super().get_help(ctx)
 
 
+_READ_ONLY_NO_FILE_LOG_COMMANDS = frozenset({"doctor", "status"})
+
+
 @click.group(
     cls=CSCGroup,
     context_settings={"help_option_names": ["-h", "--help"], "max_content_width": 100},
@@ -113,7 +116,20 @@ class CSCGroup(click.Group):
 @click.pass_context
 def cli(ctx: click.Context, env: Optional[Path], log_level: str) -> None:
     """CSC-CtfShitCli — CTFd workspace and API management."""
-    _setup_logging(log_level)
+    if ctx.invoked_subcommand in _READ_ONLY_NO_FILE_LOG_COMMANDS:
+        root_logger = logging.getLogger()
+        suspended = [h for h in list(root_logger.handlers) if isinstance(h, _CTFFileHandler)]
+        for handler in suspended:
+            root_logger.removeHandler(handler)
+        if suspended:
+            def _restore_file_handlers() -> None:
+                for handler in suspended:
+                    if handler not in root_logger.handlers:
+                        root_logger.addHandler(handler)
+
+            ctx.call_on_close(_restore_file_handlers)
+    else:
+        _setup_logging(log_level)
     ctx.ensure_object(dict)
     ctx.obj["env"] = env
     ctx.obj["log_level"] = log_level
