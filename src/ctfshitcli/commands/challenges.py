@@ -293,15 +293,17 @@ def cmd_list(
                     )
                 sys.exit(1)
             sys.exit(1 if result.status in ("missing", "error") else 0)
-        filter_desc = redact_text(_format_offline_filter_desc(category, clean_search, solved_filter))
+        filter_desc = redact_text(_format_offline_filter_desc(category, clean_search, solved_filter)).strip()
         if result.status == "missing":
             render_error(t("offline.no_cache_title"), t("offline.no_cache_detail"))
             sys.exit(1)
         if result.status == "empty_snapshot":
-            render_info(
-                t("offline.no_challenges_title"),
-                t("offline.no_challenges_empty_snapshot", filter_desc=filter_desc),
+            msg = (
+                t("offline.no_challenges_empty_snapshot", filter_desc=filter_desc)
+                if filter_desc
+                else t("offline.no_challenges_empty_snapshot_plain")
             )
+            render_info(t("offline.no_challenges_title"), msg)
             sys.exit(0)
         if result.status == "error":
             render_error(
@@ -310,10 +312,12 @@ def cmd_list(
             )
             sys.exit(1)
         if result.status == "empty_filtered":
-            render_info(
-                t("offline.no_challenges_title"),
-                t("offline.no_challenges_filtered", filter_desc=filter_desc),
+            msg = (
+                t("offline.no_challenges_filtered", filter_desc=filter_desc)
+                if filter_desc
+                else t("offline.no_challenges_filtered_plain")
             )
+            render_info(t("offline.no_challenges_title"), msg)
             sys.exit(0)
 
         if interactive:
