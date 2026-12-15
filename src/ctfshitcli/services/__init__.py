@@ -10,12 +10,14 @@ if TYPE_CHECKING:
         build_cache_notes,
         build_download_policies,
         compute_challenge_stats,
+        filter_offline_challenges,
         list_challenges_offline,
         list_challenges_online,
         pull_all_challenges,
         pull_single_challenge,
         resolve_pull_challenge_id,
         summarize_categories,
+        validate_offline_search_query,
     )
     from ctfshitcli.services.configuration import update_workspace_setting
     from ctfshitcli.services.diagnostics import run_local_diagnostics
@@ -35,6 +37,7 @@ _EXPORTS: Dict[str, Tuple[str, str]] = {
     "build_download_policies": ("ctfshitcli.services.challenges", "build_download_policies"),
     "collect_workspace_status": ("ctfshitcli.services.status", "collect_workspace_status"),
     "compute_challenge_stats": ("ctfshitcli.services.challenges", "compute_challenge_stats"),
+    "filter_offline_challenges": ("ctfshitcli.services.challenges", "filter_offline_challenges"),
     "format_flag": ("ctfshitcli.services.submissions", "format_flag"),
     "list_challenges_offline": ("ctfshitcli.services.challenges", "list_challenges_offline"),
     "list_challenges_online": ("ctfshitcli.services.challenges", "list_challenges_online"),
@@ -54,6 +57,7 @@ _EXPORTS: Dict[str, Tuple[str, str]] = {
     "summarize_categories": ("ctfshitcli.services.challenges", "summarize_categories"),
     "sync_offline_cache": ("ctfshitcli.services.synchronization", "sync_offline_cache"),
     "update_workspace_setting": ("ctfshitcli.services.configuration", "update_workspace_setting"),
+    "validate_offline_search_query": ("ctfshitcli.services.challenges", "validate_offline_search_query"),
 }
 
 __all__ = [
@@ -61,6 +65,7 @@ __all__ = [
     "build_download_policies",
     "collect_workspace_status",
     "compute_challenge_stats",
+    "filter_offline_challenges",
     "format_flag",
     "list_challenges_offline",
     "list_challenges_online",
@@ -77,6 +82,7 @@ __all__ = [
     "summarize_categories",
     "sync_offline_cache",
     "update_workspace_setting",
+    "validate_offline_search_query",
 ]
 
 

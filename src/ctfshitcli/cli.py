@@ -89,6 +89,11 @@ class CSCGroup(click.Group):
         _print_banner()
         return super().get_help(ctx)
 
+    def resolve_command(self, ctx: click.Context, args):
+        ctx.ensure_object(dict)
+        ctx.obj["_raw_sub_args"] = tuple(args)
+        return super().resolve_command(ctx, args)
+
 
 _READ_ONLY_NO_FILE_LOG_COMMANDS = frozenset({"doctor", "status"})
 
@@ -116,7 +121,12 @@ _READ_ONLY_NO_FILE_LOG_COMMANDS = frozenset({"doctor", "status"})
 @click.pass_context
 def cli(ctx: click.Context, env: Optional[Path], log_level: str) -> None:
     """CSC-CtfShitCli — CTFd workspace and API management."""
-    if ctx.invoked_subcommand in _READ_ONLY_NO_FILE_LOG_COMMANDS:
+    ctx.ensure_object(dict)
+    raw_sub_args = ctx.obj.get("_raw_sub_args", ())
+    is_read_only_no_log = ctx.invoked_subcommand in _READ_ONLY_NO_FILE_LOG_COMMANDS or (
+        ctx.invoked_subcommand == "list" and "--offline" in raw_sub_args
+    )
+    if is_read_only_no_log:
         root_logger = logging.getLogger()
         suspended = [h for h in list(root_logger.handlers) if isinstance(h, _CTFFileHandler)]
         for handler in suspended:

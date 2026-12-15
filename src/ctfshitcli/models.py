@@ -214,10 +214,15 @@ class OfflineChallengeListResult:
     challenges: Tuple[Dict[str, Any], ...] = ()
     cache_meta: Optional[CacheMetadata] = None
     category: Optional[str] = None
+    search: Optional[str] = None
+    solved_filter: Optional[str] = None  # None | "solved" | "unsolved"
+    dataset_total_count: Optional[int] = None
     solved_count: int = 0
     earned_points: int = 0
     total_points: int = 0
+    cache_status: str = "ok"
     cache_notes: Tuple[str, ...] = ()
+    warnings: Tuple[str, ...] = ()
     error: Optional[str] = None
 
 
