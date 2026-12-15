@@ -77,10 +77,13 @@ def test_cli_list_offline_search_and_state_filters(
     assert "Beta SQLi" not in out_solved
     assert "showing 1 of 3 cached" in out_solved
 
-    # No matches
-    res_none = cli_runner.invoke(cli, ["list", "--offline", "--search", "does-not-exist"])
+    # No matches — [web] is escaped once by render_info (no double-escaping as \[web])
+    res_none = cli_runner.invoke(cli, ["list", "--offline", "--category", "web", "--search", "does-not-exist"])
     assert res_none.exit_code == 0
-    assert "No Challenges Found" in strip_ansi(res_none.output)
+    out_none = strip_ansi(res_none.output)
+    assert "No Challenges Found" in out_none
+    assert "in [web]" in out_none
+    assert "\\[web]" not in out_none
 
 
 @pytest.mark.cli

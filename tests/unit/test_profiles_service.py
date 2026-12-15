@@ -184,3 +184,27 @@ def test_xdg_config_home_and_forbidden_keys_rejected(
         use_profile("alpha", registry_path=missing_reg)
     with pytest.raises(KeyError, match="does not exist"):
         remove_profile("alpha", registry_path=missing_reg)
+
+
+@pytest.mark.unit
+def test_add_profile_tolerates_concurrent_parent_dir_creation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """4932457416: Concurrent creation of profile config directory does not fail add_profile."""
+    ws = tmp_path / "ws_conc"
+    _make_ws(ws)
+    reg_path = tmp_path / "conc_cfg" / "ctfshitcli" / "profiles.json"
+
+    orig_mkdir = Path.mkdir
+
+    def _racy_mkdir(self: Path, *args, **kwargs) -> None:
+        if self == reg_path.parent:
+            orig_mkdir(self, *args, **kwargs)
+            raise FileExistsError(17, "File exists", str(self))
+        return orig_mkdir(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", _racy_mkdir)
+    res = add_profile("conc", ws, registry_path=reg_path)
+    assert res.action == "added"
+    assert reg_path.exists()

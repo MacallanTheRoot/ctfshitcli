@@ -181,12 +181,16 @@ def _ensure_safe_registry_path(registry_path: Path, *, create_parents: bool) -> 
         if os.path.lexists(probe):
             _check_owned_regular_or_dir(probe, expect_dir=True, label="profile config directory")
         for d in reversed(missing):
-            d.mkdir(mode=0o700)
-            if os.name == "posix":
-                try:
-                    os.chmod(d, 0o700)
-                except OSError:
-                    pass
+            try:
+                d.mkdir(mode=0o700)
+                if os.name == "posix":
+                    try:
+                        os.chmod(d, 0o700)
+                    except OSError:
+                        pass
+            except FileExistsError:
+                pass
+            _check_owned_regular_or_dir(d, expect_dir=True, label="profile config directory")
     elif os.path.lexists(parent):
         _check_owned_regular_or_dir(parent, expect_dir=True, label="profile config directory")
 

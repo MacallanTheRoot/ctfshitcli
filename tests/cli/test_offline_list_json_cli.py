@@ -230,3 +230,24 @@ def test_serialize_offline_list_report_strips_userinfo_and_surrogates() -> None:
     rendered = render_json_document(doc)
     assert "secret_pass" not in rendered
     assert json.loads(rendered)["data"]["workspace_root"] == "/tmp/ws_\\xff"
+
+
+@pytest.mark.cli
+def test_list_offline_json_oversized_emits_error_document_and_exits_one(
+    tmp_path: Path,
+    cli_runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """4932457394: Size-limit ValueError from emit_json_document returns a small JSON error doc with exit 1."""
+    ws = tmp_path / "ws_big"
+    _build_secret_canary_workspace(ws)
+    monkeypatch.chdir(ws)
+    # Full 2-challenge JSON is ~1250+ bytes; error envelope without challenges is ~850 bytes.
+    monkeypatch.setattr("ctfshitcli.output_json.MAX_JSON_OUTPUT_BYTES", 1100)
+
+    res = cli_runner.invoke(cli, ["list", "--offline", "--json"])
+    assert res.exit_code == 1
+    doc = json.loads(res.output)
+    assert doc["status"] == "error"
+    assert doc["data"]["challenges"] == []
+    assert any("maximum size limit" in e for e in doc["errors"])

@@ -143,3 +143,37 @@ def test_subprocess_profile_readonly_cwd(tmp_path: Path) -> None:
         assert not (ro_dir / "ctf_client.log").exists()
     finally:
         os.chmod(ro_dir, 0o755)
+
+
+@pytest.mark.cli
+def test_profile_list_offline_uses_profile_default_env_not_caller_env(
+    tmp_path: Path,
+    cli_runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """4932457370: --profile B resolves default .env relative to B when B's .ctf_config.json omits ctf_url."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+
+    caller_dir = tmp_path / "caller_a"
+    caller_dir.mkdir()
+    (caller_dir / ".env").write_text("CTF_URL=https://a.ctf.example\n", encoding="utf-8")
+
+    ws_b = tmp_path / "ws_b"
+    ws_b.mkdir()
+    (ws_b / ".ctf_config.json").write_text(json.dumps({"ctf_name": "BetaNoUrl"}), encoding="utf-8")
+    (ws_b / ".env").write_text("CTF_URL=https://b.ctf.example\n", encoding="utf-8")
+    origin_b = canonical_event_origin("https://b.ctf.example")
+    with OfflineCache(ws_b, expected_origin=origin_b) as cache:
+        cache.replace_snapshot(
+            [{"id": 2, "name": "beta-only", "category": "web", "value": 100, "solved_by_me": False}],
+            event_origin=origin_b,
+            event_name="BetaNoUrl",
+        )
+
+    assert cli_runner.invoke(cli, ["profile", "add", "beta", "--workspace", str(ws_b)]).exit_code == 0
+
+    monkeypatch.chdir(caller_dir)
+    res = cli_runner.invoke(cli, ["list", "--offline", "--profile", "beta", "--json"])
+    assert res.exit_code == 0, res.output
+    doc = json.loads(res.output)
+    assert doc["data"]["challenges"][0]["name"] == "beta-only"
