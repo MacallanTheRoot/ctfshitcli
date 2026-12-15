@@ -361,6 +361,8 @@ def collect_workspace_status(
         if safe not in errors:
             errors.append(safe)
 
+    env_read_ok = True
+    ws_has_ctf_url = False
     if env_path is not None:
         try:
             env_vals = _read_bounded_env_file(Path(env_path))
@@ -372,11 +374,13 @@ def collect_workspace_status(
                 for err in cfg_errors:
                     _append_error(err)
         except FileNotFoundError as exc:
+            env_read_ok = False
             config_available = False
             config_valid = False
             config_source = "invalid"
             _append_error(str(exc))
         except (ValueError, OSError) as exc:
+            env_read_ok = False
             config_valid = False
             config_source = "invalid"
             _append_error(str(exc))
@@ -387,6 +391,7 @@ def collect_workspace_status(
             if not isinstance(raw_cfg, dict):
                 kind = "null" if raw_cfg is None else type(raw_cfg).__name__
                 raise WorkspaceConfigError(f"Invalid {WORKSPACE_CONFIG_FILENAME}: expected JSON object, got {kind}.")
+            ws_has_ctf_url = "ctf_url" in raw_cfg
             cfg_errors, _, ws_origin, ws_name = validate_workspace_config_dict(raw_cfg)
             event_name = ws_name
             if cfg_errors:
@@ -420,7 +425,7 @@ def collect_workspace_status(
             _append_error(str(exc))
 
     # Reconcile event_origin strictly with resolve_event_url(env_path, workspace_root, cwd).
-    if config_available and not (env_path is not None and config_valid is False):
+    if config_available and env_read_ok:
         try:
             resolved_url = resolve_event_url(
                 env_path=env_path,
@@ -430,10 +435,7 @@ def collect_workspace_status(
             if resolved_url is not None:
                 origin_obj = parse_http_origin(resolved_url, allow_userinfo=True)
                 event_origin = f"{origin_obj.scheme}://{origin_obj.host}:{origin_obj.port}"
-                if env_path is None and config_source == "workspace" and os.getenv("CTF_URL") and not (
-                    os.path.lexists(workspace_root / WORKSPACE_CONFIG_FILENAME)
-                    and "ctf_url" in (read_safe_json_file(workspace_root / WORKSPACE_CONFIG_FILENAME, max_bytes=MAX_CONFIG_JSON_BYTES) or {})
-                ):
+                if env_path is None and config_source == "workspace" and os.getenv("CTF_URL") and not ws_has_ctf_url:
                     config_source = "env"
             elif config_valid is not False:
                 warnings.append("No CTFd event URL configured; cache event provenance cannot be verified.")
