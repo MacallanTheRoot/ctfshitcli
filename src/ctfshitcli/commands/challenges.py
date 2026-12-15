@@ -57,8 +57,9 @@ def _format_offline_filter_desc(
 @click.option("--flat", "-f", is_flag=True, help="Flat table (no category grouping).")
 @click.option("--no-cache", is_flag=True, help="Force fresh fetch.")
 @click.option("--offline", is_flag=True, help="Read from local offline cache.")
+@click.option("--json", "as_json", is_flag=True, help="Emit structured JSON output (requires --offline).")
 @click.pass_context
-def cmd_list(ctx, category, search, solved_only, unsolved_only, flat, no_cache, offline):
+def cmd_list(ctx, category, search, solved_only, unsolved_only, flat, no_cache, offline, as_json):
     """
     List challenges, grouped by category.
 
@@ -73,6 +74,8 @@ def cmd_list(ctx, category, search, solved_only, unsolved_only, flat, no_cache, 
         raise click.UsageError("--solved and --unsolved cannot be used together.", ctx=ctx)
     if not offline and (search is not None or solved_only or unsolved_only):
         raise click.UsageError("--search, --solved, and --unsolved require --offline.", ctx=ctx)
+    if as_json and not offline:
+        raise click.UsageError("--json is only supported with --offline.", ctx=ctx)
 
     solved_filter = "solved" if solved_only else ("unsolved" if unsolved_only else None)
     clean_search: Optional[str] = None
@@ -83,14 +86,58 @@ def cmd_list(ctx, category, search, solved_only, unsolved_only, flat, no_cache, 
             raise click.UsageError(str(exc), ctx=ctx) from exc
 
     if offline:
+        from ctfshitcli.models import OfflineChallengeListResult
+
         root = find_workspace_root()
         if not root:
+            if as_json:
+                from ctfshitcli.output_json import emit_json_document, serialize_offline_list_report
+
+                err_res = OfflineChallengeListResult(
+                    status="missing",
+                    category=category,
+                    search=clean_search,
+                    solved_filter=solved_filter,
+                    cache_status="missing",
+                    error="No CTF workspace found. Run 'ctf init <url>' and 'ctf sync --offline' first.",
+                )
+                emit_json_document(
+                    serialize_offline_list_report(
+                        err_res,
+                        workspace_root=None,
+                        category=category,
+                        search=clean_search,
+                        solved_filter=solved_filter,
+                    )
+                )
+                sys.exit(1)
             render_error("No Cache", "Run 'ctf sync --offline' first.")
             sys.exit(1)
 
         try:
             expected_origin = cli_context.resolve_offline_expected_origin(ctx.obj, root)
         except (FileNotFoundError, ValueError) as exc:
+            if as_json:
+                from ctfshitcli.output_json import emit_json_document, serialize_offline_list_report
+
+                err_res = OfflineChallengeListResult(
+                    status="error",
+                    category=category,
+                    search=clean_search,
+                    solved_filter=solved_filter,
+                    cache_status="unavailable",
+                    error=str(exc),
+                )
+                emit_json_document(
+                    serialize_offline_list_report(
+                        err_res,
+                        workspace_root=root,
+                        category=category,
+                        search=clean_search,
+                        solved_filter=solved_filter,
+                    )
+                )
+                sys.exit(1)
             render_error("Configuration Error", str(exc))
             sys.exit(1)
 
@@ -101,6 +148,20 @@ def cmd_list(ctx, category, search, solved_only, unsolved_only, flat, no_cache, 
             search=clean_search,
             solved_filter=solved_filter,
         )
+
+        if as_json:
+            from ctfshitcli.output_json import emit_json_document, serialize_offline_list_report
+
+            emit_json_document(
+                serialize_offline_list_report(
+                    result,
+                    workspace_root=root,
+                    category=category,
+                    search=clean_search,
+                    solved_filter=solved_filter,
+                )
+            )
+            sys.exit(1 if result.status in ("missing", "error") else 0)
         filter_desc = _safe_markup_text(redact_text(_format_offline_filter_desc(category, clean_search, solved_filter)))
         if result.status == "missing":
             render_error("No Cache", "Run 'ctf sync --offline' first.")

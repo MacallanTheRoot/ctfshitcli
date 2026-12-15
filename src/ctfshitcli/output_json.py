@@ -9,9 +9,10 @@ from __future__ import annotations
 import json
 import math
 import sys
-from typing import Any, Dict, List, Mapping, Optional
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence
 
-from ctfshitcli.models import DoctorReport, WorkspaceStatusReport
+from ctfshitcli.models import DoctorReport, OfflineChallengeListResult, WorkspaceStatusReport
 from ctfshitcli.security import redact_text, sanitize_url
 
 SCHEMA_VERSION = "1.0"
@@ -23,6 +24,7 @@ __all__ = [
     "emit_json_document",
     "render_json_document",
     "serialize_doctor_report",
+    "serialize_offline_list_report",
     "serialize_status_report",
     "utf8_safe_display",
 ]
@@ -204,6 +206,98 @@ def serialize_status_report(report: WorkspaceStatusReport) -> Dict[str, Any]:
         },
         "warnings": [_safe_str(w) for w in report.warnings],
         "errors": [_safe_str(e) for e in report.errors],
+    }
+
+
+def serialize_offline_list_report(
+    result: OfflineChallengeListResult,
+    *,
+    workspace_root: Optional[Path] = None,
+    category: Optional[str] = None,
+    search: Optional[str] = None,
+    solved_filter: Optional[str] = None,
+    extra_errors: Sequence[str] = (),
+) -> Dict[str, Any]:
+    """Serialize an OfflineChallengeListResult into the allowlisted schema_version=1.0 JSON envelope."""
+    eff_category = category if category is not None else result.category
+    eff_search = search if search is not None else result.search
+    eff_solved = solved_filter if solved_filter is not None else result.solved_filter
+
+    errors_list: List[str] = []
+    if result.error:
+        errors_list.append(_safe_str(result.error))
+    for err in extra_errors:
+        safe_err = _safe_str(err)
+        if safe_err not in errors_list:
+            errors_list.append(safe_err)
+
+    warnings_list = [_safe_str(w) for w in result.warnings]
+
+    if result.status in ("missing", "error") or errors_list:
+        overall_status = "error"
+    elif warnings_list:
+        overall_status = "warning"
+    else:
+        overall_status = "ok"
+
+    meta = result.cache_meta
+    cache_available = bool(meta is not None and result.status in ("ok", "empty_snapshot", "empty_filtered"))
+    cache_obj = {
+        "status": _safe_str(result.cache_status),
+        "available": cache_available,
+        "last_sync_at": _opt_redacted(meta.last_sync_at) if meta is not None else None,
+        "is_stale": meta.is_stale if meta is not None else None,
+        "is_legacy": meta.is_legacy if meta is not None else None,
+        "event_origin": _opt_sanitized_url(meta.event_origin) if meta is not None else None,
+        "event_name": _opt_redacted(meta.event_name) if meta is not None else None,
+        "team_state": _opt_redacted(meta.team_state) if meta is not None else None,
+    }
+
+    challenges_out: List[Dict[str, Any]] = []
+    for ch in result.challenges:
+        raw_files = ch.get("files")
+        file_count = len(raw_files) if isinstance(raw_files, list) else 0
+        raw_sbt = ch.get("solved_by_team")
+        solved_by_team: Optional[bool] = raw_sbt if isinstance(raw_sbt, bool) else None
+        challenges_out.append(
+            {
+                "id": int(ch["id"]),
+                "name": _safe_str(ch.get("name") or ""),
+                "category": _safe_str(ch.get("category") or ""),
+                "points": int(ch.get("value") or 0),
+                "solved": bool(ch.get("solved_by_me") is True),
+                "solved_by_team": solved_by_team,
+                "file_count": file_count,
+            }
+        )
+
+    matched_count = len(challenges_out)
+    solved_count = int(result.solved_count)
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "command": "list",
+        "status": overall_status,
+        "data": {
+            "data_source": "offline_cache",
+            "workspace_root": _safe_str(workspace_root) if workspace_root is not None else None,
+            "filters": {
+                "category": _opt_redacted(eff_category),
+                "search": _opt_redacted(eff_search),
+                "solved": eff_solved if eff_solved is not None else "all",
+            },
+            "counts": {
+                "dataset_total": result.dataset_total_count,
+                "matched": matched_count,
+                "solved": solved_count,
+                "unsolved": max(0, matched_count - solved_count),
+                "earned_points": int(result.earned_points),
+                "total_points": int(result.total_points),
+            },
+            "cache": cache_obj,
+            "challenges": challenges_out,
+        },
+        "warnings": warnings_list,
+        "errors": errors_list,
     }
 
 
