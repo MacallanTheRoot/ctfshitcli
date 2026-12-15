@@ -208,3 +208,28 @@ def test_add_profile_tolerates_concurrent_parent_dir_creation(
     res = add_profile("conc", ws, registry_path=reg_path)
     assert res.action == "added"
     assert reg_path.exists()
+
+
+@pytest.mark.unit
+def test_non_string_description_rejected_and_resolve_profile_entry(
+    tmp_path: Path,
+) -> None:
+    """Non-string description in tampered profiles.json raises ValueError; resolve_profile_entry returns entry."""
+    from ctfshitcli.services.profiles import resolve_profile_entry
+
+    ws = tmp_path / "ws_entry"
+    _make_ws(ws)
+    reg_path = tmp_path / "cfg" / "profiles.json"
+
+    add_profile("entry_p", ws, default_flat=True, description="Test", registry_path=reg_path)
+    resolved_ws, entry = resolve_profile_entry("entry_p", registry_path=reg_path)
+    assert resolved_ws == ws.resolve()
+    assert entry.default_flat is True
+    assert entry.description == "Test"
+
+    # Tamper description to an integer
+    data = json.loads(reg_path.read_text(encoding="utf-8"))
+    data["profiles"]["entry_p"]["description"] = 123
+    reg_path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="Profile description must be a string"):
+        list_profiles(registry_path=reg_path)

@@ -26,7 +26,7 @@ def cmd_profile_list() -> None:
     try:
         result = list_profiles()
     except (ValueError, OSError) as exc:
-        render_error("Profile Registry Error", str(exc))
+        render_error("Profile Registry Error", redact_text(str(exc)))
         sys.exit(1)
 
     if not result.profiles:
@@ -76,7 +76,7 @@ def cmd_profile_show(name: Optional[str]) -> None:
     try:
         insp = show_profile(name)
     except (KeyError, ValueError, OSError) as exc:
-        render_error("Profile Inspection Failed", str(exc))
+        render_error("Profile Inspection Failed", redact_text(str(exc)))
         sys.exit(1)
 
     origin_disp = _safe_markup_text(sanitize_url(insp.event_origin)) if insp.event_origin else "<unavailable>"
@@ -136,7 +136,7 @@ def cmd_profile_add(
     """Register a local workspace under a profile name."""
     from ctfshitcli.security import redact_text
     from ctfshitcli.services.profiles import add_profile
-    from ctfshitcli.ui_renderer import _safe_markup_text, render_error, render_success
+    from ctfshitcli.ui_renderer import render_error, render_success
 
     try:
         res = add_profile(
@@ -148,12 +148,12 @@ def cmd_profile_add(
             activate=activate,
         )
     except (FileExistsError, FileNotFoundError, ValueError, OSError) as exc:
-        render_error("Profile Add Failed", str(exc))
+        render_error("Profile Add Failed", redact_text(str(exc)))
         sys.exit(1)
 
     render_success(
         f"Profile {res.action.capitalize()}",
-        f"{_safe_markup_text(res.profile_name)} -> {_safe_markup_text(redact_text(str(res.workspace_path)))}",
+        f"{res.profile_name} -> {redact_text(str(res.workspace_path))}",
     )
 
 
@@ -163,17 +163,17 @@ def cmd_profile_use(name: str) -> None:
     """Set the active local profile (validates workspace without network calls)."""
     from ctfshitcli.security import redact_text
     from ctfshitcli.services.profiles import use_profile
-    from ctfshitcli.ui_renderer import _safe_markup_text, render_error, render_success
+    from ctfshitcli.ui_renderer import render_error, render_success
 
     try:
         res = use_profile(name)
     except (KeyError, FileNotFoundError, ValueError, OSError) as exc:
-        render_error("Profile Selection Failed", str(exc))
+        render_error("Profile Selection Failed", redact_text(str(exc)))
         sys.exit(1)
 
     render_success(
         "Active Profile Updated",
-        f"{_safe_markup_text(res.profile_name)} -> {_safe_markup_text(redact_text(str(res.workspace_path)))}",
+        f"{res.profile_name} -> {redact_text(str(res.workspace_path))}",
     )
 
 
@@ -181,16 +181,17 @@ def cmd_profile_use(name: str) -> None:
 @click.argument("name")
 def cmd_profile_remove(name: str) -> None:
     """Remove a profile entry from the local registry (never deletes workspace files)."""
+    from ctfshitcli.security import redact_text
     from ctfshitcli.services.profiles import remove_profile
-    from ctfshitcli.ui_renderer import _safe_markup_text, render_error, render_success
+    from ctfshitcli.ui_renderer import render_error, render_success
 
     try:
         res = remove_profile(name)
     except (KeyError, ValueError, OSError) as exc:
-        render_error("Profile Removal Failed", str(exc))
+        render_error("Profile Removal Failed", redact_text(str(exc)))
         sys.exit(1)
 
     render_success(
         "Profile Removed",
-        f"Removed local profile '{_safe_markup_text(res.profile_name)}' (workspace files untouched).",
+        f"Removed local profile '{res.profile_name}' (workspace files untouched).",
     )

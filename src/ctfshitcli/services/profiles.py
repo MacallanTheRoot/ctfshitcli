@@ -253,7 +253,10 @@ def _load_registry(
         ws_path = Path(ws_raw)
         if not ws_path.is_absolute():
             raise ValueError(f"Profile '{canon_name}' workspace_path must be absolute.")
-        desc = validate_profile_description(str(item.get("description") or ""), limits=limits)
+        raw_desc = item.get("description", "")
+        if raw_desc is None:
+            raw_desc = ""
+        desc = validate_profile_description(raw_desc, limits=limits)
         default_flat = item.get("default_flat", False)
         if not isinstance(default_flat, bool):
             raise ValueError(f"Profile '{canon_name}' field 'default_flat' must be a boolean.")
@@ -517,13 +520,13 @@ def remove_profile(
     )
 
 
-def resolve_profile_workspace(
+def resolve_profile_entry(
     name: str,
     *,
     registry_path: Optional[Path] = None,
     limits: Optional[ProfileLimits] = None,
-) -> Path:
-    """Resolve and validate the workspace directory for a registered local profile."""
+) -> Tuple[Path, LocalProfileEntry]:
+    """Resolve and validate the workspace directory and entry metadata for a registered local profile."""
     active_limits = limits or ProfileLimits()
     canon_name = validate_profile_name(name, limits=active_limits)
     target = _ensure_safe_registry_path(
@@ -534,4 +537,16 @@ def resolve_profile_workspace(
     entry = entries.get(canon_name)
     if entry is None:
         raise KeyError(f"Profile '{canon_name}' does not exist.")
-    return validate_profile_workspace_path(entry.workspace_path, limits=active_limits)
+    resolved_ws = validate_profile_workspace_path(entry.workspace_path, limits=active_limits)
+    return resolved_ws, entry
+
+
+def resolve_profile_workspace(
+    name: str,
+    *,
+    registry_path: Optional[Path] = None,
+    limits: Optional[ProfileLimits] = None,
+) -> Path:
+    """Resolve and validate the workspace directory for a registered local profile."""
+    resolved_ws, _ = resolve_profile_entry(name, registry_path=registry_path, limits=limits)
+    return resolved_ws

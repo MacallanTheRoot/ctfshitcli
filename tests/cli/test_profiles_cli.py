@@ -177,3 +177,48 @@ def test_profile_list_offline_uses_profile_default_env_not_caller_env(
     assert res.exit_code == 0, res.output
     doc = json.loads(res.output)
     assert doc["data"]["challenges"][0]["name"] == "beta-only"
+
+
+@pytest.mark.cli
+def test_profile_add_use_no_bracket_double_escape_and_default_flat(
+    tmp_path: Path,
+    cli_runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Brackets in workspace path are not double-escaped, and --flat preference applies to offline list."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+
+    ws_flat = tmp_path / "ws[2026]"
+    _make_ws(ws_flat, url="https://flat.ctf.example", name="FlatCTF", chal_name="flat-chal")
+
+    res_add = cli_runner.invoke(
+        cli,
+        ["profile", "add", "flatprof", "--workspace", str(ws_flat), "--flat"],
+    )
+    assert res_add.exit_code == 0, res_add.output
+    out_add = strip_ansi(res_add.output)
+    assert "ws[2026]" in out_add
+    assert "ws\\[2026]" not in out_add
+
+    res_use = cli_runner.invoke(cli, ["profile", "use", "flatprof"])
+    assert res_use.exit_code == 0, res_use.output
+    out_use = strip_ansi(res_use.output)
+    assert "ws[2026]" in out_use
+    assert "ws\\[2026]" not in out_use
+
+    # Flat profile renders flat table (with Category column) even without --flat flag
+    res_list_flat = cli_runner.invoke(cli, ["list", "--offline", "--profile", "flatprof"])
+    assert res_list_flat.exit_code == 0, res_list_flat.output
+    out_flat = strip_ansi(res_list_flat.output)
+    assert "Category" in out_flat
+    assert "flat-chal" in out_flat
+
+    # Non-flat profile retains grouped rendering (no Category column header)
+    ws_grp = tmp_path / "ws_grouped"
+    _make_ws(ws_grp, url="https://grp.ctf.example", name="GrpCTF", chal_name="grp-chal")
+    assert cli_runner.invoke(cli, ["profile", "add", "grpprof", "--workspace", str(ws_grp)]).exit_code == 0
+    res_list_grp = cli_runner.invoke(cli, ["list", "--offline", "--profile", "grpprof"])
+    assert res_list_grp.exit_code == 0, res_list_grp.output
+    out_grp = strip_ansi(res_list_grp.output)
+    assert "Category" not in out_grp
+    assert "grp-chal" in out_grp

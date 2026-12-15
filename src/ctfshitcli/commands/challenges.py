@@ -91,11 +91,13 @@ def cmd_list(ctx, category, search, solved_only, unsolved_only, flat, no_cache, 
     if offline:
         from ctfshitcli.models import OfflineChallengeListResult
 
+        profile_default_flat = False
         if profile is not None:
-            from ctfshitcli.services.profiles import resolve_profile_workspace
+            from ctfshitcli.services.profiles import resolve_profile_entry
 
             try:
-                root = resolve_profile_workspace(profile)
+                root, prof_entry = resolve_profile_entry(profile)
+                profile_default_flat = prof_entry.default_flat
             except (KeyError, FileNotFoundError, ValueError, OSError) as exc:
                 if as_json:
                     from ctfshitcli.output_json import emit_json_document, serialize_offline_list_report
@@ -242,7 +244,7 @@ def cmd_list(ctx, category, search, solved_only, unsolved_only, flat, no_cache, 
             sys.exit(0)
 
         challenges = list(result.challenges)
-        if flat:
+        if flat or profile_default_flat:
             render_challenges_table(challenges)
         else:
             render_challenges_by_category(challenges)
