@@ -120,7 +120,7 @@ def cmd_list(ctx, category, search, solved_only, unsolved_only, flat, no_cache, 
                         )
                     )
                     sys.exit(1)
-                render_error("Profile Error", str(exc))
+                render_error("Profile Error", redact_text(str(exc)))
                 sys.exit(1)
         else:
             root = find_workspace_root()
@@ -155,7 +155,7 @@ def cmd_list(ctx, category, search, solved_only, unsolved_only, flat, no_cache, 
                 root,
                 cwd=root if profile is not None else None,
             )
-        except (FileNotFoundError, ValueError) as exc:
+        except (FileNotFoundError, ValueError, OSError) as exc:
             if as_json:
                 from ctfshitcli.output_json import emit_json_document, serialize_offline_list_report
 
@@ -177,7 +177,7 @@ def cmd_list(ctx, category, search, solved_only, unsolved_only, flat, no_cache, 
                     )
                 )
                 sys.exit(1)
-            render_error("Configuration Error", str(exc))
+            render_error("Configuration Error", redact_text(str(exc)))
             sys.exit(1)
 
         result = list_challenges_offline(
@@ -204,7 +204,7 @@ def cmd_list(ctx, category, search, solved_only, unsolved_only, flat, no_cache, 
             except ValueError as exc:
                 err_res = OfflineChallengeListResult(
                     status="error",
-                    cache_meta=result.cache_meta,
+                    cache_meta=None,
                     category=category,
                     search=clean_search,
                     solved_filter=solved_filter,
@@ -212,15 +212,36 @@ def cmd_list(ctx, category, search, solved_only, unsolved_only, flat, no_cache, 
                     cache_status=result.cache_status,
                     error=str(exc),
                 )
-                emit_json_document(
-                    serialize_offline_list_report(
-                        err_res,
-                        workspace_root=root,
-                        category=category,
-                        search=clean_search,
-                        solved_filter=solved_filter,
+                try:
+                    emit_json_document(
+                        serialize_offline_list_report(
+                            err_res,
+                            workspace_root=root,
+                            category=category,
+                            search=clean_search,
+                            solved_filter=solved_filter,
+                        )
                     )
-                )
+                except ValueError:
+                    minimal_err = OfflineChallengeListResult(
+                        status="error",
+                        cache_meta=None,
+                        category=None,
+                        search=None,
+                        solved_filter=solved_filter,
+                        dataset_total_count=result.dataset_total_count,
+                        cache_status=result.cache_status,
+                        error="JSON output exceeds maximum size limit.",
+                    )
+                    emit_json_document(
+                        serialize_offline_list_report(
+                            minimal_err,
+                            workspace_root=None,
+                            category=None,
+                            search=None,
+                            solved_filter=solved_filter,
+                        )
+                    )
                 sys.exit(1)
             sys.exit(1 if result.status in ("missing", "error") else 0)
         filter_desc = redact_text(_format_offline_filter_desc(category, clean_search, solved_filter))
@@ -234,7 +255,7 @@ def cmd_list(ctx, category, search, solved_only, unsolved_only, flat, no_cache, 
             )
             sys.exit(0)
         if result.status == "error":
-            render_error("Offline Cache Error", result.error or "Offline cache error")
+            render_error("Offline Cache Error", redact_text(result.error or "Offline cache error"))
             sys.exit(1)
         if result.status == "empty_filtered":
             render_info(
@@ -279,7 +300,7 @@ def cmd_list(ctx, category, search, solved_only, unsolved_only, flat, no_cache, 
                 try:
                     result = await list_challenges_online(api, category=category)
                 except APIError as exc:
-                    render_error("Fetch Failed", str(exc))
+                    render_error("Fetch Failed", redact_text(str(exc)))
                     return 1
 
         challenges = list(result.challenges)
@@ -501,7 +522,7 @@ def cmd_pull(
                     if status_ctx is not None:
                         status_ctx.__exit__(None, None, None)
                         status_ctx = None
-                    render_error("Fetch Failed", str(exc))
+                    render_error("Fetch Failed", redact_text(str(exc)))
                     return 1
                 finally:
                     if progress_ctx is not None:
@@ -552,7 +573,7 @@ def cmd_pull(
     try:
         cid, detected_name = resolve_pull_challenge_id(challenge_id)
     except ValueError as exc:
-        render_error("Challenge ID Required", str(exc))
+        render_error("Challenge ID Required", redact_text(str(exc)))
         sys.exit(1)
 
     if detected_name is not None:
@@ -583,7 +604,7 @@ def cmd_pull(
                     auto_detected_name=detected_name,
                 )
             except APIError as exc:
-                render_error("Download Failed", str(exc))
+                render_error("Download Failed", redact_text(str(exc)))
                 return 1
 
         if result.no_files_message is not None:
@@ -617,7 +638,7 @@ def cmd_categories(ctx):
                 try:
                     summary = await summarize_categories(api)
                 except APIError as exc:
-                    render_error("Fetch Failed", str(exc))
+                    render_error("Fetch Failed", redact_text(str(exc)))
                     return 1
 
         table = RTable(

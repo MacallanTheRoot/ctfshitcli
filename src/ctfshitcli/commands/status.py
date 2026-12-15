@@ -40,9 +40,10 @@ def cmd_status(ctx: click.Context, as_json: bool, profile: Optional[str]) -> Non
                 )
                 emit_json_document(serialize_status_report(err_report))
             else:
+                from ctfshitcli.security import redact_text
                 from ctfshitcli.ui_renderer import render_error
 
-                render_error("Profile Error", str(exc))
+                render_error("Profile Error", redact_text(str(exc)))
             sys.exit(1)
 
     report = collect_workspace_status(cwd=target_cwd, env_path=env_path)

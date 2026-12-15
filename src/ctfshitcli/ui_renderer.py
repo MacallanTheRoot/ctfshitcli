@@ -429,9 +429,9 @@ def render_flag_result(
 
 def render_error(message: str, details: Optional[str] = None) -> None:
     """Render an error panel."""
-    content = f"[bold white]{_safe_markup_text(message)}[/bold white]"
+    content = f"[bold white]{_safe_markup_text(redact_text(message))}[/bold white]"
     if details:
-        content += f"\n[dim]{_safe_markup_text(details, preserve_newlines=True)}[/dim]"
+        content += f"\n[dim]{_safe_markup_text(redact_text(details), preserve_newlines=True)}[/dim]"
     console.print(
         Panel(content, title="[bold red]✗  Error[/bold red]", style="red",
               expand=False, padding=(0, 2))
@@ -462,9 +462,9 @@ def render_info(message: str, details: Optional[str] = None) -> None:
 
 def render_warning(message: str, details: Optional[str] = None) -> None:
     """Render a warning panel."""
-    content = f"[bold white]{_safe_markup_text(message)}[/bold white]"
+    content = f"[bold white]{_safe_markup_text(redact_text(message))}[/bold white]"
     if details:
-        content += f"\n[dim]{_safe_markup_text(details, preserve_newlines=True)}[/dim]"
+        content += f"\n[dim]{_safe_markup_text(redact_text(details), preserve_newlines=True)}[/dim]"
     console.print(
         Panel(content, title="[bold yellow]⚠  Warning[/bold yellow]", style="yellow",
               expand=False, padding=(0, 2))
