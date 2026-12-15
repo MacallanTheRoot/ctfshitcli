@@ -6,12 +6,12 @@ downloads, flag submissions, hint unlocks, script execution, or network calls.
 
 from __future__ import annotations
 
-from collections import defaultdict
-from dataclasses import dataclass
 import os
-from pathlib import Path
 import stat
 import sys
+from collections import defaultdict
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from ctfshitcli.i18n import t

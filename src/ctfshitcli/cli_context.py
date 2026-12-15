@@ -17,7 +17,6 @@ if TYPE_CHECKING:
 def load_config(ctx_obj: Optional[Mapping[str, Any]]) -> ConfigManager:
     """Resolve configuration from `--env` path or workspace/environment defaults."""
     from ctfshitcli.config_manager import load_from_env, resolve_config
-
     from ctfshitcli.i18n import t
     from ctfshitcli.security import redact_text
 

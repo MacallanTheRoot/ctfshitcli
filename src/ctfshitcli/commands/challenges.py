@@ -13,7 +13,6 @@ from ctfshitcli import cli_context
 from ctfshitcli.exceptions import APIError
 from ctfshitcli.i18n import t
 from ctfshitcli.security import redact_text
-from ctfshitcli.terminal_theme import glyphs_for_console
 from ctfshitcli.services.challenges import (
     build_download_policies,
     list_challenges_offline,
@@ -24,6 +23,7 @@ from ctfshitcli.services.challenges import (
     summarize_categories,
     validate_offline_search_query,
 )
+from ctfshitcli.terminal_theme import glyphs_for_console
 from ctfshitcli.ui_renderer import (
     _safe_markup_text,
     console,
