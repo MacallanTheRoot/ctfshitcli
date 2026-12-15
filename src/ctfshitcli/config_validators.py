@@ -30,16 +30,14 @@ def validate_ctf_url_value(raw: Any) -> str:
     if not v:
         raise ValueError("CTF URL must not be empty")
     if _has_control_chars(v) or any(ch.isspace() for ch in v):
-        raise ValueError(f"CTF URL contains whitespace or control characters: {sanitize_url(v)!r}")
+        raise ValueError("CTF URL must not contain whitespace or control characters")
     if not (v.startswith("https://") or v.startswith("http://")):
-        raise ValueError(
-            f"CTF URL must start with http:// or https://, got: {sanitize_url(v)!r}"
-        )
+        raise ValueError("CTF URL must start with http:// or https://")
 
     try:
         parse_http_origin(v, allow_userinfo=True)
     except ValueError as exc:
-        raise ValueError(f"Invalid CTF URL {sanitize_url(v)!r}: {exc}") from exc
+        raise ValueError("Invalid CTF URL: must be a valid http:// or https:// origin with a hostname") from exc
 
     parsed = urlparse(v)
     if parsed.path and parsed.path != "/":
@@ -80,7 +78,7 @@ def validate_log_level_value(raw: Any) -> str:
         raise ValueError(f"LOG_LEVEL must be one of {sorted(_VALID_LOG_LEVELS)}")
     upper = raw.strip().upper()
     if upper not in _VALID_LOG_LEVELS:
-        raise ValueError(f"LOG_LEVEL must be one of {sorted(_VALID_LOG_LEVELS)}, got {raw!r}")
+        raise ValueError(f"LOG_LEVEL must be one of {sorted(_VALID_LOG_LEVELS)}")
     return upper
 
 
@@ -96,10 +94,10 @@ def validate_flag_format_value(raw: Any) -> str:
     if _has_control_chars(cleaned):
         raise ValueError("flag_format must not contain control characters")
     if "{}" not in cleaned:
-        raise ValueError(f"Invalid flag_format {cleaned!r}: expected '{{}}' placeholder (e.g. 'CTF{{}}')")
+        raise ValueError("Invalid flag_format: expected '{}' placeholder (e.g. 'CTF{}')")
     prefix = cleaned.split("{", 1)[0]
     if not prefix:
-        raise ValueError(f"Invalid flag_format {cleaned!r}: prefix before '{{' must not be empty")
+        raise ValueError("Invalid flag_format: prefix before '{' must not be empty")
     return cleaned
 
 
@@ -136,7 +134,7 @@ def validate_discord_include_flag_value(raw: Any) -> bool:
             return True
         if lowered in ("false", "0", "no", "off"):
             return False
-    raise ValueError(f"discord_include_flag must be a boolean (true/false), got {raw!r}")
+    raise ValueError(f"discord_include_flag must be a boolean (true/false), got invalid {type(raw).__name__}")
 
 
 def validate_config_int_value(
@@ -156,19 +154,19 @@ def validate_config_int_value(
         )
         return 0
     if raw is None or isinstance(raw, (bool, float)):
-        raise ValueError(f"Invalid setting '{field_name}': expected integer, got {raw!r}")
+        raise ValueError(f"Invalid setting '{field_name}': expected integer, got {type(raw).__name__}")
     if isinstance(raw, str):
         stripped = raw.strip()
         if not stripped or not (stripped.lstrip("+-").isdigit()):
-            raise ValueError(f"Invalid setting '{field_name}': expected integer, got {raw!r}")
+            raise ValueError(f"Invalid setting '{field_name}': expected integer, got invalid str")
         val = int(stripped)
     elif isinstance(raw, int):
         val = raw
     else:
-        raise ValueError(f"Invalid setting '{field_name}': expected integer, got {raw!r}")
+        raise ValueError(f"Invalid setting '{field_name}': expected integer, got {type(raw).__name__}")
     if val < min_value or val > max_value:
         raise ValueError(
-            f"Invalid setting '{field_name}': expected integer between {min_value} and {max_value}, got {val}"
+            f"Invalid setting '{field_name}': expected integer between {min_value} and {max_value}"
         )
     return val
 

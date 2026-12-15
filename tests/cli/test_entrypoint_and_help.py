@@ -42,6 +42,8 @@ def test_root_help_lists_expected_commands(cli_runner: CliRunner) -> None:
         "ai",
         "doctor",
         "status",
+        "profile",
+        "completion",
     ]
     for cmd in expected:
         assert cmd in out, f"Expected command {cmd!r} in root --help"
@@ -78,6 +80,13 @@ def test_root_help_lists_expected_commands(cli_runner: CliRunner) -> None:
         ["ai", "analyze", "--help"],
         ["doctor", "--help"],
         ["status", "--help"],
+        ["profile", "--help"],
+        ["profile", "list", "--help"],
+        ["profile", "show", "--help"],
+        ["profile", "add", "--help"],
+        ["profile", "use", "--help"],
+        ["profile", "remove", "--help"],
+        ["completion", "--help"],
     ],
 )
 def test_subcommand_help_pages_exit_zero(cli_runner: CliRunner, args: list[str]) -> None:

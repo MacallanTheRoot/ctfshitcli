@@ -44,12 +44,18 @@ def make_client(config: ConfigManager) -> CTFdAPIClient:
 def resolve_offline_expected_origin(
     ctx_obj: Optional[Mapping[str, Any]],
     workspace_root: Path,
+    *,
+    cwd: Optional[Path] = None,
 ) -> Optional[str]:
     """Read non-secret event origin using the same URL source precedence as online/sync commands."""
     from ctfshitcli.config_manager import resolve_event_url
     from ctfshitcli.offline_cache import canonical_event_origin
 
-    raw_url = resolve_event_url(env_path=(ctx_obj or {}).get("env"), workspace_root=workspace_root)
+    raw_url = resolve_event_url(
+        env_path=(ctx_obj or {}).get("env"),
+        workspace_root=workspace_root,
+        cwd=cwd,
+    )
     if not raw_url:
         return None
     return canonical_event_origin(raw_url)

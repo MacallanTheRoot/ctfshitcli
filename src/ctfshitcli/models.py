@@ -32,9 +32,14 @@ __all__ = [
     "FlagSubmissionResult",
     "HistoryLoadResult",
     "LocalCategoryCount",
+    "LocalProfileEntry",
     "ManualSubmissionResult",
     "OfflineChallengeListResult",
     "OnlineChallengeListResult",
+    "ProfileInspection",
+    "ProfileLimits",
+    "ProfileListResult",
+    "ProfileOperationResult",
     "SinglePullResult",
     "SubmissionHistoryLookupResult",
     "SyncOfflineResult",
@@ -214,10 +219,15 @@ class OfflineChallengeListResult:
     challenges: Tuple[Dict[str, Any], ...] = ()
     cache_meta: Optional[CacheMetadata] = None
     category: Optional[str] = None
+    search: Optional[str] = None
+    solved_filter: Optional[str] = None  # None | "solved" | "unsolved"
+    dataset_total_count: Optional[int] = None
     solved_count: int = 0
     earned_points: int = 0
     total_points: int = 0
+    cache_status: str = "ok"
     cache_notes: Tuple[str, ...] = ()
+    warnings: Tuple[str, ...] = ()
     error: Optional[str] = None
 
 
@@ -465,3 +475,73 @@ class WorkspaceStatusReport:
     cache_categories: Tuple[CachedCategoryCount, ...] = ()
     warnings: Tuple[str, ...] = ()
     errors: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ProfileLimits:
+    """Finite resource boundaries for the local workspace profile registry."""
+
+    max_profiles: int = 100
+    max_file_bytes: int = 256 * 1024
+    max_name_len: int = 64
+    max_description_bytes: int = 200
+    max_path_bytes: int = 4096
+
+    def __post_init__(self) -> None:
+        for name in (
+            "max_profiles",
+            "max_file_bytes",
+            "max_name_len",
+            "max_description_bytes",
+            "max_path_bytes",
+        ):
+            val = getattr(self, name)
+            if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+                raise ValueError(f"{name} must be a positive integer, got {val!r}")
+
+
+@dataclass(frozen=True)
+class LocalProfileEntry:
+    """Non-secret local workspace profile reference."""
+
+    name: str
+    workspace_path: Path
+    description: str = ""
+    default_flat: bool = False
+    created_at: str = ""
+    updated_at: str = ""
+
+
+@dataclass(frozen=True)
+class ProfileInspection:
+    """Read-only inspection of a local profile and its referenced workspace."""
+
+    entry: LocalProfileEntry
+    is_active: bool
+    workspace_exists: bool
+    workspace_valid: bool
+    cache_exists: bool
+    event_name: Optional[str] = None
+    event_origin: Optional[str] = None
+    issues: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ProfileListResult:
+    """Result of listing registered local workspace profiles."""
+
+    registry_path: Path
+    active_profile: Optional[str]
+    profiles: Tuple[ProfileInspection, ...] = ()
+    warnings: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ProfileOperationResult:
+    """Result of creating, selecting, or removing a local workspace profile entry."""
+
+    action: str  # "added" | "updated" | "activated" | "removed"
+    profile_name: str
+    workspace_path: Path
+    active_profile: Optional[str]
+    warnings: Tuple[str, ...] = ()

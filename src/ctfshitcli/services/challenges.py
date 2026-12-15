@@ -6,7 +6,15 @@ from collections import defaultdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from ctfshitcli.exceptions import APIError, OfflineCacheError
+from ctfshitcli.exceptions import (
+    APIError,
+    CacheCorruptError,
+    CacheIdentityMismatchError,
+    CacheLockedError,
+    CacheResourceLimitError,
+    CacheValidationError,
+    OfflineCacheError,
+)
 from ctfshitcli.models import (
     BulkPullResult,
     CategorySummaryResult,
@@ -94,6 +102,8 @@ def build_cache_notes(cache_meta: CacheMetadata) -> Tuple[str, ...]:
         notes.append("stale")
     if cache_meta.is_legacy:
         notes.append("legacy cache (unverified event provenance)")
+    elif not cache_meta.event_origin:
+        notes.append("unverified event provenance")
     if cache_meta.team_state == "unavailable":
         notes.append("team solves unavailable")
     elif cache_meta.team_state == "retained_stale":
@@ -101,48 +111,242 @@ def build_cache_notes(cache_meta: CacheMetadata) -> Tuple[str, ...]:
     return tuple(notes)
 
 
+MAX_OFFLINE_SEARCH_BYTES = 256
+_VALID_SOLVED_FILTERS = frozenset({"solved", "unsolved"})
+
+
+def validate_offline_search_query(search: Optional[str]) -> Optional[str]:
+    """Validate an offline literal name-search query (bounded, no control chars, non-empty)."""
+    if search is None:
+        return None
+    if not isinstance(search, str):
+        raise ValueError("Search query must be a string.")
+    if any(ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F for ch in search):
+        raise ValueError("Search query must not contain control characters.")
+    cleaned = search.strip()
+    if not cleaned:
+        raise ValueError("Search query must not be empty.")
+    try:
+        encoded_len = len(cleaned.encode("utf-8"))
+    except UnicodeEncodeError as exc:
+        raise ValueError("Search query must be valid UTF-8.") from exc
+    if encoded_len > MAX_OFFLINE_SEARCH_BYTES:
+        raise ValueError(
+            f"Search query exceeds maximum length ({encoded_len} > {MAX_OFFLINE_SEARCH_BYTES} bytes)."
+        )
+    return cleaned
+
+
+def filter_offline_challenges(
+    challenges: Sequence[Dict[str, Any]],
+    *,
+    search: Optional[str] = None,
+    solved_filter: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Filter cached challenges using literal case-insensitive substring and solved-state matching."""
+    needle = validate_offline_search_query(search)
+    if solved_filter is not None and solved_filter not in _VALID_SOLVED_FILTERS:
+        raise ValueError(f"Invalid solved_filter {solved_filter!r}; expected 'solved', 'unsolved', or None.")
+
+    needle_cf = needle.casefold() if needle is not None else None
+    out: List[Dict[str, Any]] = []
+    for ch in challenges:
+        if needle_cf is not None:
+            name_val = str(ch.get("name") or "")
+            if needle_cf not in name_val.casefold():
+                continue
+        if solved_filter == "solved" and ch.get("solved_by_me") is not True:
+            continue
+        if solved_filter == "unsolved" and ch.get("solved_by_me") is True:
+            continue
+        out.append(ch)
+    return out
+
+
+def _build_cache_warnings(cache_meta: CacheMetadata) -> Tuple[str, ...]:
+    """Build structured warning messages from CacheMetadata."""
+    warnings: List[str] = []
+    if cache_meta.is_stale:
+        warnings.append("Offline cache is stale; run 'ctf sync --offline' to refresh.")
+    if cache_meta.is_legacy:
+        warnings.append("Legacy offline cache detected without verified event provenance.")
+    elif not cache_meta.event_origin:
+        warnings.append("Offline cache has v1 metadata without a recorded event origin (unverified provenance).")
+    if cache_meta.team_state == "unavailable":
+        warnings.append("Cached team solves are unavailable (personal solves only).")
+    elif cache_meta.team_state == "retained_stale":
+        warnings.append("Cached team solves are retained from an older sync.")
+    return tuple(warnings)
+
+
 def list_challenges_offline(
     *,
     workspace_root: Path,
     expected_origin: Optional[str],
     category: Optional[str] = None,
+    search: Optional[str] = None,
+    solved_filter: Optional[str] = None,
     cache_limits: Optional[CacheLimits] = None,
 ) -> OfflineChallengeListResult:
     """Inspect and read challenges from the local SQLite offline cache without network calls."""
     import os
     import sqlite3
 
-    from ctfshitcli.offline_cache import OfflineCache, get_cache_path
+    from ctfshitcli.offline_cache import CACHE_SCHEMA_VERSION, OfflineCache, get_cache_path
+
+    clean_search = validate_offline_search_query(search)
+    if solved_filter is not None and solved_filter not in _VALID_SOLVED_FILTERS:
+        raise ValueError(f"Invalid solved_filter {solved_filter!r}; expected 'solved', 'unsolved', or None.")
 
     if not os.path.lexists(get_cache_path(workspace_root)):
-        return OfflineChallengeListResult(status="missing", category=category)
+        return OfflineChallengeListResult(
+            status="missing",
+            category=category,
+            search=clean_search,
+            solved_filter=solved_filter,
+            cache_status="missing",
+            error="Offline cache 'ctf_cache.db' is missing; run 'ctf sync --offline' first.",
+        )
 
+    in_query = False
     try:
         with OfflineCache(workspace_root, limits=cache_limits, read_only=True, expected_origin=expected_origin) as cache:
+            in_query = True
             challenges, cache_meta = cache.get_challenges_with_metadata(category)
-    except (OfflineCacheError, sqlite3.DatabaseError, OSError) as exc:
-        return OfflineChallengeListResult(status="error", category=category, error=str(exc))
+    except CacheIdentityMismatchError as exc:
+        return OfflineChallengeListResult(
+            status="error",
+            category=category,
+            search=clean_search,
+            solved_filter=solved_filter,
+            cache_status="identity_mismatch",
+            error=str(exc),
+        )
+    except CacheResourceLimitError as exc:
+        return OfflineChallengeListResult(
+            status="error",
+            category=category,
+            search=clean_search,
+            solved_filter=solved_filter,
+            cache_status="oversized",
+            error=str(exc),
+        )
+    except CacheLockedError as exc:
+        return OfflineChallengeListResult(
+            status="error",
+            category=category,
+            search=clean_search,
+            solved_filter=solved_filter,
+            cache_status="locked",
+            error=str(exc),
+        )
+    except CacheCorruptError as exc:
+        c_status = "invalid_schema" if exc.reason == "invalid_schema" else "corrupt"
+        return OfflineChallengeListResult(
+            status="error",
+            category=category,
+            search=clean_search,
+            solved_filter=solved_filter,
+            cache_status=c_status,
+            error=str(exc),
+        )
+    except CacheValidationError as exc:
+        if exc.reason in ("unsafe_path", "invalid_schema", "invalid_data"):
+            c_status = exc.reason
+        else:
+            c_status = "invalid_data" if in_query else "unsafe_path"
+        return OfflineChallengeListResult(
+            status="error",
+            category=category,
+            search=clean_search,
+            solved_filter=solved_filter,
+            cache_status=c_status,
+            error=str(exc),
+        )
+    except (OfflineCacheError, sqlite3.DatabaseError) as exc:
+        return OfflineChallengeListResult(
+            status="error",
+            category=category,
+            search=clean_search,
+            solved_filter=solved_filter,
+            cache_status="corrupt",
+            error=str(exc),
+        )
+    except OSError as exc:
+        return OfflineChallengeListResult(
+            status="error",
+            category=category,
+            search=clean_search,
+            solved_filter=solved_filter,
+            cache_status="unsafe_path",
+            error=str(exc),
+        )
+
+    if not cache_meta.is_legacy and cache_meta.schema_version != CACHE_SCHEMA_VERSION:
+        return OfflineChallengeListResult(
+            status="error",
+            cache_meta=cache_meta,
+            category=category,
+            search=clean_search,
+            solved_filter=solved_filter,
+            dataset_total_count=cache_meta.row_count,
+            cache_status="invalid_schema",
+            error=(
+                f"Unsupported cache schema_version {cache_meta.schema_version!r} "
+                f"(expected {CACHE_SCHEMA_VERSION!r})."
+            ),
+        )
+
+    warnings = _build_cache_warnings(cache_meta)
+    notes = build_cache_notes(cache_meta)
 
     if cache_meta.row_count == 0:
-        return OfflineChallengeListResult(status="empty_snapshot", category=category)
+        return OfflineChallengeListResult(
+            status="empty_snapshot",
+            cache_meta=cache_meta,
+            category=category,
+            search=clean_search,
+            solved_filter=solved_filter,
+            dataset_total_count=0,
+            cache_status="empty",
+            cache_notes=notes,
+            warnings=warnings,
+        )
 
-    if not challenges:
+    filtered = filter_offline_challenges(
+        challenges,
+        search=clean_search,
+        solved_filter=solved_filter,
+    )
+
+    if not filtered:
         return OfflineChallengeListResult(
             status="empty_filtered",
             cache_meta=cache_meta,
             category=category,
+            search=clean_search,
+            solved_filter=solved_filter,
+            dataset_total_count=cache_meta.row_count,
+            cache_status="ok",
+            cache_notes=notes,
+            warnings=warnings,
         )
 
-    solved, earned, total = compute_challenge_stats(challenges)
+    solved, earned, total = compute_challenge_stats(filtered)
     return OfflineChallengeListResult(
         status="ok",
-        challenges=tuple(challenges),
+        challenges=tuple(filtered),
         cache_meta=cache_meta,
         category=category,
+        search=clean_search,
+        solved_filter=solved_filter,
+        dataset_total_count=cache_meta.row_count,
         solved_count=solved,
         earned_points=earned,
         total_points=total,
-        cache_notes=build_cache_notes(cache_meta),
+        cache_status="ok",
+        cache_notes=notes,
+        warnings=warnings,
     )
 
 

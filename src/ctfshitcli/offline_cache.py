@@ -237,7 +237,7 @@ def _validate_cache_paths(db_path: Path, max_storage_bytes: int) -> None:
     if os.path.lexists(parent):
         st_parent = os.lstat(parent)
         if stat.S_ISLNK(st_parent.st_mode) or not stat.S_ISDIR(st_parent.st_mode):
-            raise CacheValidationError(f"Unsafe cache parent directory: {parent}")
+            raise CacheValidationError(f"Unsafe cache parent directory: {parent}", reason="unsafe_path")
 
     euid = os.geteuid() if hasattr(os, "geteuid") else None
     total_bytes = 0
@@ -247,13 +247,13 @@ def _validate_cache_paths(db_path: Path, max_storage_bytes: int) -> None:
             continue
         st = os.lstat(target)
         if stat.S_ISLNK(st.st_mode):
-            raise CacheValidationError(f"Refusing symlink cache file: {target}")
+            raise CacheValidationError(f"Refusing symlink cache file: {target}", reason="unsafe_path")
         if not stat.S_ISREG(st.st_mode):
-            raise CacheValidationError(f"Refusing non-regular cache file: {target}")
+            raise CacheValidationError(f"Refusing non-regular cache file: {target}", reason="unsafe_path")
         if st.st_nlink > 1:
-            raise CacheValidationError(f"Refusing hardlinked cache file: {target}")
+            raise CacheValidationError(f"Refusing hardlinked cache file: {target}", reason="unsafe_path")
         if euid is not None and st.st_uid != euid:
-            raise CacheValidationError(f"Refusing unowned cache file: {target}")
+            raise CacheValidationError(f"Refusing unowned cache file: {target}", reason="unsafe_path")
         total_bytes += st.st_size
         if total_bytes > max_storage_bytes:
             raise CacheResourceLimitError(
@@ -278,13 +278,13 @@ def _parse_iso_timestamp(value: Any) -> Optional[datetime]:
 
 def _validate_positive_int(value: Any, field_name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        raise CacheValidationError(f"{field_name} must be a positive integer, got {value!r}")
+        raise CacheValidationError(f"{field_name} must be a positive integer, got {value!r}", reason="invalid_data")
     return value
 
 
 def _validate_non_negative_int(value: Any, field_name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        raise CacheValidationError(f"{field_name} must be a non-negative integer, got {value!r}")
+        raise CacheValidationError(f"{field_name} must be a non-negative integer, got {value!r}", reason="invalid_data")
     return value
 
 
@@ -298,16 +298,22 @@ def _validate_text_field_len(
     if value is None:
         if allow_none:
             return "", 0
-        raise CacheValidationError(f"{field_name} must be a string, got None")
+        raise CacheValidationError(f"{field_name} must be a string, got None", reason="invalid_data")
     if not isinstance(value, str):
-        raise CacheValidationError(f"{field_name} must be a string, got {type(value).__name__}")
+        raise CacheValidationError(
+            f"{field_name} must be a string, got {type(value).__name__}",
+            reason="invalid_data",
+        )
     if value.isascii():
         encoded_len = len(value)
     else:
         try:
             encoded_len = len(value.encode("utf-8"))
         except UnicodeEncodeError as exc:
-            raise CacheValidationError(f"{field_name} contains invalid Unicode.") from exc
+            raise CacheValidationError(
+                f"{field_name} contains invalid Unicode.",
+                reason="invalid_data",
+            ) from exc
     if encoded_len > max_bytes:
         raise CacheResourceLimitError(
             f"Challenge field '{field_name}' exceeds limit ({encoded_len} > {max_bytes} bytes)."
@@ -483,7 +489,10 @@ class OfflineCache:
             ).fetchall()
         }
         if "challenges" not in tables:
-            raise CacheCorruptError("Invalid offline cache schema: missing 'challenges' table.")
+            raise CacheCorruptError(
+                "Invalid offline cache schema: missing 'challenges' table.",
+                reason="invalid_schema",
+            )
         cols = {
             row["name"]
             for row in conn.execute("PRAGMA table_info(challenges);").fetchall()
@@ -491,7 +500,8 @@ class OfflineCache:
         missing = _REQUIRED_CHALLENGE_COLUMNS - cols
         if missing:
             raise CacheCorruptError(
-                f"Invalid offline cache schema: missing columns {sorted(missing)}."
+                f"Invalid offline cache schema: missing columns {sorted(missing)}.",
+                reason="invalid_schema",
             )
 
     def _has_meta_table(self, conn: sqlite3.Connection) -> bool:
@@ -899,7 +909,10 @@ class OfflineCache:
                     )
                     val = _validate_non_negative_int(val_raw, "challenges.value")
                     if sbm_raw not in (0, 1):
-                        raise CacheValidationError(f"Challenge #{cid} has invalid solved flag state.")
+                        raise CacheValidationError(
+                            f"Challenge #{cid} has invalid solved flag state.",
+                            reason="invalid_data",
+                        )
 
                     total_rows += 1
                     total_bytes += cat_bytes + 32
@@ -1039,7 +1052,10 @@ class OfflineCache:
                 )
 
                 if not isinstance(files_json_raw, str):
-                    raise CacheValidationError(f"Challenge #{cid} has non-text files_json.")
+                    raise CacheValidationError(
+                        f"Challenge #{cid} has non-text files_json.",
+                        reason="invalid_data",
+                    )
                 if files_json_raw == "[]":
                     files_json_bytes = 2
                     if files_json_bytes > max_files_json_bytes:

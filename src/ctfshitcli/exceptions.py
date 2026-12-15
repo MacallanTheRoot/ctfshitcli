@@ -101,6 +101,10 @@ class WorkspaceConfigError(ValueError):
 class OfflineCacheError(Exception):
     """Base exception for offline cache errors."""
 
+    def __init__(self, message: str = "", *, reason: Optional[str] = None):
+        super().__init__(message)
+        self.reason = reason
+
 
 class CacheValidationError(OfflineCacheError, ValueError):
     """Raised when incoming or stored cache data violates schema or type contracts."""

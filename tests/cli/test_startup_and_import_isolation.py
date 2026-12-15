@@ -32,7 +32,7 @@ def test_cli_import_defers_heavy_runtime_dependencies(tmp_path: Path, optimize: 
 
     probe = (
         "import ctfshitcli.cli, ctfshitcli.output_json, sys; "
-        "forbidden = ['aiohttp', 'pydantic', 'watchdog', 'sqlite3', 'yarl', 'asyncio', 'tarfile']; "
+        "forbidden = ['aiohttp', 'pydantic', 'watchdog', 'sqlite3', 'yarl', 'asyncio', 'tarfile', 'click.shell_completion']; "
         "leaked = [m for m in forbidden if m in sys.modules]; "
         "sys.exit('leaked: ' + ','.join(leaked)) if leaked else None"
     )
@@ -50,13 +50,14 @@ def test_cli_import_defers_heavy_runtime_dependencies(tmp_path: Path, optimize: 
 def test_services_lazy_exports_preserve_identity_and_dir() -> None:
     """ctfshitcli.services PEP 562 __getattr__ preserves __all__, dir(), identity, and errors."""
     exported_names = list(services_pkg.__all__)
-    assert len(exported_names) == 20
+    assert len(exported_names) == 28
     dir_names = set(dir(services_pkg))
     assert set(exported_names).issubset(dir_names)
 
     from ctfshitcli.services import challenges as ch_mod
     from ctfshitcli.services import configuration as cfg_mod
     from ctfshitcli.services import diagnostics as diag_mod
+    from ctfshitcli.services import profiles as prof_mod
     from ctfshitcli.services import status as status_mod
     from ctfshitcli.services import submissions as sub_mod
     from ctfshitcli.services import synchronization as sync_mod
@@ -67,6 +68,7 @@ def test_services_lazy_exports_preserve_identity_and_dir() -> None:
     assert services_pkg.sync_offline_cache is sync_mod.sync_offline_cache
     assert services_pkg.run_local_diagnostics is diag_mod.run_local_diagnostics
     assert services_pkg.collect_workspace_status is status_mod.collect_workspace_status
+    assert services_pkg.list_profiles is prof_mod.list_profiles
 
     with pytest.raises(AttributeError, match="no attribute"):
         getattr(services_pkg, "nonexistent_service_symbol")
@@ -74,15 +76,15 @@ def test_services_lazy_exports_preserve_identity_and_dir() -> None:
 
 @pytest.mark.cli
 def test_entrypoint_and_command_registration_contracts() -> None:
-    """Entrypoints, 20+6 commands + hidden scrape, and atomic registration remain intact."""
+    """Entrypoints, 22+11 commands + hidden scrape, and atomic registration remain intact."""
     assert csl_ctf_entry._bootstrap() is cli_module
     assert csl_ctf_entry.cli is cli_module.cli
     assert csl_ctf_entry.main is cli_module.main
     assert root_main.cli is cli_module.cli
     assert root_main.main is cli_module.main
 
-    assert len(TOP_LEVEL_COMMANDS) == 20
-    assert len(cli_module.cli.commands) == 20
+    assert len(TOP_LEVEL_COMMANDS) == 22
+    assert len(cli_module.cli.commands) == 22
     assert cli_module.cli.commands["scrape"].hidden is True
 
     nested_counts = {
@@ -90,7 +92,7 @@ def test_entrypoint_and_command_registration_contracts() -> None:
         for grp, cmd in cli_module.cli.commands.items()
         if isinstance(cmd, click.Group)
     }
-    assert nested_counts == {"hint": 2, "export": 1, "script": 2, "ai": 1}
+    assert nested_counts == {"hint": 2, "export": 1, "script": 2, "ai": 1, "profile": 5}
 
     fresh = click.Group()
     fresh.add_command(click.Command("sync"))

@@ -920,7 +920,7 @@ def render_status_report(report: Any) -> None:
 
     if report.cache_available and report.cache_challenges_total is not None:
         freshness = "stale" if report.cache_is_stale else "fresh"
-        prov = "legacy" if report.cache_is_legacy else (report.cache_event_origin or "verified")
+        prov = "legacy" if report.cache_is_legacy else (sanitize_url(report.cache_event_origin) if report.cache_event_origin else "unverified")
         cache_line = (
             f"{report.cache_challenges_solved}/{report.cache_challenges_total} solved "
             f"({report.cache_earned_points}/{report.cache_total_points} pts) "

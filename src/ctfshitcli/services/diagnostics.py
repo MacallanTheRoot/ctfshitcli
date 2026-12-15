@@ -466,8 +466,12 @@ def _inspect_config_and_validity(
             target_source = "env"
             target_path = default_env
             effective_env_path = default_env
-        except OSError:
+        except FileNotFoundError:
             pass
+        except OSError:
+            target_source = "env"
+            target_path = default_env
+            effective_env_path = default_env
 
     if target_path is None:
         avail = DiagnosticCheck(
@@ -861,15 +865,14 @@ def _check_cache(
         cache_status = "locked"
         err_detail = str(exc)
     except CacheCorruptError as exc:
-        cache_status = "corrupt"
+        cache_status = "invalid_schema" if exc.reason == "invalid_schema" else "corrupt"
         err_detail = str(exc)
     except CacheValidationError as exc:
-        msg = str(exc)
-        err_detail = msg
-        if in_query:
+        err_detail = str(exc)
+        if exc.reason in ("unsafe_path", "invalid_schema", "invalid_data"):
+            cache_status = exc.reason
+        elif in_query:
             cache_status = "invalid_data"
-        elif "schema" in msg.lower() or "column" in msg.lower() or "table" in msg.lower():
-            cache_status = "invalid_schema"
         else:
             cache_status = "unsafe_path"
     except (OfflineCacheError, sqlite3.DatabaseError) as exc:

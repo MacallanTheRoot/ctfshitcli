@@ -20,6 +20,7 @@ from ctfshitcli.services.challenges import (
     pull_single_challenge,
     resolve_pull_challenge_id,
     summarize_categories,
+    validate_offline_search_query,
 )
 from ctfshitcli.ui_renderer import (
     _safe_markup_text,
@@ -33,13 +34,33 @@ from ctfshitcli.ui_renderer import (
 from ctfshitcli.workspace_manager import find_workspace_root
 
 
+def _format_offline_filter_desc(
+    category: Optional[str],
+    search: Optional[str],
+    solved_filter: Optional[str],
+) -> str:
+    parts = []
+    if category:
+        parts.append(f"in [{category}]")
+    if search:
+        parts.append(f"matching {search!r}")
+    if solved_filter:
+        parts.append(f"with state={solved_filter}")
+    return (" " + " ".join(parts)) if parts else ""
+
+
 @click.command("list")
 @click.option("--category", "-c", default=None, help="Filter by category.")
+@click.option("--search", "-s", default=None, help="Case-insensitive literal name search (requires --offline).")
+@click.option("--solved", "solved_only", is_flag=True, help="Show only solved challenges (requires --offline).")
+@click.option("--unsolved", "unsolved_only", is_flag=True, help="Show only unsolved challenges (requires --offline).")
 @click.option("--flat", "-f", is_flag=True, help="Flat table (no category grouping).")
 @click.option("--no-cache", is_flag=True, help="Force fresh fetch.")
 @click.option("--offline", is_flag=True, help="Read from local offline cache.")
+@click.option("--json", "as_json", is_flag=True, help="Emit structured JSON output (requires --offline).")
+@click.option("--profile", default=None, help="Use a registered local profile workspace (requires --offline).")
 @click.pass_context
-def cmd_list(ctx, category, flat, no_cache, offline):
+def cmd_list(ctx, category, search, solved_only, unsolved_only, flat, no_cache, offline, as_json, profile):
     """
     List challenges, grouped by category.
 
@@ -48,16 +69,114 @@ def cmd_list(ctx, category, flat, no_cache, offline):
       ctf list                  # All challenges
       ctf list --category web   # Web only
       ctf list --flat           # Flat table
+      ctf list --offline --search sqli --unsolved
     """
+    if solved_only and unsolved_only:
+        raise click.UsageError("--solved and --unsolved cannot be used together.", ctx=ctx)
+    if not offline and (search is not None or solved_only or unsolved_only):
+        raise click.UsageError("--search, --solved, and --unsolved require --offline.", ctx=ctx)
+    if as_json and not offline:
+        raise click.UsageError("--json is only supported with --offline.", ctx=ctx)
+    if profile is not None and not offline:
+        raise click.UsageError("--profile on 'list' is only supported with --offline.", ctx=ctx)
+
+    solved_filter = "solved" if solved_only else ("unsolved" if unsolved_only else None)
+    clean_search: Optional[str] = None
+    if search is not None:
+        try:
+            clean_search = validate_offline_search_query(search)
+        except ValueError as exc:
+            raise click.UsageError(str(exc), ctx=ctx) from exc
+
     if offline:
-        root = find_workspace_root()
+        from ctfshitcli.models import OfflineChallengeListResult
+
+        profile_default_flat = False
+        if profile is not None:
+            from ctfshitcli.services.profiles import resolve_profile_entry
+
+            try:
+                root, prof_entry = resolve_profile_entry(profile)
+                profile_default_flat = prof_entry.default_flat
+            except (KeyError, FileNotFoundError, ValueError, OSError) as exc:
+                if as_json:
+                    from ctfshitcli.output_json import emit_json_document, serialize_offline_list_report
+
+                    err_res = OfflineChallengeListResult(
+                        status="error",
+                        category=category,
+                        search=clean_search,
+                        solved_filter=solved_filter,
+                        cache_status="unavailable",
+                        error=str(exc),
+                    )
+                    emit_json_document(
+                        serialize_offline_list_report(
+                            err_res,
+                            workspace_root=None,
+                            category=category,
+                            search=clean_search,
+                            solved_filter=solved_filter,
+                        )
+                    )
+                    sys.exit(1)
+                render_error("Profile Error", str(exc))
+                sys.exit(1)
+        else:
+            root = find_workspace_root()
         if not root:
+            if as_json:
+                from ctfshitcli.output_json import emit_json_document, serialize_offline_list_report
+
+                err_res = OfflineChallengeListResult(
+                    status="missing",
+                    category=category,
+                    search=clean_search,
+                    solved_filter=solved_filter,
+                    cache_status="missing",
+                    error="No CTF workspace found. Run 'ctf init <url>' and 'ctf sync --offline' first.",
+                )
+                emit_json_document(
+                    serialize_offline_list_report(
+                        err_res,
+                        workspace_root=None,
+                        category=category,
+                        search=clean_search,
+                        solved_filter=solved_filter,
+                    )
+                )
+                sys.exit(1)
             render_error("No Cache", "Run 'ctf sync --offline' first.")
             sys.exit(1)
 
         try:
-            expected_origin = cli_context.resolve_offline_expected_origin(ctx.obj, root)
+            expected_origin = cli_context.resolve_offline_expected_origin(
+                ctx.obj,
+                root,
+                cwd=root if profile is not None else None,
+            )
         except (FileNotFoundError, ValueError) as exc:
+            if as_json:
+                from ctfshitcli.output_json import emit_json_document, serialize_offline_list_report
+
+                err_res = OfflineChallengeListResult(
+                    status="error",
+                    category=category,
+                    search=clean_search,
+                    solved_filter=solved_filter,
+                    cache_status="unavailable",
+                    error=str(exc),
+                )
+                emit_json_document(
+                    serialize_offline_list_report(
+                        err_res,
+                        workspace_root=root,
+                        category=category,
+                        search=clean_search,
+                        solved_filter=solved_filter,
+                    )
+                )
+                sys.exit(1)
             render_error("Configuration Error", str(exc))
             sys.exit(1)
 
@@ -65,14 +184,53 @@ def cmd_list(ctx, category, flat, no_cache, offline):
             workspace_root=root,
             expected_origin=expected_origin,
             category=category,
+            search=clean_search,
+            solved_filter=solved_filter,
         )
+
+        if as_json:
+            from ctfshitcli.output_json import emit_json_document, serialize_offline_list_report
+
+            try:
+                emit_json_document(
+                    serialize_offline_list_report(
+                        result,
+                        workspace_root=root,
+                        category=category,
+                        search=clean_search,
+                        solved_filter=solved_filter,
+                    )
+                )
+            except ValueError as exc:
+                err_res = OfflineChallengeListResult(
+                    status="error",
+                    cache_meta=result.cache_meta,
+                    category=category,
+                    search=clean_search,
+                    solved_filter=solved_filter,
+                    dataset_total_count=result.dataset_total_count,
+                    cache_status=result.cache_status,
+                    error=str(exc),
+                )
+                emit_json_document(
+                    serialize_offline_list_report(
+                        err_res,
+                        workspace_root=root,
+                        category=category,
+                        search=clean_search,
+                        solved_filter=solved_filter,
+                    )
+                )
+                sys.exit(1)
+            sys.exit(1 if result.status in ("missing", "error") else 0)
+        filter_desc = redact_text(_format_offline_filter_desc(category, clean_search, solved_filter))
         if result.status == "missing":
             render_error("No Cache", "Run 'ctf sync --offline' first.")
             sys.exit(1)
         if result.status == "empty_snapshot":
             render_info(
                 "No Challenges Found",
-                f"No challenges{f' in [{category}]' if category else ''} (cached snapshot is empty).",
+                f"No challenges{filter_desc} (cached snapshot is empty).",
             )
             sys.exit(0)
         if result.status == "error":
@@ -81,20 +239,27 @@ def cmd_list(ctx, category, flat, no_cache, offline):
         if result.status == "empty_filtered":
             render_info(
                 "No Challenges Found",
-                f"No challenges{f' in [{category}]' if category else ''}.",
+                f"No challenges{filter_desc}.",
             )
             sys.exit(0)
 
         challenges = list(result.challenges)
-        if flat:
+        if flat or profile_default_flat:
             render_challenges_table(challenges)
         else:
             render_challenges_by_category(challenges)
 
-        console.print(
-            f"[dim]  {result.solved_count}/{len(challenges)} solved · "
-            f"{result.earned_points}/{result.total_points} pts[/dim]"
-        )
+        if (clean_search is not None or solved_filter is not None) and result.dataset_total_count is not None:
+            console.print(
+                f"[dim]  showing {len(challenges)} of {result.dataset_total_count} cached · "
+                f"{result.solved_count}/{len(challenges)} solved · "
+                f"{result.earned_points}/{result.total_points} pts[/dim]"
+            )
+        else:
+            console.print(
+                f"[dim]  {result.solved_count}/{len(challenges)} solved · "
+                f"{result.earned_points}/{result.total_points} pts[/dim]"
+            )
 
         if result.cache_notes:
             console.print(f"[dim]  cache: {_safe_markup_text(' · '.join(result.cache_notes))}[/dim]\n")
