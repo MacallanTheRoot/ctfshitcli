@@ -177,3 +177,10 @@ def test_xdg_config_home_and_forbidden_keys_rejected(
     )
     with pytest.raises(ValueError, match="Forbidden credential field"):
         list_profiles(registry_path=reg_path)
+
+    # use/remove on missing registry raises KeyError cleanly without FileNotFoundError
+    missing_reg = tmp_path / "nonexistent_cfg" / "profiles.json"
+    with pytest.raises(KeyError, match="does not exist"):
+        use_profile("alpha", registry_path=missing_reg)
+    with pytest.raises(KeyError, match="does not exist"):
+        remove_profile("alpha", registry_path=missing_reg)

@@ -464,6 +464,8 @@ def use_profile(
         registry_path if registry_path is not None else get_default_profiles_path(),
         create_parents=False,
     )
+    if not os.path.lexists(target):
+        raise KeyError(f"Profile '{canon_name}' does not exist.")
     with directory_write_lock(target.parent):
         _, entries = _load_registry(target, limits=active_limits)
         entry = entries.get(canon_name)
@@ -493,6 +495,8 @@ def remove_profile(
         registry_path if registry_path is not None else get_default_profiles_path(),
         create_parents=False,
     )
+    if not os.path.lexists(target):
+        raise KeyError(f"Profile '{canon_name}' does not exist.")
     with directory_write_lock(target.parent):
         active_name, entries = _load_registry(target, limits=active_limits)
         entry = entries.pop(canon_name, None)
