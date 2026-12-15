@@ -94,6 +94,8 @@ def build_cache_notes(cache_meta: CacheMetadata) -> Tuple[str, ...]:
         notes.append("stale")
     if cache_meta.is_legacy:
         notes.append("legacy cache (unverified event provenance)")
+    elif not cache_meta.event_origin:
+        notes.append("unverified event provenance")
     if cache_meta.team_state == "unavailable":
         notes.append("team solves unavailable")
     elif cache_meta.team_state == "retained_stale":

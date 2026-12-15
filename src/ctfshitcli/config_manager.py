@@ -495,6 +495,8 @@ def resolve_config(env_path: Optional[Path] = None) -> ConfigManager:
 def resolve_event_url(
     env_path: Optional[Path] = None,
     workspace_root: Optional[Path] = None,
+    *,
+    cwd: Optional[Path] = None,
 ) -> Optional[str]:
     """
     Resolve the non-secret CTFd event URL using the exact same source precedence
@@ -525,7 +527,7 @@ def resolve_event_url(
             if "ctf_url" in raw:
                 return validate_ctf_url_value(raw["ctf_url"])
 
-    default_env = Path(".env")
+    default_env = (Path(cwd) / ".env") if cwd is not None else Path(".env")
     if os.path.lexists(default_env):
         env_vals = _read_bounded_env_file(default_env)
         if "CTF_URL" in env_vals:

@@ -319,8 +319,7 @@ def collect_workspace_status(
     """Collect a read-only summary of the local CTF workspace and offline cache."""
     import sqlite3
 
-    from ctfshitcli.config_manager import _read_bounded_env_file
-    from ctfshitcli.config_validators import validate_ctf_url_value
+    from ctfshitcli.config_manager import _read_bounded_env_file, resolve_event_url
     from ctfshitcli.offline_cache import CACHE_SCHEMA_VERSION, OfflineCache, get_cache_path
 
     resolved_cwd = Path(cwd or Path.cwd()).resolve()
@@ -357,22 +356,30 @@ def collect_workspace_status(
     event_name: Optional[str] = None
     event_origin: Optional[str] = None
 
+    def _append_error(msg: str) -> None:
+        safe = redact_text(msg)
+        if safe not in errors:
+            errors.append(safe)
+
     if env_path is not None:
         try:
             env_vals = _read_bounded_env_file(Path(env_path))
-            cfg_errors, _, env_origin, env_name = validate_env_config_values(env_vals)
-            event_origin = env_origin
+            cfg_errors, _, _, env_name = validate_env_config_values(env_vals)
             event_name = env_name
             if cfg_errors:
                 config_valid = False
                 config_source = "invalid"
-                errors.extend(cfg_errors)
-            elif event_origin is None:
-                warnings.append("No CTFd event URL configured; cache event provenance cannot be verified.")
-        except (FileNotFoundError, ValueError, OSError) as exc:
+                for err in cfg_errors:
+                    _append_error(err)
+        except FileNotFoundError as exc:
+            config_available = False
             config_valid = False
             config_source = "invalid"
-            errors.append(redact_text(str(exc)))
+            _append_error(str(exc))
+        except (ValueError, OSError) as exc:
+            config_valid = False
+            config_source = "invalid"
+            _append_error(str(exc))
     else:
         ws_cfg_path = workspace_root / WORKSPACE_CONFIG_FILENAME
         try:
@@ -381,55 +388,59 @@ def collect_workspace_status(
                 kind = "null" if raw_cfg is None else type(raw_cfg).__name__
                 raise WorkspaceConfigError(f"Invalid {WORKSPACE_CONFIG_FILENAME}: expected JSON object, got {kind}.")
             cfg_errors, _, ws_origin, ws_name = validate_workspace_config_dict(raw_cfg)
-            event_origin = ws_origin
             event_name = ws_name
             if cfg_errors:
                 config_valid = False
                 config_source = "invalid"
-                errors.extend(cfg_errors)
-            elif event_origin is None:
-                # Valid workspace JSON without `ctf_url`: check fallback `.env` relative to `resolved_cwd`, then `os.getenv`
+                for err in cfg_errors:
+                    _append_error(err)
+            elif ws_origin is None:
+                # Valid workspace JSON without `ctf_url`: check fallback `.env` relative to `resolved_cwd`.
                 cwd_env = resolved_cwd / ".env"
                 if os.path.lexists(cwd_env):
                     try:
                         env_vals = _read_bounded_env_file(cwd_env)
-                        env_errors, _, env_origin, env_name = validate_env_config_values(env_vals)
+                        env_errors, _, _, env_name = validate_env_config_values(env_vals)
                         if env_errors:
                             config_valid = False
                             config_source = "invalid"
-                            errors.extend(env_errors)
+                            for err in env_errors:
+                                _append_error(err)
                         else:
-                            event_origin = env_origin
                             if env_name is not None:
                                 event_name = env_name
                             config_source = "env"
                     except (FileNotFoundError, ValueError, OSError) as exc:
                         config_valid = False
                         config_source = "invalid"
-                        errors.append(redact_text(str(exc)))
-                if event_origin is None and config_valid is not False:
-                    exported_url = os.getenv("CTF_URL")
-                    if exported_url is not None:
-                        if not exported_url.strip():
-                            config_valid = False
-                            config_source = "invalid"
-                            errors.append("Invalid exported CTF_URL: value must not be empty.")
-                        else:
-                            try:
-                                clean_exported = validate_ctf_url_value(exported_url)
-                                origin_obj = parse_http_origin(clean_exported, allow_userinfo=True)
-                                event_origin = f"{origin_obj.scheme}://{origin_obj.host}:{origin_obj.port}"
-                                config_source = "env"
-                            except ValueError as exc:
-                                config_valid = False
-                                config_source = "invalid"
-                                errors.append(redact_text(str(exc)))
-                if event_origin is None and config_valid is not False:
-                    warnings.append("No CTFd event URL configured; cache event provenance cannot be verified.")
+                        _append_error(str(exc))
         except (json.JSONDecodeError, ValueError, OSError) as exc:
             config_valid = False
             config_source = "invalid"
-            errors.append(redact_text(str(exc)))
+            _append_error(str(exc))
+
+    # Reconcile event_origin strictly with resolve_event_url(env_path, workspace_root, cwd).
+    if config_available and not (env_path is not None and config_valid is False):
+        try:
+            resolved_url = resolve_event_url(
+                env_path=env_path,
+                workspace_root=workspace_root,
+                cwd=resolved_cwd,
+            )
+            if resolved_url is not None:
+                origin_obj = parse_http_origin(resolved_url, allow_userinfo=True)
+                event_origin = f"{origin_obj.scheme}://{origin_obj.host}:{origin_obj.port}"
+                if env_path is None and config_source == "workspace" and os.getenv("CTF_URL") and not (
+                    os.path.lexists(workspace_root / WORKSPACE_CONFIG_FILENAME)
+                    and "ctf_url" in (read_safe_json_file(workspace_root / WORKSPACE_CONFIG_FILENAME, max_bytes=MAX_CONFIG_JSON_BYTES) or {})
+                ):
+                    config_source = "env"
+            elif config_valid is not False:
+                warnings.append("No CTFd event URL configured; cache event provenance cannot be verified.")
+        except (FileNotFoundError, json.JSONDecodeError, ValueError, OSError) as exc:
+            config_valid = False
+            config_source = "invalid"
+            _append_error(str(exc))
 
     local_total, local_solved, local_meta_errors, local_truncated, local_cats, scan_warnings = (
         _scan_local_challenges(workspace_root, active_limits)
@@ -504,6 +515,8 @@ def collect_workspace_status(
                     warnings.append("Offline cache is stale; run 'ctf sync --offline' to refresh.")
                 if meta.is_legacy:
                     warnings.append("Legacy offline cache detected without verified event provenance.")
+                elif not meta.event_origin:
+                    warnings.append("Offline cache has v1 metadata without a recorded event origin (unverified provenance).")
                 if meta.team_state == "unavailable":
                     warnings.append("Cached team solves are unavailable (personal solves only).")
                 elif meta.team_state == "retained_stale":
@@ -518,17 +531,16 @@ def collect_workspace_status(
             cache_status = "locked"
             errors.append(redact_text(str(exc)))
         except CacheCorruptError as exc:
-            cache_status = "corrupt"
+            cache_status = "invalid_schema" if exc.reason == "invalid_schema" else "corrupt"
             errors.append(redact_text(str(exc)))
         except CacheValidationError as exc:
-            msg = str(exc)
-            if in_query:
+            if exc.reason in ("unsafe_path", "invalid_schema", "invalid_data"):
+                cache_status = exc.reason
+            elif in_query:
                 cache_status = "invalid_data"
-            elif "schema" in msg.lower() or "column" in msg.lower() or "table" in msg.lower():
-                cache_status = "invalid_schema"
             else:
                 cache_status = "unsafe_path"
-            errors.append(redact_text(msg))
+            errors.append(redact_text(str(exc)))
         except (OfflineCacheError, sqlite3.DatabaseError) as exc:
             cache_status = "corrupt"
             errors.append(redact_text(str(exc)))
