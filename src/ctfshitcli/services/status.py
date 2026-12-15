@@ -33,7 +33,11 @@ from ctfshitcli.security import (
     redact_text,
     supports_dir_fd,
 )
-from ctfshitcli.services.diagnostics import probe_workspace_root
+from ctfshitcli.services.diagnostics import (
+    probe_workspace_root,
+    validate_env_config_values,
+    validate_workspace_config_dict,
+)
 from ctfshitcli.workspace_manager import (
     CHALLENGE_META_FILENAME,
     MAX_CONFIG_JSON_BYTES,
@@ -43,7 +47,7 @@ from ctfshitcli.workspace_manager import (
 if TYPE_CHECKING:
     from ctfshitcli.offline_cache import CacheLimits
 
-_SKIP_SCAN_DIRS = frozenset({".git", "notes", "__pycache__"})
+_SKIP_SCAN_DIRS = frozenset({".git", "__pycache__"})
 _MAX_METADATA_WARNINGS = 5
 
 
@@ -177,6 +181,7 @@ def _scan_local_challenges(
 
     visited_entries = 0
     discovered_meta = 0
+    budget_exhausted = False
     # Stack items: (directory_path, rel_parts, depth)
     stack: List[Tuple[Path, Tuple[str, ...], int]] = [(root_resolved, (), 0)]
 
@@ -187,22 +192,28 @@ def _scan_local_challenges(
                 truncated = True
                 continue
 
+            entries: List[os.DirEntry[str]] = []
             try:
                 with os.scandir(cur_dir) as it:
-                    entries = sorted(it, key=lambda e: e.name)
+                    for entry in it:
+                        visited_entries += 1
+                        if visited_entries > limits.max_visited_entries:
+                            budget_exhausted = True
+                            truncated = True
+                            break
+                        entries.append(entry)
             except OSError as exc:
                 meta_errors += 1
                 if len(warnings) < _MAX_METADATA_WARNINGS:
                     warnings.append(f"Unreadable directory {cur_dir.name}: {redact_text(str(exc))}")
                 continue
 
+            if budget_exhausted:
+                break
+
+            entries.sort(key=lambda e: e.name)
             subdirs: List[Tuple[Path, Tuple[str, ...], int]] = []
             for entry in entries:
-                visited_entries += 1
-                if visited_entries > limits.max_visited_entries:
-                    truncated = True
-                    break
-
                 name = entry.name
                 try:
                     if entry.is_symlink():
@@ -213,6 +224,7 @@ def _scan_local_challenges(
                 if depth > 0 and name == CHALLENGE_META_FILENAME:
                     discovered_meta += 1
                     if discovered_meta > limits.max_discovered_metadata_files:
+                        budget_exhausted = True
                         truncated = True
                         break
                     rel_label = "/".join((*rel_parts, CHALLENGE_META_FILENAME))
@@ -250,7 +262,7 @@ def _scan_local_challenges(
                 except OSError:
                     continue
 
-            if truncated:
+            if budget_exhausted:
                 break
             for item in reversed(subdirs):
                 stack.append(item)
@@ -307,8 +319,9 @@ def collect_workspace_status(
     """Collect a read-only summary of the local CTF workspace and offline cache."""
     import sqlite3
 
-    from ctfshitcli.config_manager import resolve_event_url
-    from ctfshitcli.offline_cache import OfflineCache, get_cache_path
+    from ctfshitcli.config_manager import _read_bounded_env_file
+    from ctfshitcli.config_validators import validate_ctf_url_value
+    from ctfshitcli.offline_cache import CACHE_SCHEMA_VERSION, OfflineCache, get_cache_path
 
     resolved_cwd = Path(cwd or Path.cwd()).resolve()
     active_limits = limits or WorkspaceStatusLimits()
@@ -344,35 +357,79 @@ def collect_workspace_status(
     event_name: Optional[str] = None
     event_origin: Optional[str] = None
 
-    ws_cfg_path = workspace_root / WORKSPACE_CONFIG_FILENAME
-    try:
-        raw_cfg = read_safe_json_file(ws_cfg_path, max_bytes=MAX_CONFIG_JSON_BYTES)
-        if not isinstance(raw_cfg, dict):
-            kind = "null" if raw_cfg is None else type(raw_cfg).__name__
-            raise WorkspaceConfigError(f"Invalid {WORKSPACE_CONFIG_FILENAME}: expected JSON object, got {kind}.")
-        raw_name = raw_cfg.get("ctf_name")
-        if isinstance(raw_name, str) and raw_name.strip():
-            event_name = redact_text(raw_name.strip())
-    except (json.JSONDecodeError, ValueError, OSError) as exc:
-        config_valid = False
-        config_source = "invalid"
-        errors.append(redact_text(str(exc)))
-
-    try:
-        raw_url = resolve_event_url(
-            env_path=env_path,
-            workspace_root=workspace_root if config_valid is not False else None,
-        )
-        if raw_url:
-            origin = parse_http_origin(raw_url, allow_userinfo=True)
-            event_origin = f"{origin.scheme}://{origin.host}:{origin.port}"
-        elif config_valid is not False:
-            warnings.append("No CTFd event URL configured; cache event provenance cannot be verified.")
-    except (FileNotFoundError, ValueError, OSError) as exc:
-        config_valid = False
-        if env_path is not None:
+    if env_path is not None:
+        try:
+            env_vals = _read_bounded_env_file(Path(env_path))
+            cfg_errors, _, env_origin, env_name = validate_env_config_values(env_vals)
+            event_origin = env_origin
+            event_name = env_name
+            if cfg_errors:
+                config_valid = False
+                config_source = "invalid"
+                errors.extend(cfg_errors)
+            elif event_origin is None:
+                warnings.append("No CTFd event URL configured; cache event provenance cannot be verified.")
+        except (FileNotFoundError, ValueError, OSError) as exc:
+            config_valid = False
             config_source = "invalid"
-        errors.append(redact_text(str(exc)))
+            errors.append(redact_text(str(exc)))
+    else:
+        ws_cfg_path = workspace_root / WORKSPACE_CONFIG_FILENAME
+        try:
+            raw_cfg = read_safe_json_file(ws_cfg_path, max_bytes=MAX_CONFIG_JSON_BYTES)
+            if not isinstance(raw_cfg, dict):
+                kind = "null" if raw_cfg is None else type(raw_cfg).__name__
+                raise WorkspaceConfigError(f"Invalid {WORKSPACE_CONFIG_FILENAME}: expected JSON object, got {kind}.")
+            cfg_errors, _, ws_origin, ws_name = validate_workspace_config_dict(raw_cfg)
+            event_origin = ws_origin
+            event_name = ws_name
+            if cfg_errors:
+                config_valid = False
+                config_source = "invalid"
+                errors.extend(cfg_errors)
+            elif event_origin is None:
+                # Valid workspace JSON without `ctf_url`: check fallback `.env` relative to `resolved_cwd`, then `os.getenv`
+                cwd_env = resolved_cwd / ".env"
+                if os.path.lexists(cwd_env):
+                    try:
+                        env_vals = _read_bounded_env_file(cwd_env)
+                        env_errors, _, env_origin, env_name = validate_env_config_values(env_vals)
+                        if env_errors:
+                            config_valid = False
+                            config_source = "invalid"
+                            errors.extend(env_errors)
+                        else:
+                            event_origin = env_origin
+                            if env_name is not None:
+                                event_name = env_name
+                            config_source = "env"
+                    except (FileNotFoundError, ValueError, OSError) as exc:
+                        config_valid = False
+                        config_source = "invalid"
+                        errors.append(redact_text(str(exc)))
+                if event_origin is None and config_valid is not False:
+                    exported_url = os.getenv("CTF_URL")
+                    if exported_url is not None:
+                        if not exported_url.strip():
+                            config_valid = False
+                            config_source = "invalid"
+                            errors.append("Invalid exported CTF_URL: value must not be empty.")
+                        else:
+                            try:
+                                clean_exported = validate_ctf_url_value(exported_url)
+                                origin_obj = parse_http_origin(clean_exported, allow_userinfo=True)
+                                event_origin = f"{origin_obj.scheme}://{origin_obj.host}:{origin_obj.port}"
+                                config_source = "env"
+                            except ValueError as exc:
+                                config_valid = False
+                                config_source = "invalid"
+                                errors.append(redact_text(str(exc)))
+                if event_origin is None and config_valid is not False:
+                    warnings.append("No CTFd event URL configured; cache event provenance cannot be verified.")
+        except (json.JSONDecodeError, ValueError, OSError) as exc:
+            config_valid = False
+            config_source = "invalid"
+            errors.append(redact_text(str(exc)))
 
     local_total, local_solved, local_meta_errors, local_truncated, local_cats, scan_warnings = (
         _scan_local_challenges(workspace_root, active_limits)
@@ -401,6 +458,7 @@ def collect_workspace_status(
     if not os.path.lexists(db_path):
         warnings.append("Offline cache 'ctf_cache.db' is not present; run 'ctf sync --offline' to populate.")
     else:
+        in_query = False
         try:
             with OfflineCache(
                 workspace_root,
@@ -408,40 +466,48 @@ def collect_workspace_status(
                 limits=cache_limits,
                 expected_origin=event_origin,
             ) as cache:
+                in_query = True
                 summary_rows, meta = cache.get_status_summary()
 
-            cache_available = True
-            cache_status = "empty" if meta.row_count == 0 else "ok"
-            cache_total = meta.row_count
-            cache_solved = sum(int(r["solved"]) for r in summary_rows)
-            cache_earned_pts = sum(int(r["earned_points"]) for r in summary_rows)
-            cache_total_pts = sum(int(r["points"]) for r in summary_rows)
-            cache_last_sync = meta.last_sync_at
-            cache_is_stale = meta.is_stale
-            cache_is_legacy = meta.is_legacy
-            cache_origin = meta.event_origin
-            cache_event_name = redact_text(meta.event_name) if meta.event_name else None
-            cache_team_state = meta.team_state
-            cache_cats = tuple(
-                CachedCategoryCount(
-                    category=str(r["category"]),
-                    total=int(r["total"]),
-                    solved=int(r["solved"]),
-                    points=int(r["points"]),
+            if not meta.is_legacy and meta.schema_version != CACHE_SCHEMA_VERSION:
+                cache_status = "invalid_schema"
+                errors.append(
+                    f"Unsupported cache schema_version {meta.schema_version!r} "
+                    f"(expected {CACHE_SCHEMA_VERSION!r})."
                 )
-                for r in summary_rows
-            )
+            else:
+                cache_available = True
+                cache_status = "empty" if meta.row_count == 0 else "ok"
+                cache_total = meta.row_count
+                cache_solved = sum(int(r["solved"]) for r in summary_rows)
+                cache_earned_pts = sum(int(r["earned_points"]) for r in summary_rows)
+                cache_total_pts = sum(int(r["points"]) for r in summary_rows)
+                cache_last_sync = meta.last_sync_at
+                cache_is_stale = meta.is_stale
+                cache_is_legacy = meta.is_legacy
+                cache_origin = meta.event_origin
+                cache_event_name = redact_text(meta.event_name) if meta.event_name else None
+                cache_team_state = meta.team_state
+                cache_cats = tuple(
+                    CachedCategoryCount(
+                        category=str(r["category"]),
+                        total=int(r["total"]),
+                        solved=int(r["solved"]),
+                        points=int(r["points"]),
+                    )
+                    for r in summary_rows
+                )
 
-            if meta.row_count == 0:
-                warnings.append("Offline cache exists but contains 0 challenges.")
-            if meta.is_stale:
-                warnings.append("Offline cache is stale; run 'ctf sync --offline' to refresh.")
-            if meta.is_legacy:
-                warnings.append("Legacy offline cache detected without verified event provenance.")
-            if meta.team_state == "unavailable":
-                warnings.append("Cached team solves are unavailable (personal solves only).")
-            elif meta.team_state == "retained_stale":
-                warnings.append("Cached team solves are retained from an older sync.")
+                if meta.row_count == 0:
+                    warnings.append("Offline cache exists but contains 0 challenges.")
+                if meta.is_stale:
+                    warnings.append("Offline cache is stale; run 'ctf sync --offline' to refresh.")
+                if meta.is_legacy:
+                    warnings.append("Legacy offline cache detected without verified event provenance.")
+                if meta.team_state == "unavailable":
+                    warnings.append("Cached team solves are unavailable (personal solves only).")
+                elif meta.team_state == "retained_stale":
+                    warnings.append("Cached team solves are retained from an older sync.")
         except CacheIdentityMismatchError as exc:
             cache_status = "identity_mismatch"
             errors.append(redact_text(str(exc)))
@@ -456,7 +522,12 @@ def collect_workspace_status(
             errors.append(redact_text(str(exc)))
         except CacheValidationError as exc:
             msg = str(exc)
-            cache_status = "invalid_schema" if "schema" in msg.lower() or "column" in msg.lower() or "table" in msg.lower() else "unsafe_path"
+            if in_query:
+                cache_status = "invalid_data"
+            elif "schema" in msg.lower() or "column" in msg.lower() or "table" in msg.lower():
+                cache_status = "invalid_schema"
+            else:
+                cache_status = "unsafe_path"
             errors.append(redact_text(msg))
         except (OfflineCacheError, sqlite3.DatabaseError) as exc:
             cache_status = "corrupt"

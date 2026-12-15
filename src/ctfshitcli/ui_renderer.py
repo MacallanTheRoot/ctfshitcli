@@ -901,7 +901,7 @@ def render_status_report(report: Any) -> None:
         cid_txt = f"#{report.current_challenge_id} " if report.current_challenge_id else ""
         cname = report.current_challenge_name or ""
         lines.append(
-            f"[bold]Current Dir:[/bold]    {_safe_markup_text(report.current_challenge_relpath)} "
+            f"[bold]Current Dir:[/bold]    {_safe_markup_text(redact_text(report.current_challenge_relpath))} "
             f"({cid_txt}{_safe_markup_text(redact_text(cname))})"
         )
 

@@ -8,9 +8,17 @@ import re
 import stat
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from ctfshitcli import __version__ as APP_VERSION
+from ctfshitcli.exceptions import (
+    CacheCorruptError,
+    CacheIdentityMismatchError,
+    CacheLockedError,
+    CacheResourceLimitError,
+    CacheValidationError,
+    OfflineCacheError,
+)
 from ctfshitcli.models import DiagnosticCheck, DiagnosticSeverity, DoctorReport
 from ctfshitcli.security import (
     parse_http_origin,
@@ -27,10 +35,11 @@ from ctfshitcli.workspace_manager import (
 )
 
 if TYPE_CHECKING:
-    from ctfshitcli.offline_cache import CacheInspection, CacheLimits
+    from ctfshitcli.offline_cache import CacheLimits
 
 _MAX_WORKSPACE_SEARCH_LEVELS = 128
-_VERSION_PART_RE = re.compile(r"^(\d+)")
+_VERSION_PART_RE = re.compile(r"^(\d+)(.*)$")
+_PRERELEASE_RE = re.compile(r"(?:a|b|rc|alpha|beta|dev|pre)\d*", re.IGNORECASE)
 
 
 def probe_workspace_root(
@@ -65,34 +74,40 @@ def probe_workspace_root(
     return None, None
 
 
-def _parse_version_tuple(raw: str) -> Tuple[int, ...]:
-    """Extract numeric release tuple from a PEP 440-like version string."""
+def _parse_version_tuple(raw: str) -> Tuple[int, int, int, int]:
+    """Extract `(major, minor, micro, release_rank)` with PEP 440 pre-release awareness."""
     parts: List[int] = []
+    is_prerelease = False
     for segment in raw.strip().split(".")[:4]:
         match = _VERSION_PART_RE.match(segment)
         if not match:
+            if _PRERELEASE_RE.search(segment):
+                is_prerelease = True
             break
         parts.append(int(match.group(1)))
+        suffix = match.group(2)
+        if suffix and _PRERELEASE_RE.search(suffix):
+            is_prerelease = True
     while len(parts) < 3:
         parts.append(0)
-    return tuple(parts[:3])
+    return (parts[0], parts[1], parts[2], 0 if is_prerelease else 1)
 
 
-def _dependency_floors(py_ver: Tuple[int, int, int]) -> Tuple[Tuple[str, str, Tuple[int, int, int]], ...]:
+def _dependency_floors(py_ver: Tuple[int, int, int]) -> Tuple[Tuple[str, str, Tuple[int, int, int, int]], ...]:
     if py_ver < (3, 10):
-        aiohttp_min, aiohttp_str = (3, 13, 5), "3.13.5"
-        dotenv_min, dotenv_str = (1, 2, 1), "1.2.1"
+        aiohttp_min, aiohttp_str = (3, 13, 5, 1), "3.13.5"
+        dotenv_min, dotenv_str = (1, 2, 1, 1), "1.2.1"
     else:
-        aiohttp_min, aiohttp_str = (3, 14, 4), "3.14.4"
-        dotenv_min, dotenv_str = (1, 2, 2), "1.2.2"
+        aiohttp_min, aiohttp_str = (3, 14, 4, 1), "3.14.4"
+        dotenv_min, dotenv_str = (1, 2, 2, 1), "1.2.2"
     return (
         ("aiohttp", aiohttp_str, aiohttp_min),
         ("python-dotenv", dotenv_str, dotenv_min),
-        ("rich", "13.7.0", (13, 7, 0)),
-        ("pydantic", "2.4.0", (2, 4, 0)),
-        ("click", "8.1.0", (8, 1, 0)),
-        ("watchdog", "3.0.0", (3, 0, 0)),
-        ("yarl", "1.18.0", (1, 18, 0)),
+        ("rich", "13.7.0", (13, 7, 0, 1)),
+        ("pydantic", "2.4.0", (2, 4, 0, 1)),
+        ("click", "8.1.0", (8, 1, 0, 1)),
+        ("watchdog", "3.0.0", (3, 0, 0, 1)),
+        ("yarl", "1.18.0", (1, 18, 0, 1)),
     )
 
 
@@ -246,14 +261,13 @@ def _safe_origin_from_url(url: str) -> str:
     return f"{origin.scheme}://{origin.host}:{origin.port}"
 
 
-def _inspect_config_and_validity(
-    *,
-    cwd: Path,
-    workspace_root: Optional[Path],
-    env_path: Optional[Path],
-) -> Tuple[DiagnosticCheck, DiagnosticCheck, Optional[str]]:
-    """Inspect config availability and validity without requiring credentials or mutating files."""
-    from ctfshitcli.config_manager import _read_bounded_env_file
+def validate_env_config_values(
+    env_vals: Dict[str, Optional[str]],
+) -> Tuple[List[str], List[str], Optional[str], Optional[str]]:
+    """Validate `.env` settings without requiring API credentials.
+
+    Returns `(errors, warnings, event_origin, event_name)`.
+    """
     from ctfshitcli.config_validators import (
         validate_config_int_value,
         validate_ctf_name_value,
@@ -266,256 +280,102 @@ def _inspect_config_and_validity(
         validate_log_level_value,
     )
 
-    target_source = "none"
-    target_path: Optional[Path] = None
+    errors: List[str] = []
+    warnings: List[str] = []
+    expected_origin: Optional[str] = None
+    event_name: Optional[str] = None
 
-    if env_path is not None:
-        target_source = "env"
-        target_path = Path(env_path)
-    elif workspace_root is not None:
-        target_source = "workspace"
-        target_path = workspace_root / WORKSPACE_CONFIG_FILENAME
-    else:
-        default_env = cwd / ".env"
-        if os.path.lexists(default_env):
-            target_source = "env"
-            target_path = default_env
+    has_url = bool((env_vals.get("CTF_URL") or "").strip())
+    has_token = bool((env_vals.get("CTF_TOKEN") or "").strip())
 
-    if target_path is None:
-        avail = DiagnosticCheck(
-            id="config_availability",
-            title="Configuration Availability",
-            severity=DiagnosticSeverity.WARNING,
-            summary="No .ctf_config.json workspace config or .env file found.",
-            remediation="Run 'ctf init <url>' in a workspace or pass '--env <path>'.",
-            details={"source": "none", "present": False},
-        )
-        valid = DiagnosticCheck(
-            id="config_validity",
-            title="Configuration Validity",
-            severity=DiagnosticSeverity.NOT_APPLICABLE,
-            summary="Skipped because no configuration file is present.",
-        )
-        return avail, valid, None
-
-    if not os.path.lexists(target_path):
-        avail = DiagnosticCheck(
-            id="config_availability",
-            title="Configuration Availability",
-            severity=DiagnosticSeverity.FAIL if env_path is not None else DiagnosticSeverity.WARNING,
-            summary=f"Configuration file not found: {target_path}",
-            remediation="Provide a valid --env file or run 'ctf init <url>'.",
-            details={"source": target_source, "present": False},
-        )
-        valid = DiagnosticCheck(
-            id="config_validity",
-            title="Configuration Validity",
-            severity=DiagnosticSeverity.NOT_APPLICABLE,
-            summary="Skipped because the configuration file does not exist.",
-        )
-        return avail, valid, None
-
-    st = os.lstat(target_path)
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        avail = DiagnosticCheck(
-            id="config_availability",
-            title="Configuration Availability",
-            severity=DiagnosticSeverity.FAIL,
-            summary=f"Configuration path is a symlink or non-regular file: {target_path}",
-            remediation="Replace with a regular file (chmod 600).",
-            details={"source": target_source, "present": True, "regular": False},
-        )
-        valid = DiagnosticCheck(
-            id="config_validity",
-            title="Configuration Validity",
-            severity=DiagnosticSeverity.FAIL,
-            summary="Cannot validate unsafe symlink or non-regular configuration file.",
-        )
-        return avail, valid, None
-
-    if target_source == "env":
+    if has_url:
         try:
-            env_vals = _read_bounded_env_file(target_path)
-        except (FileNotFoundError, ValueError, OSError) as exc:
-            avail = DiagnosticCheck(
-                id="config_availability",
-                title="Configuration Availability",
-                severity=DiagnosticSeverity.FAIL,
-                summary=f"Unable to read .env file: {redact_text(str(exc))}",
-                details={"source": "env", "present": True},
-            )
-            valid = DiagnosticCheck(
-                id="config_validity",
-                title="Configuration Validity",
-                severity=DiagnosticSeverity.FAIL,
-                summary=f"Invalid .env file: {redact_text(str(exc))}",
-            )
-            return avail, valid, None
+            clean_url = validate_ctf_url_value(env_vals["CTF_URL"])
+            expected_origin = _safe_origin_from_url(clean_url)
+        except ValueError as exc:
+            errors.append(redact_text(str(exc)))
+    else:
+        warnings.append("CTF_URL is not set.")
 
-        has_url = bool((env_vals.get("CTF_URL") or "").strip())
-        has_token = bool((env_vals.get("CTF_TOKEN") or "").strip())
-        has_llm = bool((env_vals.get("LLM_API_KEY") or "").strip())
-        has_discord = bool((env_vals.get("DISCORD_WEBHOOK_URL") or "").strip())
-        avail = DiagnosticCheck(
-            id="config_availability",
-            title="Configuration Availability",
-            severity=DiagnosticSeverity.PASS,
-            summary=f"Found .env configuration ({target_path.name}).",
-            details={
-                "source": "env",
-                "present": True,
-                "has_url": has_url,
-                "has_token": has_token,
-                "has_llm_key": has_llm,
-                "has_discord_webhook": has_discord,
-            },
-        )
+    if has_token:
+        try:
+            validate_ctf_token_value(env_vals["CTF_TOKEN"])
+        except ValueError as exc:
+            errors.append(redact_text(str(exc)))
+    else:
+        warnings.append("CTF_TOKEN is not set (online CTFd API commands require a token).")
 
-        errors: List[str] = []
-        warnings: List[str] = []
-        expected_origin: Optional[str] = None
-        if has_url:
-            try:
-                clean_url = validate_ctf_url_value(env_vals["CTF_URL"])
-                expected_origin = _safe_origin_from_url(clean_url)
-            except ValueError as exc:
-                errors.append(redact_text(str(exc)))
-        else:
-            warnings.append("CTF_URL is not set.")
+    if env_vals.get("CTF_NAME") is not None:
+        try:
+            cleaned_name = validate_ctf_name_value(env_vals["CTF_NAME"])
+            event_name = redact_text(cleaned_name) if cleaned_name else None
+        except ValueError as exc:
+            errors.append(redact_text(str(exc)))
 
-        if has_token:
+    for env_key, label, lo, hi in (
+        ("POLL_INTERVAL", "POLL_INTERVAL", 5, 3600),
+        ("API_TIMEOUT", "API_TIMEOUT", 1, 120),
+        ("MAX_RETRIES", "MAX_RETRIES", 0, 10),
+    ):
+        raw_int = env_vals.get(env_key)
+        if raw_int is not None and raw_int.strip() != "":
             try:
-                validate_ctf_token_value(env_vals["CTF_TOKEN"])
-            except ValueError as exc:
-                errors.append(redact_text(str(exc)))
-        else:
-            warnings.append("CTF_TOKEN is not set (online CTFd API commands require a token).")
-
-        for env_key, label, lo, hi in (
-            ("POLL_INTERVAL", "POLL_INTERVAL", 5, 3600),
-            ("API_TIMEOUT", "API_TIMEOUT", 1, 120),
-            ("MAX_RETRIES", "MAX_RETRIES", 0, 10),
-        ):
-            raw_int = env_vals.get(env_key)
-            if raw_int is not None and raw_int.strip() != "":
-                try:
-                    validate_config_int_value(raw_int, label, min_value=lo, max_value=hi)
-                except ValueError as exc:
-                    errors.append(redact_text(str(exc)))
-
-        if env_vals.get("LOG_LEVEL"):
-            try:
-                validate_log_level_value(env_vals["LOG_LEVEL"])
-            except ValueError as exc:
-                errors.append(redact_text(str(exc)))
-        if env_vals.get("DISCORD_WEBHOOK_URL"):
-            try:
-                validate_discord_webhook_value(env_vals["DISCORD_WEBHOOK_URL"])
-            except ValueError as exc:
-                errors.append(redact_text(str(exc)))
-        if env_vals.get("DISCORD_INCLUDE_FLAG") not in (None, ""):
-            try:
-                validate_discord_include_flag_value(env_vals["DISCORD_INCLUDE_FLAG"])
-            except ValueError as exc:
-                errors.append(redact_text(str(exc)))
-        if env_vals.get("FLAG_FORMAT"):
-            try:
-                validate_flag_format_value(env_vals["FLAG_FORMAT"])
-            except ValueError as exc:
-                errors.append(redact_text(str(exc)))
-        if env_vals.get("LLM_API_KEY"):
-            try:
-                validate_llm_api_key_value(env_vals["LLM_API_KEY"])
+                validate_config_int_value(raw_int, label, min_value=lo, max_value=hi)
             except ValueError as exc:
                 errors.append(redact_text(str(exc)))
 
-        if errors:
-            valid = DiagnosticCheck(
-                id="config_validity",
-                title="Configuration Validity",
-                severity=DiagnosticSeverity.FAIL,
-                summary="; ".join(errors),
-                remediation="Fix invalid fields in the .env file.",
-            )
-        elif warnings:
-            valid = DiagnosticCheck(
-                id="config_validity",
-                title="Configuration Validity",
-                severity=DiagnosticSeverity.WARNING,
-                summary=" ".join(warnings),
-                remediation="Set missing fields in .env if online CTFd access is needed.",
-            )
-        else:
-            valid = DiagnosticCheck(
-                id="config_validity",
-                title="Configuration Validity",
-                severity=DiagnosticSeverity.PASS,
-                summary="Configuration fields in .env are valid.",
-            )
-        return avail, valid, expected_origin
+    if env_vals.get("LOG_LEVEL"):
+        try:
+            validate_log_level_value(env_vals["LOG_LEVEL"])
+        except ValueError as exc:
+            errors.append(redact_text(str(exc)))
+    if env_vals.get("DISCORD_WEBHOOK_URL"):
+        try:
+            validate_discord_webhook_value(env_vals["DISCORD_WEBHOOK_URL"])
+        except ValueError as exc:
+            errors.append(redact_text(str(exc)))
+    if env_vals.get("DISCORD_INCLUDE_FLAG") not in (None, ""):
+        try:
+            validate_discord_include_flag_value(env_vals["DISCORD_INCLUDE_FLAG"])
+        except ValueError as exc:
+            errors.append(redact_text(str(exc)))
+    if env_vals.get("FLAG_FORMAT"):
+        try:
+            validate_flag_format_value(env_vals["FLAG_FORMAT"])
+        except ValueError as exc:
+            errors.append(redact_text(str(exc)))
+    if env_vals.get("LLM_API_KEY"):
+        try:
+            validate_llm_api_key_value(env_vals["LLM_API_KEY"])
+        except ValueError as exc:
+            errors.append(redact_text(str(exc)))
 
-    # Workspace .ctf_config.json inspection
-    try:
-        raw = read_safe_json_file(target_path, max_bytes=MAX_CONFIG_JSON_BYTES)
-    except (json.JSONDecodeError, ValueError, OSError) as exc:
-        avail = DiagnosticCheck(
-            id="config_availability",
-            title="Configuration Availability",
-            severity=DiagnosticSeverity.PASS,
-            summary=f"Found workspace config {WORKSPACE_CONFIG_FILENAME}, but reading failed.",
-            details={"source": "workspace", "present": True, "readable": False},
-        )
-        valid = DiagnosticCheck(
-            id="config_validity",
-            title="Configuration Validity",
-            severity=DiagnosticSeverity.FAIL,
-            summary=f"Malformed or unreadable {WORKSPACE_CONFIG_FILENAME}: {redact_text(str(exc))}",
-            remediation=f"Repair {WORKSPACE_CONFIG_FILENAME} JSON manually or re-run 'ctf init --force <url>'.",
-        )
-        return avail, valid, None
+    return errors, warnings, expected_origin, event_name
 
-    if not isinstance(raw, dict):
-        kind = "null" if raw is None else type(raw).__name__
-        avail = DiagnosticCheck(
-            id="config_availability",
-            title="Configuration Availability",
-            severity=DiagnosticSeverity.PASS,
-            summary=f"Found workspace config {WORKSPACE_CONFIG_FILENAME}.",
-            details={"source": "workspace", "present": True, "readable": True},
-        )
-        valid = DiagnosticCheck(
-            id="config_validity",
-            title="Configuration Validity",
-            severity=DiagnosticSeverity.FAIL,
-            summary=f"Invalid {WORKSPACE_CONFIG_FILENAME}: expected JSON object, got {kind}.",
-            remediation=f"Replace {WORKSPACE_CONFIG_FILENAME} with a valid JSON object.",
-        )
-        return avail, valid, None
 
-    has_url = isinstance(raw.get("ctf_url"), str) and bool(raw.get("ctf_url", "").strip())
-    has_token = isinstance(raw.get("ctf_token"), str) and bool(raw.get("ctf_token", "").strip())
-    has_llm = isinstance(raw.get("llm_api_key"), str) and bool(raw.get("llm_api_key", "").strip())
-    has_discord = isinstance(raw.get("discord_webhook_url"), str) and bool(raw.get("discord_webhook_url", "").strip())
+def validate_workspace_config_dict(
+    raw: Dict[str, Any],
+) -> Tuple[List[str], List[str], Optional[str], Optional[str]]:
+    """Validate `.ctf_config.json` dictionary without requiring API credentials.
 
-    avail = DiagnosticCheck(
-        id="config_availability",
-        title="Configuration Availability",
-        severity=DiagnosticSeverity.PASS,
-        summary=f"Workspace config {WORKSPACE_CONFIG_FILENAME} is present and readable.",
-        details={
-            "source": "workspace",
-            "present": True,
-            "readable": True,
-            "has_url": has_url,
-            "has_token": has_token,
-            "has_llm_key": has_llm,
-            "has_discord_webhook": has_discord,
-        },
+    Returns `(errors, warnings, event_origin, event_name)`.
+    """
+    from ctfshitcli.config_validators import (
+        validate_config_int_value,
+        validate_ctf_name_value,
+        validate_ctf_token_value,
+        validate_ctf_url_value,
+        validate_discord_include_flag_value,
+        validate_discord_webhook_value,
+        validate_flag_format_value,
+        validate_llm_api_key_value,
+        validate_log_level_value,
     )
 
-    errors = []
-    warnings = []
-    expected_origin = None
+    errors: List[str] = []
+    warnings: List[str] = []
+    expected_origin: Optional[str] = None
+    event_name: Optional[str] = None
 
     if "ctf_url" in raw and raw["ctf_url"] is not None:
         try:
@@ -551,7 +411,8 @@ def _inspect_config_and_validity(
             errors.append(redact_text(str(exc)))
     if "ctf_name" in raw:
         try:
-            validate_ctf_name_value(raw["ctf_name"])
+            cleaned_name = validate_ctf_name_value(raw["ctf_name"])
+            event_name = redact_text(cleaned_name) if cleaned_name else None
         except ValueError as exc:
             errors.append(redact_text(str(exc)))
     if "discord_webhook_url" in raw:
@@ -575,6 +436,231 @@ def _inspect_config_and_validity(
         except ValueError as exc:
             errors.append(redact_text(str(exc)))
 
+    return errors, warnings, expected_origin, event_name
+
+
+def _inspect_config_and_validity(
+    *,
+    cwd: Path,
+    workspace_root: Optional[Path],
+    env_path: Optional[Path],
+) -> Tuple[DiagnosticCheck, DiagnosticCheck, Optional[str], Optional[Path]]:
+    """Inspect config availability and validity without requiring credentials or mutating files."""
+    from ctfshitcli.config_manager import _read_bounded_env_file
+
+    target_source = "none"
+    target_path: Optional[Path] = None
+    effective_env_path: Optional[Path] = None
+
+    if env_path is not None:
+        target_source = "env"
+        target_path = Path(env_path)
+        effective_env_path = target_path
+    elif workspace_root is not None:
+        target_source = "workspace"
+        target_path = workspace_root / WORKSPACE_CONFIG_FILENAME
+    else:
+        default_env = cwd / ".env"
+        try:
+            os.lstat(default_env)
+            target_source = "env"
+            target_path = default_env
+            effective_env_path = default_env
+        except OSError:
+            pass
+
+    if target_path is None:
+        avail = DiagnosticCheck(
+            id="config_availability",
+            title="Configuration Availability",
+            severity=DiagnosticSeverity.WARNING,
+            summary="No .ctf_config.json workspace config or .env file found.",
+            remediation="Run 'ctf init <url>' in a workspace or pass '--env <path>'.",
+            details={"source": "none", "present": False},
+        )
+        valid = DiagnosticCheck(
+            id="config_validity",
+            title="Configuration Validity",
+            severity=DiagnosticSeverity.NOT_APPLICABLE,
+            summary="Skipped because no configuration file is present.",
+        )
+        return avail, valid, None, None
+
+    try:
+        st = os.lstat(target_path)
+    except FileNotFoundError:
+        avail = DiagnosticCheck(
+            id="config_availability",
+            title="Configuration Availability",
+            severity=DiagnosticSeverity.FAIL if env_path is not None else DiagnosticSeverity.WARNING,
+            summary=f"Configuration file not found: {target_path}",
+            remediation="Provide a valid --env file or run 'ctf init <url>'.",
+            details={"source": target_source, "present": False},
+        )
+        valid = DiagnosticCheck(
+            id="config_validity",
+            title="Configuration Validity",
+            severity=DiagnosticSeverity.NOT_APPLICABLE,
+            summary="Skipped because the configuration file does not exist.",
+        )
+        return avail, valid, None, effective_env_path
+    except OSError as exc:
+        avail = DiagnosticCheck(
+            id="config_availability",
+            title="Configuration Availability",
+            severity=DiagnosticSeverity.FAIL,
+            summary=f"Cannot inspect configuration file {target_path}: {redact_text(str(exc))}",
+            details={"source": target_source, "present": False},
+        )
+        valid = DiagnosticCheck(
+            id="config_validity",
+            title="Configuration Validity",
+            severity=DiagnosticSeverity.FAIL,
+            summary=f"Configuration file is unreadable: {redact_text(str(exc))}",
+        )
+        return avail, valid, None, effective_env_path
+
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        avail = DiagnosticCheck(
+            id="config_availability",
+            title="Configuration Availability",
+            severity=DiagnosticSeverity.FAIL,
+            summary=f"Configuration path is a symlink or non-regular file: {target_path}",
+            remediation="Replace with a regular file (chmod 600).",
+            details={"source": target_source, "present": True, "regular": False},
+        )
+        valid = DiagnosticCheck(
+            id="config_validity",
+            title="Configuration Validity",
+            severity=DiagnosticSeverity.FAIL,
+            summary="Cannot validate unsafe symlink or non-regular configuration file.",
+        )
+        return avail, valid, None, effective_env_path
+
+    if target_source == "env":
+        try:
+            env_vals = _read_bounded_env_file(target_path)
+        except (FileNotFoundError, ValueError, OSError) as exc:
+            avail = DiagnosticCheck(
+                id="config_availability",
+                title="Configuration Availability",
+                severity=DiagnosticSeverity.FAIL,
+                summary=f"Unable to read .env file: {redact_text(str(exc))}",
+                details={"source": "env", "present": True},
+            )
+            valid = DiagnosticCheck(
+                id="config_validity",
+                title="Configuration Validity",
+                severity=DiagnosticSeverity.FAIL,
+                summary=f"Invalid .env file: {redact_text(str(exc))}",
+            )
+            return avail, valid, None, effective_env_path
+
+        has_url = bool((env_vals.get("CTF_URL") or "").strip())
+        has_token = bool((env_vals.get("CTF_TOKEN") or "").strip())
+        has_llm = bool((env_vals.get("LLM_API_KEY") or "").strip())
+        has_discord = bool((env_vals.get("DISCORD_WEBHOOK_URL") or "").strip())
+        avail = DiagnosticCheck(
+            id="config_availability",
+            title="Configuration Availability",
+            severity=DiagnosticSeverity.PASS,
+            summary=f"Found .env configuration ({target_path.name}).",
+            details={
+                "source": "env",
+                "present": True,
+                "has_url": has_url,
+                "has_token": has_token,
+                "has_llm_key": has_llm,
+                "has_discord_webhook": has_discord,
+            },
+        )
+
+        errors, warnings, expected_origin, _ = validate_env_config_values(env_vals)
+        if errors:
+            valid = DiagnosticCheck(
+                id="config_validity",
+                title="Configuration Validity",
+                severity=DiagnosticSeverity.FAIL,
+                summary="; ".join(errors),
+                remediation="Fix invalid fields in the .env file.",
+            )
+        elif warnings:
+            valid = DiagnosticCheck(
+                id="config_validity",
+                title="Configuration Validity",
+                severity=DiagnosticSeverity.WARNING,
+                summary=" ".join(warnings),
+                remediation="Set missing fields in .env if online CTFd access is needed.",
+            )
+        else:
+            valid = DiagnosticCheck(
+                id="config_validity",
+                title="Configuration Validity",
+                severity=DiagnosticSeverity.PASS,
+                summary="Configuration fields in .env are valid.",
+            )
+        return avail, valid, expected_origin, effective_env_path
+
+    # Workspace .ctf_config.json inspection
+    try:
+        raw = read_safe_json_file(target_path, max_bytes=MAX_CONFIG_JSON_BYTES)
+    except (json.JSONDecodeError, ValueError, OSError) as exc:
+        avail = DiagnosticCheck(
+            id="config_availability",
+            title="Configuration Availability",
+            severity=DiagnosticSeverity.PASS,
+            summary=f"Found workspace config {WORKSPACE_CONFIG_FILENAME}, but reading failed.",
+            details={"source": "workspace", "present": True, "readable": False},
+        )
+        valid = DiagnosticCheck(
+            id="config_validity",
+            title="Configuration Validity",
+            severity=DiagnosticSeverity.FAIL,
+            summary=f"Malformed or unreadable {WORKSPACE_CONFIG_FILENAME}: {redact_text(str(exc))}",
+            remediation=f"Repair {WORKSPACE_CONFIG_FILENAME} JSON manually or re-run 'ctf init --force <url>'.",
+        )
+        return avail, valid, None, effective_env_path
+
+    if not isinstance(raw, dict):
+        kind = "null" if raw is None else type(raw).__name__
+        avail = DiagnosticCheck(
+            id="config_availability",
+            title="Configuration Availability",
+            severity=DiagnosticSeverity.PASS,
+            summary=f"Found workspace config {WORKSPACE_CONFIG_FILENAME}.",
+            details={"source": "workspace", "present": True, "readable": True},
+        )
+        valid = DiagnosticCheck(
+            id="config_validity",
+            title="Configuration Validity",
+            severity=DiagnosticSeverity.FAIL,
+            summary=f"Invalid {WORKSPACE_CONFIG_FILENAME}: expected JSON object, got {kind}.",
+            remediation=f"Replace {WORKSPACE_CONFIG_FILENAME} with a valid JSON object.",
+        )
+        return avail, valid, None, effective_env_path
+
+    has_url = isinstance(raw.get("ctf_url"), str) and bool(raw.get("ctf_url", "").strip())
+    has_token = isinstance(raw.get("ctf_token"), str) and bool(raw.get("ctf_token", "").strip())
+    has_llm = isinstance(raw.get("llm_api_key"), str) and bool(raw.get("llm_api_key", "").strip())
+    has_discord = isinstance(raw.get("discord_webhook_url"), str) and bool(raw.get("discord_webhook_url", "").strip())
+
+    avail = DiagnosticCheck(
+        id="config_availability",
+        title="Configuration Availability",
+        severity=DiagnosticSeverity.PASS,
+        summary=f"Workspace config {WORKSPACE_CONFIG_FILENAME} is present and readable.",
+        details={
+            "source": "workspace",
+            "present": True,
+            "readable": True,
+            "has_url": has_url,
+            "has_token": has_token,
+            "has_llm_key": has_llm,
+            "has_discord_webhook": has_discord,
+        },
+    )
+
+    errors, warnings, expected_origin, _ = validate_workspace_config_dict(raw)
     if errors:
         valid = DiagnosticCheck(
             id="config_validity",
@@ -598,7 +684,7 @@ def _inspect_config_and_validity(
             severity=DiagnosticSeverity.PASS,
             summary=f"Workspace config {WORKSPACE_CONFIG_FILENAME} is valid.",
         )
-    return avail, valid, expected_origin
+    return avail, valid, expected_origin, effective_env_path
 
 
 def _check_filesystem_permissions(
@@ -669,10 +755,14 @@ def _check_filesystem_permissions(
             check_private_mode=False,
         )
         notes_dir = workspace_root / DEFAULT_NOTES_DIR
-        if os.path.lexists(notes_dir):
+        try:
             st_notes = os.lstat(notes_dir)
             if stat.S_ISLNK(st_notes.st_mode) or not stat.S_ISDIR(st_notes.st_mode):
                 failures.append(f"Unsafe notes directory (symlink or non-directory): {notes_dir}")
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            failures.append(f"Cannot inspect notes directory: {redact_text(str(exc))}")
 
         local_chal = cwd / CHALLENGE_META_FILENAME
         if os.path.lexists(local_chal):
@@ -724,7 +814,9 @@ def _check_cache(
             ),
         )
 
-    from ctfshitcli.offline_cache import get_cache_path, inspect_cache
+    import sqlite3
+
+    from ctfshitcli.offline_cache import CACHE_SCHEMA_VERSION, OfflineCache, get_cache_path
 
     db_path = get_cache_path(workspace_root)
     if not os.path.lexists(db_path):
@@ -745,51 +837,86 @@ def _check_cache(
             ),
         )
 
-    insp: CacheInspection = inspect_cache(
-        workspace_root,
-        limits=cache_limits,
-        expected_origin=expected_origin,
-    )
+    cache_status = "ok"
+    err_detail: Optional[str] = None
+    meta = None
+    in_query = False
+    try:
+        with OfflineCache(
+            workspace_root,
+            read_only=True,
+            limits=cache_limits,
+            expected_origin=expected_origin,
+        ) as cache:
+            in_query = True
+            _, meta = cache.get_status_summary()
+        cache_status = "empty" if meta.row_count == 0 else "ok"
+    except CacheIdentityMismatchError as exc:
+        cache_status = "identity_mismatch"
+        err_detail = str(exc)
+    except CacheResourceLimitError as exc:
+        cache_status = "oversized"
+        err_detail = str(exc)
+    except CacheLockedError as exc:
+        cache_status = "locked"
+        err_detail = str(exc)
+    except CacheCorruptError as exc:
+        cache_status = "corrupt"
+        err_detail = str(exc)
+    except CacheValidationError as exc:
+        msg = str(exc)
+        err_detail = msg
+        if in_query:
+            cache_status = "invalid_data"
+        elif "schema" in msg.lower() or "column" in msg.lower() or "table" in msg.lower():
+            cache_status = "invalid_schema"
+        else:
+            cache_status = "unsafe_path"
+    except (OfflineCacheError, sqlite3.DatabaseError) as exc:
+        cache_status = "corrupt"
+        err_detail = str(exc)
+    except OSError as exc:
+        cache_status = "unsafe_path"
+        err_detail = str(exc)
 
-    if insp.status == "identity_mismatch":
+    if cache_status == "identity_mismatch":
         avail = DiagnosticCheck(
             id="cache_availability",
             title="Offline Cache Availability",
             severity=DiagnosticSeverity.PASS,
             summary="Offline cache 'ctf_cache.db' exists on disk.",
-            details={"present": True, "status": insp.status},
+            details={"present": True, "status": cache_status},
         )
         compat = DiagnosticCheck(
             id="cache_compatibility",
             title="Offline Cache Compatibility",
             severity=DiagnosticSeverity.FAIL,
-            summary=redact_text(insp.error or "Offline cache belongs to a different event origin."),
+            summary=redact_text(err_detail or "Offline cache belongs to a different event origin."),
             remediation="Back up or remove ctf_cache.db (and -wal/-shm sidecars) before running 'ctf sync --offline'.",
-            details={"status": insp.status},
+            details={"status": cache_status},
         )
         return avail, compat
 
-    if insp.status in ("unsafe_path", "oversized", "locked", "corrupt", "invalid_schema"):
-        err_msg = redact_text(insp.error or f"Offline cache error: {insp.status}")
+    if cache_status in ("unsafe_path", "oversized", "locked", "corrupt", "invalid_schema", "invalid_data"):
+        err_msg = redact_text(err_detail or f"Offline cache error: {cache_status}")
         avail = DiagnosticCheck(
             id="cache_availability",
             title="Offline Cache Availability",
             severity=DiagnosticSeverity.FAIL,
             summary=err_msg,
             remediation="Inspect or remove the damaged ctf_cache.db manually and re-sync.",
-            details={"present": True, "status": insp.status},
+            details={"present": True, "status": cache_status},
         )
         compat = DiagnosticCheck(
             id="cache_compatibility",
             title="Offline Cache Compatibility",
             severity=DiagnosticSeverity.FAIL,
-            summary=f"Cache compatibility check failed ({insp.status}): {err_msg}",
+            summary=f"Cache compatibility check failed ({cache_status}): {err_msg}",
             remediation="Back up or remove ctf_cache.db (and sidecars) before running 'ctf sync --offline'.",
-            details={"status": insp.status},
+            details={"status": cache_status},
         )
         return avail, compat
 
-    meta = insp.metadata
     if meta is None:
         return (
             DiagnosticCheck(
@@ -806,7 +933,7 @@ def _check_cache(
             ),
         )
 
-    if insp.status == "empty":
+    if cache_status == "empty":
         avail = DiagnosticCheck(
             id="cache_availability",
             title="Offline Cache Availability",
@@ -842,14 +969,34 @@ def _check_cache(
             remediation="Run 'ctf sync --offline' to record verified event provenance.",
             details={"is_legacy": True, "team_state": meta.team_state},
         )
+    elif meta.schema_version != CACHE_SCHEMA_VERSION:
+        compat = DiagnosticCheck(
+            id="cache_compatibility",
+            title="Offline Cache Compatibility",
+            severity=DiagnosticSeverity.FAIL,
+            summary=(
+                f"Unsupported cache schema_version {meta.schema_version!r} "
+                f"(expected {CACHE_SCHEMA_VERSION!r})."
+            ),
+            remediation="Back up or remove ctf_cache.db (and sidecars) before running 'ctf sync --offline'.",
+            details={
+                "status": "invalid_schema",
+                "is_legacy": False,
+                "schema_version": meta.schema_version,
+            },
+        )
     else:
         compat = DiagnosticCheck(
             id="cache_compatibility",
             title="Offline Cache Compatibility",
             severity=DiagnosticSeverity.PASS,
-            summary=f"Cache schema v1 compatible (origin: {meta.event_origin or 'unknown'}, team_state: {meta.team_state}).",
+            summary=(
+                f"Cache schema v{meta.schema_version} compatible "
+                f"(origin: {meta.event_origin or 'unknown'}, team_state: {meta.team_state})."
+            ),
             details={
                 "is_legacy": False,
+                "schema_version": meta.schema_version,
                 "event_origin": meta.event_origin,
                 "team_state": meta.team_state,
             },
@@ -897,7 +1044,7 @@ def run_local_diagnostics(
             details={"found": False, "broken": False},
         )
 
-    cfg_avail, cfg_valid, expected_origin = _inspect_config_and_validity(
+    cfg_avail, cfg_valid, expected_origin, effective_env_path = _inspect_config_and_validity(
         cwd=resolved_cwd,
         workspace_root=workspace_root,
         env_path=env_path,
@@ -905,7 +1052,7 @@ def run_local_diagnostics(
     fs_check = _check_filesystem_permissions(
         cwd=resolved_cwd,
         workspace_root=workspace_root,
-        env_path=env_path,
+        env_path=effective_env_path,
     )
     cache_avail, cache_compat = _check_cache(
         workspace_root=workspace_root,

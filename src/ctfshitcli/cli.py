@@ -116,7 +116,19 @@ _READ_ONLY_NO_FILE_LOG_COMMANDS = frozenset({"doctor", "status"})
 @click.pass_context
 def cli(ctx: click.Context, env: Optional[Path], log_level: str) -> None:
     """CSC-CtfShitCli — CTFd workspace and API management."""
-    if ctx.invoked_subcommand not in _READ_ONLY_NO_FILE_LOG_COMMANDS:
+    if ctx.invoked_subcommand in _READ_ONLY_NO_FILE_LOG_COMMANDS:
+        root_logger = logging.getLogger()
+        suspended = [h for h in list(root_logger.handlers) if isinstance(h, _CTFFileHandler)]
+        for handler in suspended:
+            root_logger.removeHandler(handler)
+        if suspended:
+            def _restore_file_handlers() -> None:
+                for handler in suspended:
+                    if handler not in root_logger.handlers:
+                        root_logger.addHandler(handler)
+
+            ctx.call_on_close(_restore_file_handlers)
+    else:
         _setup_logging(log_level)
     ctx.ensure_object(dict)
     ctx.obj["env"] = env

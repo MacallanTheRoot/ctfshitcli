@@ -170,6 +170,7 @@ class CacheMetadata:
     is_legacy: bool
     is_stale: bool
     row_count: int
+    schema_version: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -820,6 +821,7 @@ class OfflineCache:
             is_legacy=is_legacy,
             is_stale=is_stale,
             row_count=resolved_count,
+            schema_version=meta.get("schema_version"),
         )
 
     def get_metadata(self) -> CacheMetadata:

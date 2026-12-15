@@ -204,3 +204,90 @@ def test_status_limits_rejects_bool_and_non_positive() -> None:
         WorkspaceStatusLimits(max_traversal_depth=True)  # type: ignore[arg-type]
     if hasattr(os, "geteuid"):
         assert WorkspaceStatusLimits().max_meta_bytes == 1 * 1024 * 1024
+
+
+@pytest.mark.unit
+def test_status_coderabbit_scanner_config_and_cache_regressions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify notes/ scanning, depth-cutoff continuation, entry bounds, config parity, and invalid_data."""
+    ws = tmp_path / "ws_scan"
+    ws.mkdir()
+    init_workspace(ws, "https://ws.example.com", "ctfd_tok_123456", "WsEvent")
+
+    # 1. Challenges created under notes/ are counted; deep subtree doesn't abort sibling branch
+    add_challenge("notes/example", challenge_id=1, points=50, workspace_root=ws)
+    add_challenge("web/sibling", challenge_id=2, points=100, workspace_root=ws)
+    deep_dir = ws / "a" / "b" / "c"
+    deep_dir.mkdir(parents=True)
+    (deep_dir / ".challenge.json").write_text(
+        json.dumps({"id": 3, "name": "deep", "category": "a", "solved": False}),
+        encoding="utf-8",
+    )
+
+    rep_depth = collect_workspace_status(cwd=ws, limits=WorkspaceStatusLimits(max_traversal_depth=2))
+    assert rep_depth.local_scan_truncated is True
+    assert rep_depth.local_challenges_total == 2  # notes/example + web/sibling both counted
+
+    # Bounded entry limit stops scan cleanly
+    rep_entries = collect_workspace_status(cwd=ws, limits=WorkspaceStatusLimits(max_visited_entries=2))
+    assert rep_entries.local_scan_truncated is True
+
+    # 2. Invalid api_timeout: 0 marks config_valid=False
+    cfg_path = ws / ".ctf_config.json"
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg["api_timeout"] = 0
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    rep_bad_cfg = collect_workspace_status(cwd=ws)
+    assert rep_bad_cfg.exit_code == 1
+    assert rep_bad_cfg.config_valid is False
+
+    # 3. --env supplies event_name and event_origin together
+    cfg["api_timeout"] = 15
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    env_b = tmp_path / "b.env"
+    env_b.write_text("CTF_URL=https://envb.example.com\nCTF_NAME=EnvB\n", encoding="utf-8")
+    rep_env = collect_workspace_status(cwd=ws, env_path=env_b)
+    assert rep_env.event_origin == "https://envb.example.com:443"
+    assert rep_env.event_name == "EnvB"
+
+    # 4. Fallback .env resolves relative to requested cwd, not process cwd
+    ws_nourl = tmp_path / "ws_nourl"
+    ws_nourl.mkdir()
+    (ws_nourl / ".ctf_config.json").write_text(json.dumps({"ctf_name": "NoUrl"}), encoding="utf-8")
+    (ws_nourl / ".env").write_text("CTF_URL=https://target-cwd.example.com\n", encoding="utf-8")
+    other_cwd = tmp_path / "other"
+    other_cwd.mkdir()
+    (other_cwd / ".env").write_text("CTF_URL=https://wrong-proc-cwd.example.com\n", encoding="utf-8")
+    monkeypatch.chdir(other_cwd)
+    rep_cwd_env = collect_workspace_status(cwd=ws_nourl)
+    assert rep_cwd_env.event_origin == "https://target-cwd.example.com:443"
+
+    # 5. Negative cached points -> cache_status == "invalid_data"; schema v2 -> "invalid_schema"
+    with OfflineCache(ws, expected_origin="https://ws.example.com:443") as cache:
+        cache.replace_snapshot(
+            [{"id": 1, "name": "c", "category": "web", "value": 10, "solved_by_me": False}],
+            event_origin="https://ws.example.com:443",
+            event_name="WsEvent",
+        )
+    conn = sqlite3.connect(ws / "ctf_cache.db")
+    try:
+        conn.execute("UPDATE challenges SET value = -1;")
+        conn.commit()
+    finally:
+        conn.close()
+    rep_bad_data = collect_workspace_status(cwd=ws)
+    assert rep_bad_data.exit_code == 1
+    assert rep_bad_data.cache_status == "invalid_data"
+
+    conn = sqlite3.connect(ws / "ctf_cache.db")
+    try:
+        conn.execute("UPDATE challenges SET value = 10;")
+        conn.execute("UPDATE cache_meta SET value = '2' WHERE key = 'schema_version';")
+        conn.commit()
+    finally:
+        conn.close()
+    rep_v2 = collect_workspace_status(cwd=ws)
+    assert rep_v2.exit_code == 1
+    assert rep_v2.cache_status == "invalid_schema"

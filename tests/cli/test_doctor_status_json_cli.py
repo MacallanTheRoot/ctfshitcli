@@ -316,3 +316,75 @@ def test_output_json_rejects_arbitrary_internal_objects(tmp_path: Path) -> None:
     )
     with pytest.raises(TypeError, match="Unsupported object type"):
         serialize_doctor_report(bad_report)
+
+
+@pytest.mark.cli
+def test_sequential_logging_suspended_and_utf8_pythonioencoding(
+    tmp_path: Path,
+    cli_runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Suspended file handler prevents log writes; PYTHONIOENCODING=ascii/utf-16 still emit UTF-8 JSON."""
+    ws = tmp_path / "ws_seq"
+    _build_canary_workspace(ws, event_name="CanaryCTF şifre")
+    monkeypatch.chdir(ws)
+
+    # Trigger _setup_logging via a non-read-only command, then run status --json in-process
+    cli_runner.invoke(cli, ["--log-level", "DEBUG", "sync"])
+    log_path = ws / "ctf_client.log"
+    assert log_path.exists()
+    log_bytes_before = log_path.read_bytes()
+
+    res = cli_runner.invoke(cli, ["status", "--json"])
+    assert res.exit_code == 0
+    assert log_path.read_bytes() == log_bytes_before
+
+    # Test PYTHONIOENCODING=ascii and utf-16 subprocess UTF-8 emission
+    for enc in ("ascii", "utf-16"):
+        env = _subproc_env()
+        env["PYTHONIOENCODING"] = enc
+        for subcmd in ("doctor", "status"):
+            proc = subprocess.run(
+                [sys.executable, "-m", "ctfshitcli", subcmd, "--json"],
+                cwd=str(ws),
+                env=env,
+                capture_output=True,
+                timeout=15,
+            )
+            assert proc.returncode == 0, f"{enc} {subcmd} failed: {proc.stderr!r}"
+            decoded = proc.stdout.decode("utf-8")
+            doc = json.loads(decoded)
+            assert doc["command"] == subcmd
+            if subcmd == "status":
+                assert doc["data"]["config"]["event_name"] == "CanaryCTF şifre"
+
+
+@pytest.mark.unit
+def test_render_status_report_redacts_current_challenge_relpath(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """render_status_report redacts token-shaped values in current_challenge_relpath."""
+    from ctfshitcli.models import WorkspaceStatusReport
+
+    buf = io.StringIO()
+    test_console = Console(file=buf, force_terminal=False, width=120, color_system=None)
+    monkeypatch.setattr(ui_renderer, "console", test_console)
+
+    rep = WorkspaceStatusReport(
+        status="ok",
+        exit_code=0,
+        workspace_found=True,
+        workspace_root=tmp_path,
+        cwd=tmp_path / "web" / "ctfd_canary_token_99887766",
+        current_challenge_relpath="web/ctfd_canary_token_99887766",
+        current_challenge_id=1,
+        current_challenge_name="chal",
+        config_available=True,
+        config_valid=True,
+        config_source="workspace",
+    )
+    ui_renderer.render_status_report(rep)
+    out = buf.getvalue()
+    assert "ctfd_canary_token_99887766" not in out
+    assert "[REDACTED]" in out

@@ -189,5 +189,12 @@ def render_json_document(payload: Mapping[str, Any]) -> str:
 
 def emit_json_document(payload: Mapping[str, Any]) -> None:
     """Write a single UTF-8 JSON document to stdout with zero Rich/ANSI contamination."""
-    sys.stdout.write(render_json_document(payload) + "\n")
-    sys.stdout.flush()
+    document = render_json_document(payload) + "\n"
+    buffer = getattr(sys.stdout, "buffer", None)
+    if buffer is not None:
+        sys.stdout.flush()
+        buffer.write(document.encode("utf-8"))
+        buffer.flush()
+    else:
+        sys.stdout.write(document)
+        sys.stdout.flush()

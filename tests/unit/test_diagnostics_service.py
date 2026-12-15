@@ -13,6 +13,7 @@ import pytest
 
 from ctfshitcli.models import DiagnosticSeverity
 from ctfshitcli.offline_cache import CacheLimits, OfflineCache, canonical_event_origin
+from ctfshitcli.security import supports_dir_fd
 from ctfshitcli.services.diagnostics import probe_workspace_root, run_local_diagnostics
 from ctfshitcli.workspace_manager import init_workspace
 
@@ -53,9 +54,19 @@ def test_doctor_healthy_local_installation_and_read_only(tmp_path: Path) -> None
     report = run_local_diagnostics(cwd=ws)
 
     assert report.exit_code == 0
+    expected_warnings = 0
     if sys.version_info[:2] == (3, 9):
+        expected_warnings += 2
+    elif not supports_dir_fd():
+        expected_warnings += 1
+    if expected_warnings:
         assert report.overall_status == "warning"
-        assert report.counts == {"pass": 8, "warning": 2, "fail": 0, "not_applicable": 0}
+        assert report.counts == {
+            "pass": 10 - expected_warnings,
+            "warning": expected_warnings,
+            "fail": 0,
+            "not_applicable": 0,
+        }
     else:
         assert report.overall_status == "ok"
         assert report.counts == {"pass": 10, "warning": 0, "fail": 0, "not_applicable": 0}
@@ -305,3 +316,54 @@ def test_doctor_python_versions_and_dependency_checks(
     monkeypatch.setattr(importlib_metadata, "version", _fake_old)
     rep_old_dep = run_local_diagnostics(cwd=d)
     assert {c.id: c for c in rep_old_dep.checks}["runtime_dependencies"].severity == DiagnosticSeverity.WARNING
+
+    def _fake_prerelease(pkg: str) -> str:
+        if pkg == "yarl":
+            return "1.18.0rc1"
+        return real_version(pkg)
+
+    monkeypatch.setattr(importlib_metadata, "version", _fake_prerelease)
+    rep_pre = run_local_diagnostics(cwd=d)
+    assert {c.id: c for c in rep_pre.checks}["runtime_dependencies"].severity == DiagnosticSeverity.WARNING
+
+
+@pytest.mark.unit
+def test_doctor_default_env_permissions_and_cache_schema_or_data_validation(tmp_path: Path) -> None:
+    """Auto-discovered .env gets 0o600 checks; non-v1 schema_version and invalid rows fail."""
+    env_dir = tmp_path / "env_only"
+    env_dir.mkdir()
+    dot_env = env_dir / ".env"
+    dot_env.write_text("CTF_URL=https://ctf.example.com\nCTF_TOKEN=ctfd_tok_123456\n", encoding="utf-8")
+    if os.name == "posix":
+        os.chmod(dot_env, 0o644)
+        rep_env = run_local_diagnostics(cwd=env_dir)
+        assert {c.id: c for c in rep_env.checks}["filesystem_permissions"].severity == DiagnosticSeverity.WARNING
+
+    # Non-v1 schema_version -> cache_compatibility FAIL
+    ws_v2 = tmp_path / "ws_v2"
+    _create_healthy_workspace(ws_v2)
+    conn = sqlite3.connect(ws_v2 / "ctf_cache.db")
+    try:
+        conn.execute("UPDATE cache_meta SET value = '2' WHERE key = 'schema_version';")
+        conn.commit()
+    finally:
+        conn.close()
+    rep_v2 = run_local_diagnostics(cwd=ws_v2)
+    assert rep_v2.exit_code == 1
+    assert {c.id: c for c in rep_v2.checks}["cache_compatibility"].severity == DiagnosticSeverity.FAIL
+
+    # Negative cached points -> cache_availability & cache_compatibility FAIL with invalid_data
+    ws_bad_row = tmp_path / "ws_bad_row"
+    _create_healthy_workspace(ws_bad_row)
+    conn2 = sqlite3.connect(ws_bad_row / "ctf_cache.db")
+    try:
+        conn2.execute("UPDATE challenges SET value = -5;")
+        conn2.commit()
+    finally:
+        conn2.close()
+    rep_bad_row = run_local_diagnostics(cwd=ws_bad_row)
+    by_bad = {c.id: c for c in rep_bad_row.checks}
+    assert rep_bad_row.exit_code == 1
+    assert by_bad["cache_availability"].severity == DiagnosticSeverity.FAIL
+    assert by_bad["cache_availability"].details["status"] == "invalid_data"
+    assert by_bad["cache_compatibility"].severity == DiagnosticSeverity.FAIL
