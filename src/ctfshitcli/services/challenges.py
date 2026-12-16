@@ -27,6 +27,7 @@ from ctfshitcli.models import (
 from ctfshitcli.workspace_manager import add_challenge, detect_challenge_context, slugify
 
 if TYPE_CHECKING:
+    from ctfshitcli.adapters import OfflineSyncPlatformPort
     from ctfshitcli.api_client import CTFdAPIClient
     from ctfshitcli.archive_security import ArchiveLimits
     from ctfshitcli.file_downloader import DownloadBudget, DownloadLimits
@@ -351,7 +352,7 @@ def list_challenges_offline(
 
 
 async def list_challenges_online(
-    api: CTFdAPIClient,
+    api: OfflineSyncPlatformPort,
     *,
     category: Optional[str] = None,
 ) -> OnlineChallengeListResult:
@@ -373,7 +374,7 @@ async def list_challenges_online(
     )
 
 
-async def summarize_categories(api: CTFdAPIClient) -> CategorySummaryResult:
+async def summarize_categories(api: OfflineSyncPlatformPort) -> CategorySummaryResult:
     """Aggregate challenge counts, solves, and points grouped by category."""
     challenges = await api.get_challenges()
     groups: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
