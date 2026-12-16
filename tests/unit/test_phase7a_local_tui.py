@@ -112,13 +112,14 @@ def test_local_tui_navigation_search_filter_l10n_and_privacy(
     con = Console(file=buf, force_terminal=False, width=100, color_system=None)
 
     # Flow:
-    # overview -> '2' (challenges) -> 'f' (unsolved) -> '/' then 'RSA' -> '1' (detail Beta RSA)
-    # -> 'b' -> '3' (profiles) -> '4' (diagnostics) -> '5' (docs) -> 'l' (TR) -> '1' (overview TR) -> 'q'
-    inputs = iter(["2", "f", "/", "RSA", "1", "b", "3", "4", "5", "l", "1", "q"])
+    # overview -> '2' (challenges) -> '3' (detail Gamma Heap #3!) -> 'b' -> 'f' (unsolved)
+    # -> '/' then 'RSA' -> '1' (detail Beta RSA) -> 'b' -> '3' (profiles, out of range on filtered 1 item)
+    # -> '4' (diagnostics) -> '5' (docs) -> 'l' (TR) -> '1' (overview TR) -> 'q'
+    inputs = iter(["2", "3", "b", "f", "/", "RSA", "1", "b", "3", "4", "5", "l", "1", "q"])
     rc = run_local_tui(
         ws,
         lang="en",
-        limits=TUILimits(page_size=2),
+        limits=TUILimits(page_size=5),
         console=con,
         input_fn=lambda _p: next(inputs),
         is_tty=True,
@@ -129,6 +130,7 @@ def test_local_tui_navigation_search_filter_l10n_and_privacy(
 
     out = buf.getvalue()
     assert "CtfShitCli Local TUI (Read-Only Prototype)" in out
+    assert "Challenge #1 — Alpha SQLi" in out
     assert "Beta RSA" in out
     assert "Challenge #2 — Beta RSA" in out
     assert "Local Environment Diagnostics" in out
@@ -170,6 +172,26 @@ def test_local_tui_non_tty_eof_ctrl_c_narrow_ascii_and_readonly_0o555(
     monkeypatch.setattr(local_tui, "load_local_tui_data", _raise_ki)
     assert run_local_tui(ws, console=con_narrow, input_fn=lambda _p: "q", is_tty=True) == 130
     monkeypatch.undo()
+
+    # Ctrl-C after toggling language to Turkish renders Turkish interruption notice
+    buf.truncate(0)
+    buf.seek(0)
+    toggle_then_ki = iter(["l"])
+
+    def _toggle_ki(_p: str) -> str:
+        try:
+            return next(toggle_then_ki)
+        except StopIteration:
+            raise KeyboardInterrupt
+
+    assert run_local_tui(ws, lang="en", console=con_narrow, input_fn=_toggle_ki, is_tty=True) == 130
+    assert "kullanıcı tarafından iptal edildi" in buf.getvalue()
+
+    # Turkish docs tab renders localized command & shortcut descriptions
+    buf.truncate(0)
+    buf.seek(0)
+    assert run_local_tui(ws, lang="tr", initial_tab="docs", console=con_narrow, snapshot=True) == 0
+    assert "Yerel ortam ve çalışma alanı tanılaması" in " ".join(buf.getvalue().replace("│", " ").split())
 
     if os.name == "posix":
         os.chmod(ws / "ctf_cache.db", 0o444)

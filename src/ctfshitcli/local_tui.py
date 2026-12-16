@@ -398,15 +398,15 @@ def _render_diagnostics_tab(console: Console, data: LocalTUISnapshotData) -> Non
 def _render_docs_tab(console: Console) -> None:
     lines = [
         f"[bold]{t('tui.docs.commands_heading')}:[/bold]",
-        "  ctf doctor [--json]               Local environment & workspace diagnostics",
-        "  ctf status [--json] [--profile]   Local scaffolds vs offline cache summary",
-        "  ctf list --offline [--search]     Offline challenge listing & search",
-        "  ctf list --offline --interactive  Interactive local challenge browser",
-        "  ctf profile {list,show,add,use}   Local workspace profile management",
+        f"  ctf doctor [--json]               {t('tui.docs.cmd.doctor')}",
+        f"  ctf status [--json] [--profile]   {t('tui.docs.cmd.status')}",
+        f"  ctf list --offline [--search]     {t('tui.docs.cmd.list')}",
+        f"  ctf list --offline --interactive  {t('tui.docs.cmd.interactive')}",
+        f"  ctf profile {{list,show,add,use}}   {t('tui.docs.cmd.profile')}",
         "",
         f"[bold]{t('tui.docs.keys_heading')}:[/bold]",
-        "  1/o Overview | 2/c Challenges | 3/p Profiles | 4/d Diagnostics | 5/? Docs",
-        "  / Search (Challenges) | f Cycle filter | n/p Next/Prev | l EN/TR | r Refresh | q Quit",
+        f"  {_safe_markup_text(t('tui.docs.keys_tabs'))}",
+        f"  {_safe_markup_text(t('tui.docs.keys_actions'))}",
     ]
     console.print(
         Panel(
@@ -475,6 +475,7 @@ def run_local_tui(
     active_console = console or Console()
     effective_lang = resolve_language(lang)
     tab_norm = initial_tab if initial_tab in VALID_TABS else "overview"
+    state: Optional[TUIState] = None
 
     try:
         active_limits = limits or TUILimits()
@@ -538,6 +539,10 @@ def run_local_tui(
                         f"[{THEME_TOKENS['warning']}]{t('browse.invalid_subview', choice=safe_choice)}[/{THEME_TOKENS['warning']}]"
                     )
                 if invalid_attempts >= active_limits.max_invalid_attempts:
+                    with language_context(state.lang):
+                        active_console.print(
+                            f"[{THEME_TOKENS['warning']}]{t('tui.limit_title')}: {t('tui.limit_detail')}[/{THEME_TOKENS['warning']}]"
+                        )
                     return 1
                 continue
 
@@ -550,15 +555,15 @@ def run_local_tui(
                 state.tab = "challenges"
                 invalid_attempts = 0
                 continue
-            if cmd in ("3", "profiles"):
+            if cmd in ("3", "profiles") and (state.tab != "challenges" or cmd == "profiles"):
                 state.tab = "profiles"
                 invalid_attempts = 0
                 continue
-            if cmd in ("4", "d", "diagnostics"):
+            if cmd in ("4", "d", "diagnostics") and (state.tab != "challenges" or cmd in ("d", "diagnostics")):
                 state.tab = "diagnostics"
                 invalid_attempts = 0
                 continue
-            if cmd in ("5", "?", "docs"):
+            if cmd in ("5", "?", "docs") and (state.tab != "challenges" or cmd in ("?", "docs")):
                 state.tab = "docs"
                 invalid_attempts = 0
                 continue
@@ -577,6 +582,8 @@ def run_local_tui(
                         with language_context(state.lang):
                             raw_q = read_input(f"{t('tui.challenges.search_prompt')}: ")
                     except EOFError:
+                        with language_context(state.lang):
+                            active_console.print(f"[{THEME_TOKENS['info']}]{t('tui.eof')}[/{THEME_TOKENS['info']}]")
                         return 0
                     cleaned_q = _validate_tui_input(raw_q, active_limits.max_input_chars)
                     if cleaned_q is None:
@@ -640,11 +647,17 @@ def run_local_tui(
                     active_console.print(f"[{THEME_TOKENS['warning']}]{t('tui.limit_title')}: {t('tui.limit_detail')}[/{THEME_TOKENS['warning']}]")
                 return 1
     except KeyboardInterrupt:
-        with language_context(effective_lang):
+        ki_lang = state.lang if state is not None else effective_lang
+        with language_context(ki_lang):
             active_console.print()
             active_console.print(f"[{THEME_TOKENS['warning']}]{t('tui.interrupted')}[/{THEME_TOKENS['warning']}]")
         return 130
 
+    turn_lang = state.lang if state is not None else effective_lang
+    with language_context(turn_lang):
+        active_console.print(
+            f"[{THEME_TOKENS['warning']}]{t('tui.limit_title')}: {t('tui.limit_detail')}[/{THEME_TOKENS['warning']}]"
+        )
     return 1
 
 
@@ -664,7 +677,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     con = Console(
         width=args.width,
-        no_color=args.no_color,
+        no_color=True if args.no_color else None,
         color_system=None if args.no_color else "auto",
     )
     return run_local_tui(
