@@ -19,6 +19,7 @@ if TYPE_CHECKING:
         ProfileListResult,
         WorkspaceStatusReport,
     )
+    from ctfshitcli.services.dayi_interop import DayiReportSummary
 
 __all__ = [
     "BUILTIN_PLATFORM_ADAPTERS",
@@ -126,6 +127,10 @@ class LocalWorkspaceReaderPort(Protocol):
         """List registered local workspace profiles without mutating state."""
         ...
 
+    def read_dayi_report_summary(self, report_path: Path) -> DayiReportSummary:
+        """Read and validate a local DayiStegoSolver ``report-v1.json`` summary."""
+        ...
+
 
 class LocalWorkspaceAdapter:
     """Concrete read-only local workspace adapter backed by existing services."""
@@ -173,6 +178,11 @@ class LocalWorkspaceAdapter:
         from ctfshitcli.services.profiles import list_profiles
 
         return list_profiles()
+
+    def read_dayi_report_summary(self, report_path: Path) -> DayiReportSummary:
+        from ctfshitcli.services.dayi_interop import load_dayi_report_summary
+
+        return load_dayi_report_summary(report_path)
 
 
 CTFD_PLATFORM_CAPABILITIES = PlatformCapabilities(

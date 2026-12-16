@@ -1,0 +1,177 @@
+"""Unit tests for T7.4 DayiStegoSolver read-only report-v1 interoperability."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from typing import Any, Dict
+
+import pytest
+
+from ctfshitcli.adapters import LocalWorkspaceAdapter, LocalWorkspaceReaderPort
+from ctfshitcli.services.dayi_interop import (
+    DAYI_INTEROP_CONTRACT,
+    DAYI_SUPPORTED_SCHEMA_VERSIONS,
+    DayiInteropLimits,
+    load_dayi_report_summary,
+)
+
+
+def _valid_report_v1() -> Dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "full_scan": True,
+        "meta": {
+            "tool": "dayi-stego-solver",
+            "target_file": "/tmp/evidence/secret_image.png",
+            "flag_pattern": "CTF\\{[^}]+\\}",
+            "flag_pattern_source": "default",
+            "wordlist": "/usr/share/wordlists/rockyou.txt",
+            "started_at": "2026-12-17T00:00:00+00:00",
+            "finished_at": "2026-12-17T00:00:12+00:00",
+            "target_integrity": {
+                "status": "verified",
+                "scope": "pre_scan_path_observation",
+                "sha256": "a" * 64,
+                "size_bytes": 4096,
+            },
+        },
+        "all_flags_found": ["CTF{super_secret_flag_value}"],
+        "flag_attribution": {"CTF{super_secret_flag_value}": ["zsteg"]},
+        "artifacts_found": [
+            {"kind": "embedded_text", "path": "out/note.txt"},
+            {"kind": "archive", "path": "out/payload.zip"},
+        ],
+        "retained_workspace": "/tmp/dayi-work",
+        "scan_status": "completed",
+        "plugins_not_run": [{"plugin": "steghide", "reason": "not installed"}],
+        "analysis_limits": [{"limit": "timeout", "value": 30}],
+        "tool_results": [
+            {
+                "tool": "zsteg",
+                "command": "zsteg -a /tmp/evidence/secret_image.png",
+                "stdout": "CTF{super_secret_flag_value}",
+                "stderr": "",
+            },
+            {
+                "tool": "exiftool",
+                "command": "exiftool /tmp/evidence/secret_image.png",
+                "stdout": "Comment: benign",
+                "stderr": "",
+            },
+        ],
+    }
+
+
+def test_dayi_interop_contract_is_strictly_read_only() -> None:
+    assert DAYI_SUPPORTED_SCHEMA_VERSIONS == (1,)
+    assert DAYI_INTEROP_CONTRACT["auto_launch_supported"] is False
+    assert DAYI_INTEROP_CONTRACT["command_execution_supported"] is False
+    assert DAYI_INTEROP_CONTRACT["exposes_raw_flags"] is False
+
+
+def test_load_valid_report_v1_and_prevent_secret_leakage(tmp_path: Path) -> None:
+    report_path = tmp_path / "report-v1.json"
+    report_path.write_text(json.dumps(_valid_report_v1()), encoding="utf-8")
+
+    summary = load_dayi_report_summary(report_path)
+
+    assert summary.schema_version == 1
+    assert summary.tool_name == "dayi-stego-solver"
+    assert summary.target_name == "secret_image.png"
+    assert summary.scan_status == "completed"
+    assert summary.full_scan is True
+    assert summary.flags_found_count == 1
+    assert summary.artifacts_count == 2
+    assert summary.artifact_kinds == ("archive", "embedded_text")
+    assert summary.tool_results_count == 2
+    assert summary.tools_executed == ("exiftool", "zsteg")
+    assert summary.plugins_not_run_count == 1
+    assert summary.analysis_limits_count == 1
+    assert summary.has_retained_workspace is True
+    assert summary.target_integrity_status == "verified"
+    assert summary.target_sha256 == "a" * 64
+    assert summary.target_size_bytes == 4096
+
+    serialized = json.dumps(summary.to_dict())
+    assert "CTF{super_secret_flag_value}" not in serialized
+    assert "rockyou.txt" not in serialized
+    assert "zsteg -a" not in serialized
+
+
+def test_adapter_read_dayi_report_summary(tmp_path: Path) -> None:
+    report_path = tmp_path / "report.json"
+    report_path.write_text(json.dumps(_valid_report_v1()), encoding="utf-8")
+
+    adapter = LocalWorkspaceAdapter()
+    assert isinstance(adapter, LocalWorkspaceReaderPort)
+    summary = adapter.read_dayi_report_summary(report_path)
+    assert summary.flags_found_count == 1
+    assert summary.target_name == "secret_image.png"
+
+
+@pytest.mark.parametrize("bad_version", [2, 0, "1", True, None])
+def test_rejects_unsupported_or_invalid_schema_version(tmp_path: Path, bad_version: Any) -> None:
+    payload = _valid_report_v1()
+    payload["schema_version"] = bad_version
+    report_path = tmp_path / "bad-version.json"
+    report_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="schema_version"):
+        load_dayi_report_summary(report_path)
+
+
+def test_rejects_missing_required_keys_and_bad_status(tmp_path: Path) -> None:
+    payload = _valid_report_v1()
+    del payload["tool_results"]
+    missing_path = tmp_path / "missing.json"
+    missing_path.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(ValueError, match="missing required keys"):
+        load_dayi_report_summary(missing_path)
+
+    bad_status_payload = _valid_report_v1()
+    bad_status_payload["scan_status"] = "hacked"
+    status_path = tmp_path / "bad-status.json"
+    status_path.write_text(json.dumps(bad_status_payload), encoding="utf-8")
+    with pytest.raises(ValueError, match="scan_status"):
+        load_dayi_report_summary(status_path)
+
+
+def test_rejects_symlink_hardlink_and_resource_limits(tmp_path: Path) -> None:
+    real_path = tmp_path / "real.json"
+    real_path.write_text(json.dumps(_valid_report_v1()), encoding="utf-8")
+
+    symlink_path = tmp_path / "link.json"
+    symlink_path.symlink_to(real_path)
+    with pytest.raises(ValueError, match="symlink"):
+        load_dayi_report_summary(symlink_path)
+
+    hardlink_path = tmp_path / "hardlink.json"
+    os.link(real_path, hardlink_path)
+    with pytest.raises(ValueError, match="hardlink"):
+        load_dayi_report_summary(hardlink_path)
+
+    with pytest.raises(FileNotFoundError):
+        load_dayi_report_summary(tmp_path / "does-not-exist.json")
+
+    solo_path = tmp_path / "solo.json"
+    solo_path.write_text(json.dumps(_valid_report_v1()), encoding="utf-8")
+    with pytest.raises(ValueError, match="size limit"):
+        load_dayi_report_summary(solo_path, limits=DayiInteropLimits(max_bytes=64))
+    with pytest.raises(ValueError, match="item limit"):
+        load_dayi_report_summary(solo_path, limits=DayiInteropLimits(max_items_per_list=1))
+
+
+def test_sanitizes_control_characters_in_report_fields(tmp_path: Path) -> None:
+    payload = _valid_report_v1()
+    payload["meta"]["tool"] = "dayi\x1b[31m-solver\x07"
+    payload["meta"]["target_file"] = "/tmp/\x1b[2Jevil\x00.png"
+    report_path = tmp_path / "ctrl.json"
+    report_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    summary = load_dayi_report_summary(report_path)
+    assert "\x1b" not in summary.tool_name
+    assert "\x07" not in summary.tool_name
+    assert "\x1b" not in summary.target_name
+    assert "\x00" not in summary.target_name
