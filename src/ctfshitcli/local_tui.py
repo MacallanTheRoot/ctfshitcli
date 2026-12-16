@@ -28,6 +28,7 @@ from ctfshitcli.models import (
     DoctorReport,
     OfflineChallengeListResult,
     ProfileListResult,
+    WorkspaceStatsReport,
     WorkspaceStatusReport,
 )
 from ctfshitcli.security import redact_text, sanitize_url, strip_control_chars
@@ -37,10 +38,12 @@ from ctfshitcli.services.browser import (
     is_interactive_terminal,
 )
 from ctfshitcli.services.challenges import filter_offline_challenges, validate_offline_search_query
+from ctfshitcli.services.dayi_interop import DAYI_INTEROP_CONTRACT
+from ctfshitcli.services.reporting import generate_local_report
 from ctfshitcli.terminal_theme import THEME_TOKENS, glyphs_for_console
 from ctfshitcli.ui_renderer import _safe_markup_text
 
-VALID_TABS: Tuple[str, ...] = ("overview", "challenges", "profiles", "diagnostics", "docs")
+VALID_TABS: Tuple[str, ...] = ("overview", "challenges", "profiles", "diagnostics", "docs", "stats")
 _FILTER_CYCLE: Tuple[Optional[str], ...] = (None, "unsolved", "solved")
 
 
@@ -88,6 +91,7 @@ class LocalTUISnapshotData:
     challenges_result: OfflineChallengeListResult
     doctor_report: DoctorReport
     profiles_result: ProfileListResult
+    stats_report: Optional[WorkspaceStatsReport] = None
 
 
 def load_local_tui_data(
@@ -114,12 +118,14 @@ def load_local_tui_data(
     )
     doctor_rep = reader.run_diagnostics(cwd=ws_resolved, env_path=env_path)
     profiles_rep = reader.list_profiles()
+    stats_rep = reader.get_stats(cwd=ws_resolved, env_path=env_path)
     return LocalTUISnapshotData(
         workspace_root=ws_resolved,
         status_report=status_rep,
         challenges_result=challenges_res,
         doctor_report=doctor_rep,
         profiles_result=profiles_rep,
+        stats_report=stats_rep,
     )
 
 
@@ -395,6 +401,38 @@ def _render_diagnostics_tab(console: Console, data: LocalTUISnapshotData) -> Non
     console.print(tbl)
 
 
+def _render_stats_tab(console: Console, data: LocalTUISnapshotData, lang: str) -> None:
+    stats = data.stats_report
+    if stats is None:
+        console.print(
+            Panel(
+                t("stats.val.unavailable"),
+                title=f"[{THEME_TOKENS['heading']}]{t('tui.stats.title')}[/{THEME_TOKENS['heading']}]",
+                border_style=str(THEME_TOKENS["border_subtle"]),
+                expand=True,
+            )
+        )
+        return
+
+    preview_md = generate_local_report(stats, fmt="markdown", language=lang)
+    preview_lines = preview_md.splitlines()[:18]
+    compat_line = (
+        f"{DAYI_INTEROP_CONTRACT['partner_project']} "
+        f"({DAYI_INTEROP_CONTRACT['format']}, schema v{DAYI_INTEROP_CONTRACT['supported_schema_versions'][0]}, "
+        f"read-only={not DAYI_INTEROP_CONTRACT['auto_launch_supported']})"
+    )
+    body = "\n".join(_safe_markup_text(line) for line in preview_lines)
+    body += f"\n\n[bold]{_safe_markup_text(t('tui.stats.dayi_title'))}:[/bold] {_safe_markup_text(compat_line)}"
+    console.print(
+        Panel(
+            body,
+            title=f"[{THEME_TOKENS['heading']}]{t('tui.stats.title')}[/{THEME_TOKENS['heading']}]",
+            border_style=str(THEME_TOKENS["border_subtle"]),
+            expand=True,
+        )
+    )
+
+
 def _render_docs_tab(console: Console) -> None:
     lines = [
         f"[bold]{t('tui.docs.commands_heading')}:[/bold]",
@@ -403,6 +441,10 @@ def _render_docs_tab(console: Console) -> None:
         f"  ctf list --offline [--search]     {t('tui.docs.cmd.list')}",
         f"  ctf list --offline --interactive  {t('tui.docs.cmd.interactive')}",
         f"  ctf profile {{list,show,add,use}}   {t('tui.docs.cmd.profile')}",
+        f"  ctf stats [--json] [--profile]    {t('tui.docs.cmd.stats')}",
+        f"  ctf report [--format markdown]    {t('tui.docs.cmd.report')}",
+        f"  ctf export/import workspace       {t('tui.docs.cmd.portability')}",
+        f"  DayiStegoSolver report-v1.json    {t('tui.docs.cmd.dayi')}",
         "",
         f"[bold]{t('tui.docs.keys_heading')}:[/bold]",
         f"  {_safe_markup_text(t('tui.docs.keys_tabs'))}",
@@ -443,6 +485,8 @@ def render_tui_frame(
             _render_profiles_tab(console, data)
         elif state.tab == "diagnostics":
             _render_diagnostics_tab(console, data)
+        elif state.tab == "stats":
+            _render_stats_tab(console, data, state.lang)
         else:
             _render_docs_tab(console)
         console.print(f"[dim]{t('tui.readonly_footer')}[/dim]")
@@ -565,6 +609,10 @@ def run_local_tui(
                 continue
             if cmd in ("5", "?", "docs") and (state.tab != "challenges" or cmd in ("?", "docs")):
                 state.tab = "docs"
+                invalid_attempts = 0
+                continue
+            if cmd in ("6", "s", "stats") and (state.tab != "challenges" or cmd in ("s", "stats")):
+                state.tab = "stats"
                 invalid_attempts = 0
                 continue
             if cmd == "l":

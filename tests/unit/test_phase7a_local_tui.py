@@ -115,7 +115,7 @@ def test_local_tui_navigation_search_filter_l10n_and_privacy(
     # overview -> '2' (challenges) -> '3' (detail Gamma Heap #3!) -> 'b' -> 'f' (unsolved)
     # -> '/' then 'RSA' -> '1' (detail Beta RSA) -> 'b' -> '3' (profiles, out of range on filtered 1 item)
     # -> '4' (diagnostics) -> '5' (docs) -> 'l' (TR) -> '1' (overview TR) -> 'q'
-    inputs = iter(["2", "3", "b", "f", "/", "RSA", "1", "b", "3", "4", "5", "l", "1", "q"])
+    inputs = iter(["2", "3", "b", "f", "/", "RSA", "1", "b", "3", "4", "5", "6", "l", "1", "q"])
     rc = run_local_tui(
         ws,
         lang="en",

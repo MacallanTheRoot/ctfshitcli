@@ -187,7 +187,7 @@ class CSCGroup(click.Group):
         return super().resolve_command(ctx, args)
 
 
-_READ_ONLY_NO_FILE_LOG_COMMANDS = frozenset({"doctor", "status", "profile", "completion"})
+_READ_ONLY_NO_FILE_LOG_COMMANDS = frozenset({"doctor", "status", "stats", "report", "profile", "completion"})
 
 
 @click.group(
@@ -224,8 +224,10 @@ def cli(ctx: click.Context, env: Optional[Path], log_level: str, lang: Optional[
     lang_token = set_language(effective_lang)
     ctx.call_on_close(lambda: reset_language(lang_token))
     raw_sub_args = ctx.obj.get("_raw_sub_args", ())
-    is_read_only_no_log = ctx.invoked_subcommand in _READ_ONLY_NO_FILE_LOG_COMMANDS or (
-        ctx.invoked_subcommand == "list" and "--offline" in raw_sub_args
+    is_read_only_no_log = (
+        ctx.invoked_subcommand in _READ_ONLY_NO_FILE_LOG_COMMANDS
+        or (ctx.invoked_subcommand == "list" and "--offline" in raw_sub_args)
+        or (ctx.invoked_subcommand in ("export", "import") and "--dry-run" in raw_sub_args)
     )
     if is_read_only_no_log:
         root_logger = logging.getLogger()

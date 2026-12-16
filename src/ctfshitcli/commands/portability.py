@@ -7,11 +7,6 @@ from pathlib import Path
 
 import click
 
-from ctfshitcli.i18n import t
-from ctfshitcli.output_json import emit_json_document, serialize_import_result
-from ctfshitcli.services.portability import import_workspace_bundle
-from ctfshitcli.ui_renderer import console, render_error, render_info
-
 
 @click.group("import")
 def cmd_import_group() -> None:
@@ -30,6 +25,11 @@ def cmd_import_workspace(
     json_output: bool = False,
 ) -> None:
     """Validate and import a positive-inclusion workspace bundle."""
+    from ctfshitcli.i18n import t
+    from ctfshitcli.output_json import emit_json_document, serialize_import_result
+    from ctfshitcli.services.portability import import_workspace_bundle
+    from ctfshitcli.ui_renderer import console, render_error, render_info
+
     result = import_workspace_bundle(bundle_path=bundle_path, destination_root=dest_path, dry_run=dry_run)
     if json_output:
         emit_json_document(serialize_import_result(result))
