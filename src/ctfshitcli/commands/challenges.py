@@ -169,7 +169,7 @@ def cmd_list(
                         )
                     )
                     sys.exit(1)
-                render_error(t("offline.profile_error_title"), redact_text(str(exc)))
+                render_error(t("offline.profile_error_title"), str(exc))
                 sys.exit(1)
         else:
             root = find_workspace_root()
@@ -226,7 +226,7 @@ def cmd_list(
                     )
                 )
                 sys.exit(1)
-            render_error(t("offline.config_error_title"), redact_text(str(exc)))
+            render_error(t("offline.config_error_title"), str(exc))
             sys.exit(1)
 
         result = list_challenges_offline(
@@ -297,6 +297,18 @@ def cmd_list(
         if result.status == "missing":
             render_error(t("offline.no_cache_title"), t("offline.no_cache_detail"))
             sys.exit(1)
+        if result.status == "error":
+            render_error(
+                t("offline.error_title"),
+                result.error or t("offline.error_default"),
+            )
+            sys.exit(1)
+        if interactive:
+            from ctfshitcli.services.browser import is_interactive_terminal, run_interactive_browser
+
+            if not is_interactive_terminal():
+                render_error(t("browse.non_tty_title"), t("browse.non_tty_detail"))
+                sys.exit(1)
         if result.status == "empty_snapshot":
             msg = (
                 t("offline.no_challenges_empty_snapshot", filter_desc=filter_desc)
@@ -305,12 +317,6 @@ def cmd_list(
             )
             render_info(t("offline.no_challenges_title"), msg)
             sys.exit(0)
-        if result.status == "error":
-            render_error(
-                t("offline.error_title"),
-                redact_text(result.error or t("offline.error_default")),
-            )
-            sys.exit(1)
         if result.status == "empty_filtered":
             msg = (
                 t("offline.no_challenges_filtered", filter_desc=filter_desc)
@@ -376,7 +382,7 @@ def cmd_list(
                 try:
                     result = await list_challenges_online(api, category=category)
                 except APIError as exc:
-                    render_error("Fetch Failed", redact_text(str(exc)))
+                    render_error("Fetch Failed", str(exc))
                     return 1
 
         challenges = list(result.challenges)
@@ -598,7 +604,7 @@ def cmd_pull(
                     if status_ctx is not None:
                         status_ctx.__exit__(None, None, None)
                         status_ctx = None
-                    render_error("Fetch Failed", redact_text(str(exc)))
+                    render_error("Fetch Failed", str(exc))
                     return 1
                 finally:
                     if progress_ctx is not None:
@@ -649,7 +655,7 @@ def cmd_pull(
     try:
         cid, detected_name = resolve_pull_challenge_id(challenge_id)
     except ValueError as exc:
-        render_error("Challenge ID Required", redact_text(str(exc)))
+        render_error("Challenge ID Required", str(exc))
         sys.exit(1)
 
     if detected_name is not None:
@@ -680,7 +686,7 @@ def cmd_pull(
                     auto_detected_name=detected_name,
                 )
             except APIError as exc:
-                render_error("Download Failed", redact_text(str(exc)))
+                render_error("Download Failed", str(exc))
                 return 1
 
         if result.no_files_message is not None:
@@ -714,7 +720,7 @@ def cmd_categories(ctx):
                 try:
                     summary = await summarize_categories(api)
                 except APIError as exc:
-                    render_error("Fetch Failed", redact_text(str(exc)))
+                    render_error("Fetch Failed", str(exc))
                     return 1
 
         table = RTable(

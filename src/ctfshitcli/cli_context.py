@@ -18,16 +18,15 @@ def load_config(ctx_obj: Optional[Mapping[str, Any]]) -> ConfigManager:
     """Resolve configuration from `--env` path or workspace/environment defaults."""
     from ctfshitcli.config_manager import load_from_env, resolve_config
     from ctfshitcli.i18n import t
-    from ctfshitcli.security import redact_text
 
     env_path = (ctx_obj or {}).get("env")
     try:
         return load_from_env(env_path) if env_path else resolve_config()
     except FileNotFoundError as exc:
-        render_error(t("config.not_found_title"), redact_text(str(exc)))
+        render_error(t("config.not_found_title"), str(exc))
         sys.exit(1)
     except ValueError as exc:
-        render_error(t("config.invalid_title"), redact_text(str(exc)))
+        render_error(t("config.invalid_title"), str(exc))
         sys.exit(1)
 
 

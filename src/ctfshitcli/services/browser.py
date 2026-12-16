@@ -61,6 +61,7 @@ class LocalChallengeDetail:
     cache_synced_at: Optional[str]
     cache_is_stale: Optional[bool]
     cache_origin_label: str
+    cache_team_state: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -160,9 +161,11 @@ def build_local_challenge_detail(
         origin_label = t("status.val.unverified")
         synced_at = None
         is_stale = None
+        team_state = None
     else:
         synced_at = meta.last_sync_at
         is_stale = meta.is_stale
+        team_state = meta.team_state
         if meta.is_legacy:
             origin_label = t("status.val.legacy")
         elif meta.event_origin:
@@ -183,7 +186,33 @@ def build_local_challenge_detail(
         cache_synced_at=synced_at,
         cache_is_stale=is_stale,
         cache_origin_label=origin_label,
+        cache_team_state=team_state,
     )
+
+
+def _format_browser_cache_notes(result: OfflineChallengeListResult) -> str:
+    """Format localized cache provenance/freshness/team_state notes for browser views."""
+    meta = result.cache_meta
+    notes: List[str] = []
+    if meta is not None:
+        if meta.last_sync_at:
+            notes.append(t("offline.cache_note.synced", timestamp=meta.last_sync_at))
+        if meta.is_stale:
+            notes.append(t("offline.cache_note.stale"))
+        if meta.is_legacy:
+            notes.append(t("offline.cache_note.legacy"))
+        elif not meta.event_origin:
+            notes.append(t("offline.cache_note.unverified_origin"))
+        if meta.team_state == "unavailable":
+            notes.append(t("offline.cache_note.team_unavailable"))
+        elif meta.team_state == "retained_stale":
+            notes.append(t("offline.cache_note.team_retained"))
+    elif result.cache_notes:
+        notes.extend(result.cache_notes)
+    if not notes:
+        return ""
+    sep = f" {glyphs_for_console(console).bullet} "
+    return t("offline.cache_prefix", notes=_safe_markup_text(sep.join(notes)))
 
 
 def _render_list_view(
@@ -191,6 +220,7 @@ def _render_list_view(
     *,
     page: int,
     total_pages: int,
+    cache_notes_line: str = "",
 ) -> None:
     from rich.table import Table
 
@@ -237,6 +267,8 @@ def _render_list_view(
         table.add_row(str(idx), ch_id, name, category, pts, st_txt, f_txt)
 
     console.print(table)
+    if cache_notes_line:
+        console.print(f"[dim]{cache_notes_line}[/dim]")
     console.print(f"[dim]{t('browse.controls_list', max_idx=len(page_items))}[/dim]")
 
 
@@ -273,11 +305,19 @@ def _render_detail_view(detail: LocalChallengeDetail) -> None:
     else:
         freshness = t("browse.val.unknown")
 
+    if detail.cache_team_state == "unavailable":
+        team_note = t("offline.cache_note.team_unavailable")
+    elif detail.cache_team_state == "retained_stale":
+        team_note = t("offline.cache_note.team_retained")
+    else:
+        team_note = ""
+
     lines = [
         f"[bold]{t('browse.detail.category')}[/bold]        {_safe_markup_text(redact_text(detail.category or glyphs.dash))}",
         f"[bold]{t('browse.detail.points')}[/bold]          {detail.points}",
         f"[bold]{t('browse.detail.status')}[/bold]          {st_disp}",
-        f"[bold]{t('browse.detail.team_solved')}[/bold]     {team_disp}",
+        f"[bold]{t('browse.detail.team_solved')}[/bold]     {team_disp}"
+        + (f" [dim]({_safe_markup_text(team_note)})[/dim]" if team_note else ""),
         f"[bold]{t('browse.detail.files')}[/bold]           {detail.file_count}",
         f"[bold]{t('browse.detail.local_dir')}[/bold]       {local_dir_disp}",
         f"[bold]{t('browse.detail.cache_origin')}[/bold]    {_safe_markup_text(detail.cache_origin_label)}",
@@ -387,97 +427,105 @@ def run_interactive_browser(
     selected_idx = 0
     invalid_attempts = 0
     turns = 0
-    categories_rows = compute_local_category_breakdown(browsable)
+    cache_notes_line = _format_browser_cache_notes(result)
 
-    while turns < active_limits.max_session_turns:
-        turns += 1
-        start = page * page_size
-        page_items = browsable[start : start + page_size]
+    try:
+        categories_rows = compute_local_category_breakdown(browsable)
 
-        if view == "list":
-            _render_list_view(page_items, page=page, total_pages=total_pages)
-        elif view == "detail":
-            detail = build_local_challenge_detail(
-                browsable[selected_idx],
-                workspace_root=workspace_root,
-                result=result,
-            )
-            _render_detail_view(detail)
-        else:
-            _render_categories_view(categories_rows)
+        while turns < active_limits.max_session_turns:
+            turns += 1
+            start = page * page_size
+            page_items = browsable[start : start + page_size]
 
-        try:
-            raw_choice = read_input(f"{t('browse.prompt')}: ")
-        except EOFError:
-            render_info(t("alert.info"), t("browse.eof_cancelled"))
-            return 0
-        except KeyboardInterrupt:
-            console.print()
-            render_warning(t("alert.warning"), t("browse.interrupted"))
-            return 130
+            if view == "list":
+                _render_list_view(
+                    page_items,
+                    page=page,
+                    total_pages=total_pages,
+                    cache_notes_line=cache_notes_line,
+                )
+            elif view == "detail":
+                detail = build_local_challenge_detail(
+                    browsable[selected_idx],
+                    workspace_root=workspace_root,
+                    result=result,
+                )
+                _render_detail_view(detail)
+            else:
+                _render_categories_view(categories_rows)
 
-        cleaned = _validate_browser_input(raw_choice, active_limits.max_input_chars)
-        if cleaned is None:
-            invalid_attempts += 1
-            console.print(f"[{THEME_TOKENS['warning']}]{t('browse.invalid_control')}[/{THEME_TOKENS['warning']}]")
-            if invalid_attempts >= active_limits.max_invalid_attempts:
-                render_warning(t("browse.session_limit_title"), t("browse.session_limit_detail"))
-                return 1
-            continue
+            try:
+                raw_choice = read_input(f"{t('browse.prompt')}: ")
+            except EOFError:
+                render_info(t("alert.info"), t("browse.eof_cancelled"))
+                return 0
 
-        cmd = cleaned.lower()
-        if cmd in ("q", "quit"):
-            render_info(t("alert.info"), t("browse.closed_info"))
-            return 0
+            cleaned = _validate_browser_input(raw_choice, active_limits.max_input_chars)
+            if cleaned is None:
+                invalid_attempts += 1
+                console.print(f"[{THEME_TOKENS['warning']}]{t('browse.invalid_control')}[/{THEME_TOKENS['warning']}]")
+                if invalid_attempts >= active_limits.max_invalid_attempts:
+                    render_warning(t("browse.session_limit_title"), t("browse.session_limit_detail"))
+                    return 1
+                continue
 
-        if view in ("detail", "categories"):
-            if cmd in ("", "b", "back"):
-                view = "list"
+            cmd = cleaned.lower()
+            if cmd in ("q", "quit"):
+                render_info(t("alert.info"), t("browse.closed_info"))
+                return 0
+
+            if view in ("detail", "categories"):
+                if cmd in ("", "b", "back"):
+                    view = "list"
+                    invalid_attempts = 0
+                    continue
+                invalid_attempts += 1
+                safe_choice = _safe_markup_text(strip_control_chars(redact_text(cleaned)))
+                console.print(
+                    f"[{THEME_TOKENS['warning']}]{t('browse.invalid_subview', choice=safe_choice)}[/{THEME_TOKENS['warning']}]"
+                )
+                if invalid_attempts >= active_limits.max_invalid_attempts:
+                    render_warning(t("browse.session_limit_title"), t("browse.session_limit_detail"))
+                    return 1
+                continue
+
+            # List view navigation
+            if cmd in ("c", "cat", "categories"):
+                view = "categories"
                 invalid_attempts = 0
                 continue
+            if cmd in ("n", "next"):
+                if page + 1 < total_pages:
+                    page += 1
+                invalid_attempts = 0
+                continue
+            if cmd in ("p", "prev", "previous"):
+                if page > 0:
+                    page -= 1
+                invalid_attempts = 0
+                continue
+            if cleaned.isascii() and cleaned.isdigit():
+                choice_num = int(cleaned)
+                if 1 <= choice_num <= len(page_items):
+                    selected_idx = start + (choice_num - 1)
+                    view = "detail"
+                    invalid_attempts = 0
+                    continue
+
             invalid_attempts += 1
             safe_choice = _safe_markup_text(strip_control_chars(redact_text(cleaned)))
             console.print(
-                f"[{THEME_TOKENS['warning']}]{t('browse.invalid_subview', choice=safe_choice)}[/{THEME_TOKENS['warning']}]"
+                f"[{THEME_TOKENS['warning']}]"
+                f"{t('browse.invalid_selection', choice=safe_choice, max_idx=len(page_items))}"
+                f"[/{THEME_TOKENS['warning']}]"
             )
             if invalid_attempts >= active_limits.max_invalid_attempts:
                 render_warning(t("browse.session_limit_title"), t("browse.session_limit_detail"))
                 return 1
-            continue
-
-        # List view navigation
-        if cmd in ("c", "cat", "categories"):
-            view = "categories"
-            invalid_attempts = 0
-            continue
-        if cmd in ("n", "next"):
-            if page + 1 < total_pages:
-                page += 1
-            invalid_attempts = 0
-            continue
-        if cmd in ("p", "prev", "previous"):
-            if page > 0:
-                page -= 1
-            invalid_attempts = 0
-            continue
-        if cleaned.isascii() and cleaned.isdigit():
-            choice_num = int(cleaned)
-            if 1 <= choice_num <= len(page_items):
-                selected_idx = start + (choice_num - 1)
-                view = "detail"
-                invalid_attempts = 0
-                continue
-
-        invalid_attempts += 1
-        safe_choice = _safe_markup_text(strip_control_chars(redact_text(cleaned)))
-        console.print(
-            f"[{THEME_TOKENS['warning']}]"
-            f"{t('browse.invalid_selection', choice=safe_choice, max_idx=len(page_items))}"
-            f"[/{THEME_TOKENS['warning']}]"
-        )
-        if invalid_attempts >= active_limits.max_invalid_attempts:
-            render_warning(t("browse.session_limit_title"), t("browse.session_limit_detail"))
-            return 1
+    except KeyboardInterrupt:
+        console.print()
+        render_warning(t("alert.warning"), t("browse.interrupted"))
+        return 130
 
     render_warning(t("browse.session_limit_title"), t("browse.session_limit_detail"))
     return 1

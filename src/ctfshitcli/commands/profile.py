@@ -28,7 +28,7 @@ def cmd_profile_list() -> None:
     try:
         result = list_profiles()
     except (ValueError, OSError) as exc:
-        render_error(t("profile.err.registry_title"), redact_text(str(exc)))
+        render_error(t("profile.err.registry_title"), str(exc))
         sys.exit(1)
 
     if not result.profiles:
@@ -84,7 +84,7 @@ def cmd_profile_show(name: Optional[str]) -> None:
     try:
         insp = show_profile(name)
     except (KeyError, ValueError, OSError) as exc:
-        render_error(t("profile.err.inspect_title"), redact_text(str(exc)))
+        render_error(t("profile.err.inspect_title"), str(exc))
         sys.exit(1)
 
     origin_disp = (
@@ -170,7 +170,7 @@ def cmd_profile_add(
             activate=activate,
         )
     except (FileExistsError, FileNotFoundError, ValueError, OSError) as exc:
-        render_error(t("profile.err.add_title"), redact_text(str(exc)))
+        render_error(t("profile.err.add_title"), str(exc))
         sys.exit(1)
 
     title = t("profile.ok.updated_title") if res.action == "updated" else t("profile.ok.added_title")
@@ -192,7 +192,7 @@ def cmd_profile_use(name: str) -> None:
     try:
         res = use_profile(name)
     except (KeyError, FileNotFoundError, ValueError, OSError) as exc:
-        render_error(t("profile.err.use_title"), redact_text(str(exc)))
+        render_error(t("profile.err.use_title"), str(exc))
         sys.exit(1)
 
     render_success(
@@ -206,14 +206,13 @@ def cmd_profile_use(name: str) -> None:
 def cmd_profile_remove(name: str) -> None:
     """Remove a profile entry from the local registry (never deletes workspace files)."""
     from ctfshitcli.i18n import t
-    from ctfshitcli.security import redact_text
     from ctfshitcli.services.profiles import remove_profile
     from ctfshitcli.ui_renderer import render_error, render_success
 
     try:
         res = remove_profile(name)
     except (KeyError, ValueError, OSError) as exc:
-        render_error(t("profile.err.remove_title"), redact_text(str(exc)))
+        render_error(t("profile.err.remove_title"), str(exc))
         sys.exit(1)
 
     render_success(

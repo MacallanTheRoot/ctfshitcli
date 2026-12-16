@@ -150,3 +150,16 @@ def test_ember_obsidian_tokens_and_accessibility_fallbacks(monkeypatch: pytest.M
     assert "\x1b" not in wide_out
     assert "[red]Evil[/red]" in wide_out
     assert "Name" in wide_out
+
+    # ASCII info glyph [i] is escaped so Rich does not parse it as an italic tag
+    ascii_info_buf = io.StringIO()
+    ascii_info_con = Console(file=ascii_info_buf, force_terminal=False, legacy_windows=True, width=80, color_system=None)
+    monkeypatch.setattr(ui_renderer, "console", ascii_info_con)
+    ui_renderer.render_info("Notice", "api_key=demo")
+    assert "[i]" in ascii_info_buf.getvalue()
+
+    # render_error does not double-redact structured values (no extra closing bracket)
+    ui_renderer.render_error("Config Error", "Missing api_key=demo")
+    err_out = ascii_info_buf.getvalue()
+    assert "api_key=[REDACTED]" in err_out
+    assert "[REDACTED]]" not in err_out

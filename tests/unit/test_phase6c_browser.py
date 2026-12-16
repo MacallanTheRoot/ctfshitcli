@@ -197,6 +197,19 @@ def test_interactive_browser_non_tty_eof_ctrl_c_and_safety_limits(
     assert run_interactive_browser(res, workspace_root=ws, input_fn=_ctrl_c, is_tty=True) == 130
     assert "cancelled" in buf.getvalue().lower()
 
+    # 3b. Ctrl-C during rendering -> exit 130
+    buf.truncate(0)
+    buf.seek(0)
+
+    def _ctrl_c_render(*_args, **_kwargs) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(browser_mod, "_render_list_view", _ctrl_c_render)
+    assert run_interactive_browser(res, workspace_root=ws, input_fn=lambda _p: "q", is_tty=True) == 130
+    monkeypatch.undo()
+    monkeypatch.setattr(ui_renderer, "console", test_console)
+    monkeypatch.setattr(browser_mod, "console", test_console)
+
     # 4. Invalid + control chars hit max_invalid_attempts -> exit 1
     buf.truncate(0)
     buf.seek(0)
@@ -244,3 +257,49 @@ def test_interactive_browser_turkish_unicode_ascii_and_truncation(
     # Legacy Windows console uses ASCII glyphs, not Unicode box/checkmarks
     assert "✔" not in out
     assert "[+]" in out
+
+
+@pytest.mark.unit
+def test_interactive_browser_displays_retained_team_state_note(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Browser list and detail views surface retained_stale/unavailable team_state cache notes."""
+    ws = tmp_path / "ws_notes"
+    res, _ = _make_browser_dataset(ws)
+    retained_res = OfflineChallengeListResult(
+        status="ok",
+        challenges=res.challenges,
+        cache_meta=CacheMetadata(
+            schema_version="1",
+            event_origin="https://ctf.example.com:443",
+            event_name="BrowserCTF",
+            last_sync_at="2026-12-15T12:00:00+00:00",
+            snapshot_mode="full",
+            row_count=3,
+            is_stale=True,
+            is_legacy=False,
+            team_state="retained_stale",
+            team_synced_at="2026-12-14T12:00:00+00:00",
+        ),
+        dataset_total_count=3,
+        solved_count=1,
+        earned_points=100,
+        total_points=750,
+    )
+
+    buf = io.StringIO()
+    test_console = Console(file=buf, force_terminal=False, width=100, color_system=None)
+    monkeypatch.setattr(ui_renderer, "console", test_console)
+    monkeypatch.setattr(browser_mod, "console", test_console)
+
+    inputs = iter(["1", "q"])
+    rc = run_interactive_browser(
+        retained_res,
+        workspace_root=ws,
+        input_fn=lambda _p: next(inputs),
+        is_tty=True,
+    )
+    assert rc == 0
+    out = buf.getvalue()
+    assert "team solves retained/stale" in out

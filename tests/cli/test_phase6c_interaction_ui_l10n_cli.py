@@ -138,6 +138,33 @@ def test_subprocess_interactive_option_validation_non_tty_and_import_isolation(t
     assert "Interactive Terminal Required" in p_nontty.stdout
     assert not (ws / "ctf_client.log").exists()
 
+    # Non-TTY exits 1 even when filter matches nothing
+    p_nontty_empty = subprocess.run(
+        [sys.executable, "-m", "ctfshitcli", "list", "--offline", "--search", "nomatch", "--interactive"],
+        cwd=str(ws),
+        env=_subproc_env({"NO_COLOR": "1"}),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=15,
+    )
+    assert p_nontty_empty.returncode == 1
+    assert "Interactive Terminal Required" in p_nontty_empty.stdout
+
+    # Eager --help respects --lang tr and CTF_LANG=tr for the banner
+    p_help_tr = subprocess.run(
+        [sys.executable, "-m", "ctfshitcli", "--lang", "tr", "--help"],
+        cwd=str(ws),
+        env=_subproc_env({"NO_COLOR": "1"}),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=15,
+    )
+    assert p_help_tr.returncode == 0
+    assert "geliştirici: macallantheroot" in p_help_tr.stdout
+
     # Startup import isolation: services.browser is NOT imported at CLI startup
     probe = (
         "import ctfshitcli.cli, sys; "

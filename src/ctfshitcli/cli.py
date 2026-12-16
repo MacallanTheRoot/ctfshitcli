@@ -7,6 +7,7 @@ Composition root for the ctfshitcli Click CLI.
 from __future__ import annotations
 
 import logging
+import sys
 from pathlib import Path
 from typing import Optional
 
@@ -15,7 +16,7 @@ from rich.align import Align
 from rich.panel import Panel as RichPanel
 
 from ctfshitcli.commands import register_commands
-from ctfshitcli.i18n import reset_language, resolve_language, set_language, t
+from ctfshitcli.i18n import language_context, normalize_language, reset_language, resolve_language, set_language, t
 from ctfshitcli.security import CredentialRedactionFilter, RedactingFormatter
 from ctfshitcli.terminal_theme import THEME_TOKENS
 from ctfshitcli.ui_renderer import console
@@ -87,12 +88,35 @@ def _print_banner() -> None:
 # ── CLI Group ─────────────────────────────────────────────────────────────────
 
 
+def _resolve_help_language(ctx: click.Context) -> str:
+    """Resolve --lang / CTF_LANG even when eager --help runs before the root callback."""
+    cur: Optional[click.Context] = ctx
+    while cur is not None:
+        raw = cur.params.get("lang")
+        norm = normalize_language(raw) if raw is not None else None
+        if norm is not None:
+            return norm
+        cur = cur.parent
+    argv = sys.argv[1:]
+    for idx, arg in enumerate(argv):
+        if arg == "--lang" and idx + 1 < len(argv):
+            norm = normalize_language(argv[idx + 1])
+            if norm is not None:
+                return norm
+        elif arg.startswith("--lang="):
+            norm = normalize_language(arg.split("=", 1)[1])
+            if norm is not None:
+                return norm
+    return resolve_language(None)
+
+
 class CSCGroup(click.Group):
     """click.Group subclass — injects the banner before every help page."""
 
     def get_help(self, ctx: click.Context) -> str:
-        _print_banner()
-        return super().get_help(ctx)
+        with language_context(_resolve_help_language(ctx)):
+            _print_banner()
+            return super().get_help(ctx)
 
     def resolve_command(self, ctx: click.Context, args):
         ctx.ensure_object(dict)

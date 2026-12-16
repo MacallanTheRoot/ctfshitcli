@@ -464,7 +464,7 @@ def render_error(message: str, details: Optional[str] = None) -> None:
     if details:
         content += f"\n[dim]{_safe_markup_text(redact_text(details), preserve_newlines=True)}[/dim]"
     console.print(
-        Panel(content, title=f"[{err_style}]{glyphs.error}  {t('alert.error')}[/{err_style}]", style="red",
+        Panel(content, title=f"[{err_style}]{escape(glyphs.error)}  {t('alert.error')}[/{err_style}]", style="red",
               expand=False, padding=(0, 2))
     )
 
@@ -478,7 +478,7 @@ def render_success(message: str, details: Optional[str] = None) -> None:
     if details:
         content += f"\n[dim]{_safe_markup_text(details, preserve_newlines=True)}[/dim]"
     console.print(
-        Panel(content, title=f"[{ok_style}]{glyphs.success}  {t('alert.success')}[/{ok_style}]", style="green",
+        Panel(content, title=f"[{ok_style}]{escape(glyphs.success)}  {t('alert.success')}[/{ok_style}]", style="green",
               expand=False, padding=(0, 2))
     )
 
@@ -494,7 +494,7 @@ def render_info(message: str, details: Optional[str] = None) -> None:
     console.print(
         Panel(
             content,
-            title=f"[{info_style}]{glyphs.info}  {t('alert.info')}[/{info_style}]",
+            title=f"[{info_style}]{escape(glyphs.info)}  {t('alert.info')}[/{info_style}]",
             border_style=str(THEME_TOKENS["accent_secondary"]),
             expand=False,
             padding=(0, 2),
@@ -511,7 +511,7 @@ def render_warning(message: str, details: Optional[str] = None) -> None:
     if details:
         content += f"\n[dim]{_safe_markup_text(redact_text(details), preserve_newlines=True)}[/dim]"
     console.print(
-        Panel(content, title=f"[{warn_style}]{glyphs.warning}  {t('alert.warning')}[/{warn_style}]", style="yellow",
+        Panel(content, title=f"[{warn_style}]{escape(glyphs.warning)}  {t('alert.warning')}[/{warn_style}]", style="yellow",
               expand=False, padding=(0, 2))
     )
 
@@ -941,7 +941,7 @@ def render_status_report(report: Any) -> None:
 
     if not report.workspace_found:
         for err in report.errors:
-            render_error(t("status.title"), redact_text(err))
+            render_error(t("status.title"), err)
         return
 
     event_disp = _safe_markup_text(redact_text(report.event_name or t("status.val.not_set")))
@@ -1059,7 +1059,7 @@ def render_status_report(report: Any) -> None:
         console.print(cache_table)
 
     for warn in report.warnings:
-        render_warning(t("status.warning_title"), redact_text(warn))
+        render_warning(t("status.warning_title"), warn)
     for err in report.errors:
-        render_error(t("status.error_title"), redact_text(err))
+        render_error(t("status.error_title"), err)
     console.print()
