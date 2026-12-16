@@ -1,0 +1,227 @@
+"""Unit tests for the isolated read-only Rich local TUI prototype (`T7.1`)."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Dict
+
+import pytest
+from rich.console import Console
+
+from ctfshitcli import local_tui
+from ctfshitcli.i18n import validate_catalogue_completeness
+from ctfshitcli.local_tui import TUILimits, run_local_tui
+from ctfshitcli.offline_cache import OfflineCache, canonical_event_origin
+from ctfshitcli.workspace_manager import add_challenge, init_workspace
+
+REPO_SRC = str(Path(__file__).resolve().parents[2] / "src")
+
+
+def _snapshot_tree(root: Path) -> Dict[str, str]:
+    snap: Dict[str, str] = {}
+    for p in sorted(root.rglob("*")):
+        rel = str(p.relative_to(root))
+        if rel in ("ctf_cache.db-shm", "ctf_cache.db-wal"):
+            continue
+        if p.is_file():
+            snap[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
+        elif p.is_dir():
+            snap[rel + "/"] = "dir"
+    return snap
+
+
+def _setup_tui_workspace(ws: Path) -> Dict[str, str]:
+    secrets = {
+        "token": "ctfd_CANARY_TUI_TOKEN_8899",
+        "flag": "flag{CANARY_TUI_FLAG_4455}",
+        "desc": "SECRET_TUI_DESC_DO_NOT_LEAK",
+    }
+    ws.mkdir(parents=True, exist_ok=True)
+    url = "https://tui.example.com"
+    origin = canonical_event_origin(url)
+    init_workspace(ws, url, secrets["token"], "TUICTF")
+    c1 = add_challenge("web/alpha-sqli", challenge_id=1, points=100, workspace_root=ws)
+    meta = json.loads((c1["root"] / ".challenge.json").read_text(encoding="utf-8"))
+    meta["solved"] = True
+    meta["flag"] = secrets["flag"]
+    (c1["root"] / ".challenge.json").write_text(json.dumps(meta), encoding="utf-8")
+
+    with OfflineCache(ws, expected_origin=origin) as cache:
+        cache.replace_snapshot(
+            [
+                {
+                    "id": 1,
+                    "name": "Alpha SQLi",
+                    "category": "web",
+                    "value": 100,
+                    "description": secrets["desc"],
+                    "solved_by_me": True,
+                },
+                {
+                    "id": 2,
+                    "name": "Beta RSA",
+                    "category": "crypto",
+                    "value": 250,
+                    "description": secrets["desc"],
+                    "solved_by_me": False,
+                },
+                {
+                    "id": 3,
+                    "name": "Gamma Heap",
+                    "category": "pwn",
+                    "value": 400,
+                    "description": secrets["desc"],
+                    "solved_by_me": False,
+                },
+            ],
+            solved_team_ids={1, 2},
+            event_origin=origin,
+            event_name="TUICTF",
+        )
+    return secrets
+
+
+@pytest.mark.unit
+def test_tui_limits_and_i18n_completeness() -> None:
+    """TUILimits validates positive ints and EN/TR catalogue stays complete."""
+    with pytest.raises(ValueError, match="positive integer"):
+        TUILimits(page_size=0)
+    with pytest.raises(ValueError, match="positive integer"):
+        TUILimits(max_session_turns=False)  # type: ignore[arg-type]
+    assert validate_catalogue_completeness() == ()
+
+
+@pytest.mark.unit
+def test_local_tui_navigation_search_filter_l10n_and_privacy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Local TUI navigates all tabs, filters/searches, toggles EN/TR, and leaks zero secrets."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    ws = tmp_path / "ws_tui"
+    secrets = _setup_tui_workspace(ws)
+    before_snap = _snapshot_tree(ws)
+
+    buf = io.StringIO()
+    con = Console(file=buf, force_terminal=False, width=100, color_system=None)
+
+    # Flow:
+    # overview -> '2' (challenges) -> 'f' (unsolved) -> '/' then 'RSA' -> '1' (detail Beta RSA)
+    # -> 'b' -> '3' (profiles) -> '4' (diagnostics) -> '5' (docs) -> 'l' (TR) -> '1' (overview TR) -> 'q'
+    inputs = iter(["2", "f", "/", "RSA", "1", "b", "3", "4", "5", "l", "1", "q"])
+    rc = run_local_tui(
+        ws,
+        lang="en",
+        limits=TUILimits(page_size=2),
+        console=con,
+        input_fn=lambda _p: next(inputs),
+        is_tty=True,
+    )
+    assert rc == 0
+    assert _snapshot_tree(ws) == before_snap
+    assert not (ws / "ctf_client.log").exists()
+
+    out = buf.getvalue()
+    assert "CtfShitCli Local TUI (Read-Only Prototype)" in out
+    assert "Beta RSA" in out
+    assert "Challenge #2 — Beta RSA" in out
+    assert "Local Environment Diagnostics" in out
+    assert "Offline Command & Keyboard Reference" in out
+    assert "CtfShitCli Yerel TUI (Salt Okunur Prototip)" in out
+    assert "Genel Bakış" in out
+    for secret_val in secrets.values():
+        assert secret_val not in out
+
+
+@pytest.mark.unit
+def test_local_tui_non_tty_eof_ctrl_c_narrow_ascii_and_readonly_0o555(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-TTY returns 1, EOF returns 0, Ctrl-C returns 130, narrow/ASCII works, 0o555 succeeds."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    ws = tmp_path / "ws_tui_edge"
+    _setup_tui_workspace(ws)
+
+    buf = io.StringIO()
+    con_narrow = Console(file=buf, force_terminal=False, legacy_windows=True, width=60, color_system=None)
+
+    assert run_local_tui(ws, console=con_narrow, is_tty=False) == 1
+    assert "Interactive Terminal Required" in buf.getvalue()
+
+    buf.truncate(0)
+    buf.seek(0)
+    assert run_local_tui(ws, console=con_narrow, snapshot=True) == 0
+    assert "CtfShitCli Local TUI" in buf.getvalue()
+    assert "✔" not in buf.getvalue()
+
+    assert run_local_tui(ws, console=con_narrow, input_fn=lambda _p: (_ for _ in ()).throw(EOFError()), is_tty=True) == 0
+
+    def _raise_ki(*_args, **_kwargs):
+        raise KeyboardInterrupt
+
+    assert run_local_tui(ws, console=con_narrow, input_fn=_raise_ki, is_tty=True) == 130
+    monkeypatch.setattr(local_tui, "load_local_tui_data", _raise_ki)
+    assert run_local_tui(ws, console=con_narrow, input_fn=lambda _p: "q", is_tty=True) == 130
+    monkeypatch.undo()
+
+    if os.name == "posix":
+        os.chmod(ws / "ctf_cache.db", 0o444)
+        os.chmod(ws, 0o555)
+        try:
+            assert run_local_tui(ws, console=con_narrow, snapshot=True) == 0
+        finally:
+            os.chmod(ws, 0o755)
+            os.chmod(ws / "ctf_cache.db", 0o644)
+
+
+@pytest.mark.unit
+def test_local_tui_cli_isolation_and_snapshot_subprocess(tmp_path: Path) -> None:
+    """local_tui is not imported at CLI startup and runs standalone with --snapshot."""
+    probe = (
+        "import sys, ctfshitcli.cli; "
+        "sys.exit('local_tui imported eagerly') if 'ctfshitcli.local_tui' in sys.modules else None"
+    )
+    p_iso = subprocess.run(
+        [sys.executable, "-c", probe],
+        env={"PYTHONPATH": REPO_SRC},
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert p_iso.returncode == 0, p_iso.stderr + p_iso.stdout
+
+    ws = tmp_path / "ws_snap"
+    _setup_tui_workspace(ws)
+    p_snap = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "ctfshitcli.local_tui",
+            "--workspace",
+            str(ws),
+            "--tab",
+            "challenges",
+            "--lang",
+            "tr",
+            "--width",
+            "90",
+            "--no-color",
+            "--snapshot",
+        ],
+        env={"PYTHONPATH": REPO_SRC, "LC_ALL": "C.UTF-8"},
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=15,
+    )
+    assert p_snap.returncode == 0, p_snap.stderr
+    assert "CtfShitCli Yerel TUI" in p_snap.stdout
+    assert "Alpha SQLi" in p_snap.stdout
+    assert "\x1b" not in p_snap.stdout
