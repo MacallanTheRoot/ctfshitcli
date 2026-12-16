@@ -63,11 +63,18 @@ def test_offline_list_works_without_credentials_or_network_and_handles_states(
     res_grouped = cli_runner.invoke(cli, ["list", "--offline"])
     assert res_grouped.exit_code == 0
     out_g = strip_ansi(res_grouped.output)
-    assert "Siz Çözdünüz" in out_g
-    assert "Takım Çözdü" in out_g
-    assert "Çözülmedi" in out_g
+    assert "Solved" in out_g
+    assert "Team Solved" in out_g
+    assert "Unsolved" in out_g
     assert "1/3 solved" in out_g
     assert "100/600 pts" in out_g
+
+    res_grouped_tr = cli_runner.invoke(cli, ["--lang", "tr", "list", "--offline"])
+    assert res_grouped_tr.exit_code == 0
+    out_g_tr = strip_ansi(res_grouped_tr.output)
+    assert "Siz Çözdünüz" in out_g_tr
+    assert "Takım Çözdü" in out_g_tr
+    assert "Çözülmedi" in out_g_tr
 
     # 4. Event identity mismatch -> exit 1
     (ws / ".ctf_config.json").write_text(
@@ -96,9 +103,22 @@ def test_flat_and_grouped_renderers_agree_on_mixed_solved_states() -> None:
     grp_out = strip_ansi(cap_grp.get())
 
     for output in (flat_out, grp_out):
-        assert output.count("Siz Çözdünüz") == 1
-        assert output.count("Takım Çözdü") == 1
-        assert output.count("Çözülmedi") == 1
+        assert output.count("Solved") >= 1
+        assert output.count("Team Solved") == 1
+        assert output.count("Unsolved") == 1
+
+    from ctfshitcli.i18n import language_context
+
+    with language_context("tr"):
+        with ui_renderer.console.capture() as cap_flat_tr:
+            ui_renderer.render_challenges_table(challenges)
+        with ui_renderer.console.capture() as cap_grp_tr:
+            ui_renderer.render_challenges_by_category(challenges)
+
+    for output_tr in (strip_ansi(cap_flat_tr.get()), strip_ansi(cap_grp_tr.get())):
+        assert output_tr.count("Siz Çözdünüz") == 1
+        assert output_tr.count("Takım Çözdü") == 1
+        assert output_tr.count("Çözülmedi") == 1
 
 
 @pytest.fixture

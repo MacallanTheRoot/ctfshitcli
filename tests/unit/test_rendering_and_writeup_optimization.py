@@ -15,40 +15,47 @@ from rich.console import Console
 from rich.table import Table
 
 from ctfshitcli import ui_renderer
+from ctfshitcli.i18n import language_context, t
+from ctfshitcli.terminal_theme import THEME_TOKENS, category_palette, glyphs_for_console
 from ctfshitcli.workspace_manager import add_challenge
 from ctfshitcli.writeup_exporter import WriteupExportLimits, export_writeups_detailed
 
 
 def _reference_flat_table(challenges: list, show_files: bool, target_console: Console) -> str:
+    glyphs = glyphs_for_console(target_console)
+    heading_style = THEME_TOKENS["heading"]
     table = Table(
-        title="[bold cyan]⚑ Available Challenges[/bold cyan]",
-        border_style="bright_black",
-        header_style="bold cyan",
+        title=f"[{heading_style}]{glyphs.flag} {t('table.available_challenges')}[/{heading_style}]",
+        border_style=str(THEME_TOKENS["border_subtle"]),
+        header_style=str(THEME_TOKENS["table_header"]),
         show_lines=False,
         expand=False,
     )
-    table.add_column("#", style="dim cyan", width=5, justify="right")
-    table.add_column("Name", style="bold white", width=28, no_wrap=True)
-    table.add_column("Category", style="magenta", width=14)
-    table.add_column("Pts", style="yellow", width=6, justify="right")
-    table.add_column("Status", style="white", width=14)
+    table.add_column(t("table.col.id_hash"), style=str(THEME_TOKENS["muted"]), width=5, justify="right")
+    table.add_column(t("table.col.name"), style=str(THEME_TOKENS["primary"]), width=28, no_wrap=True)
+    table.add_column(t("table.col.category"), style=str(THEME_TOKENS["accent_secondary"]), width=14)
+    table.add_column(t("table.col.points"), style=str(THEME_TOKENS["points"]), width=6, justify="right")
+    table.add_column(t("table.col.status"), width=15)
     if show_files:
-        table.add_column("Files", style="bright_black", width=6, justify="center")
+        table.add_column(t("table.col.files"), style=str(THEME_TOKENS["muted"]), width=6, justify="center")
 
     for ch in challenges:
         ch_id = ui_renderer._safe_markup_text(ch.get("id", "?"))
         name = ui_renderer._safe_markup_text(ch.get("name", "Unknown"))
-        category = ui_renderer._safe_markup_text(ch.get("category") or "—")
+        category = ui_renderer._safe_markup_text(ch.get("category") or glyphs.dash)
         points = ui_renderer._safe_markup_text(ch.get("value", 0) if ch.get("value") is not None else 0)
         if ch.get("solved_by_me") is True:
-            status = "[bold green]✔ Siz Çözdünüz[/bold green]"
+            st_style = THEME_TOKENS["success"]
+            status = f"[{st_style}]{glyphs.solved} {t('table.status.solved_by_me')}[/{st_style}]"
         elif ch.get("solved_by_team") is True:
-            status = "[bold blue]✔ Takım Çözdü[/bold blue]"
+            st_style = THEME_TOKENS["team"]
+            status = f"[{st_style}]{glyphs.team_solved} {t('table.status.solved_by_team')}[/{st_style}]"
         else:
-            status = "[red]○ Çözülmedi[/red]"
+            st_style = THEME_TOKENS["error"]
+            status = f"[{st_style}]{glyphs.unsolved} {t('table.status.unsolved')}[/{st_style}]"
         if show_files:
             files_list = ch.get("files") or []
-            table.add_row(ch_id, name, category, points, status, str(len(files_list)) if files_list else "—")
+            table.add_row(ch_id, name, category, points, status, str(len(files_list)) if files_list else glyphs.dash)
         else:
             table.add_row(ch_id, name, category, points, status)
     target_console.print(table)
@@ -60,25 +67,39 @@ def _reference_grouped_table(challenges: list, target_console: Console) -> str:
 
     from rich.panel import Panel
 
+    glyphs = glyphs_for_console(target_console)
     groups: dict = defaultdict(list)
     for ch in challenges:
         groups[ch.get("category", "Uncategorized")].append(ch)
-    colours = ["cyan", "magenta", "yellow", "green", "blue", "bright_cyan", "bright_magenta", "bright_yellow"]
+    colours = category_palette()
     total = len(challenges)
     total_solved = sum(1 for c in challenges if c.get("solved_by_me") is True)
     total_team_solved = sum(
         1 for c in challenges if c.get("solved_by_me") is not True and c.get("solved_by_team") is True
     )
-    team_part = f" · [bold blue]{total_team_solved}[/bold blue] team" if total_team_solved else ""
+    team_style = THEME_TOKENS["team"]
+    team_part = (
+        t("table.summary_team_part", team_solved=f"[{team_style}]{total_team_solved}[/{team_style}]")
+        if total_team_solved
+        else ""
+    )
+    heading_style = THEME_TOKENS["heading"]
+    accent2_style = THEME_TOKENS["subheading"]
+    success_style = THEME_TOKENS["success"]
+    primary_style = THEME_TOKENS["primary"]
     target_console.print()
     target_console.print(
         Panel(
-            f"[bold white]{total}[/bold white] challenges across "
-            f"[bold cyan]{len(groups)}[/bold cyan] categories  ·  "
-            f"[bold green]{total_solved}[/bold green] solved{team_part}  "
-            f"[dim]({total - total_solved} remaining)[/dim]",
-            title="[bold cyan]⚑  CTF Challenges[/bold cyan]",
-            border_style="cyan",
+            t(
+                "table.summary_grouped",
+                total=f"[{primary_style}]{total}[/{primary_style}]",
+                categories=f"[{accent2_style}]{len(groups)}[/{accent2_style}]",
+                solved=f"[{success_style}]{total_solved}[/{success_style}]",
+                team_part=team_part,
+                remaining=total - total_solved,
+            ),
+            title=f"[{heading_style}]{glyphs.flag}  {t('table.ctf_challenges')}[/{heading_style}]",
+            border_style=str(THEME_TOKENS["border"]),
             expand=False,
         )
     )
@@ -89,40 +110,34 @@ def _reference_grouped_table(challenges: list, target_console: Console) -> str:
         cat_pts = sum((c.get("value") or 0) for c in chs)
         solved_pts = sum((c.get("value") or 0) for c in chs if c.get("solved_by_me") is True)
         cat_label = ui_renderer._safe_markup_text(str(category).upper())
+        cat_meta = t("table.category_header_meta", solved=cat_solved, total=len(chs), earned=solved_pts, points=cat_pts)
         table = Table(
-            title=(
-                f"[bold {colour}]{cat_label}[/bold {colour}]  "
-                f"[dim]{cat_solved}/{len(chs)} solved · "
-                f"{solved_pts}/{cat_pts} pts[/dim]"
-            ),
-            border_style="bright_black",
+            title=f"[bold {colour}]{cat_label}[/bold {colour}]  [dim]{cat_meta}[/dim]",
+            border_style=str(THEME_TOKENS["border_subtle"]),
             header_style=f"bold {colour}",
             show_lines=False,
             expand=False,
             min_width=60,
         )
-        table.add_column("ID", style="dim", width=5, justify="right")
-        table.add_column("Name", style="bold white", width=30, no_wrap=True)
-        table.add_column("Pts", style="yellow", width=6, justify="right")
-        table.add_column("Status", width=14)
-        table.add_column("Files", style="bright_black", width=5, justify="center")
+        table.add_column(t("table.col.id"), style=str(THEME_TOKENS["muted"]), width=5, justify="right")
+        table.add_column(t("table.col.name"), style=str(THEME_TOKENS["primary"]), width=30, no_wrap=True)
+        table.add_column(t("table.col.points"), style=str(THEME_TOKENS["points"]), width=6, justify="right")
+        table.add_column(t("table.col.status"), width=15)
+        table.add_column(t("table.col.files"), style=str(THEME_TOKENS["muted"]), width=5, justify="center")
         for ch in sorted(chs, key=lambda x: x.get("value") or 0):
             fl = ch.get("files") or []
-            st = (
-                "[bold green]✔ Siz Çözdünüz[/bold green]"
-                if ch.get("solved_by_me") is True
-                else (
-                    "[bold blue]✔ Takım Çözdü[/bold blue]"
-                    if ch.get("solved_by_team") is True
-                    else "[red]○ Çözülmedi[/red]"
-                )
-            )
+            if ch.get("solved_by_me") is True:
+                st = f"[{THEME_TOKENS['success']}]{glyphs.solved} {t('table.status.solved_by_me')}[/{THEME_TOKENS['success']}]"
+            elif ch.get("solved_by_team") is True:
+                st = f"[{THEME_TOKENS['team']}]{glyphs.team_solved} {t('table.status.solved_by_team')}[/{THEME_TOKENS['team']}]"
+            else:
+                st = f"[{THEME_TOKENS['error']}]{glyphs.unsolved} {t('table.status.unsolved')}[/{THEME_TOKENS['error']}]"
             table.add_row(
                 ui_renderer._safe_markup_text(ch.get("id", "?")),
                 ui_renderer._safe_markup_text(ch.get("name", "Unknown")),
                 ui_renderer._safe_markup_text(ch.get("value", 0) if ch.get("value") is not None else 0),
                 st,
-                str(len(fl)) if fl else "—",
+                str(len(fl)) if fl else glyphs.dash,
             )
         target_console.print(table)
         target_console.print()
@@ -130,14 +145,16 @@ def _reference_grouped_table(challenges: list, target_console: Console) -> str:
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("lang", ["en", "tr"])
 @pytest.mark.parametrize("width", [60, 80, 120])
 @pytest.mark.parametrize("color_system", [None, "truecolor"])
 def test_fast_challenge_tables_match_rich_byte_for_byte(
     monkeypatch: pytest.MonkeyPatch,
+    lang: str,
     width: int,
     color_system: str | None,
 ) -> None:
-    """Fast Segment table renderers produce byte-identical output to rich.table.Table."""
+    """Fast Segment table renderers produce byte-identical output to rich.table.Table in EN and TR."""
     monkeypatch.setenv("COLUMNS", str(width))
     sample_rows = [
         {
@@ -182,45 +199,46 @@ def test_fast_challenge_tables_match_rich_byte_for_byte(
 
     orig_console = ui_renderer.console
     try:
-        for dataset in (sample_rows, edge_wrapping):
-            for show_files in (True, False):
-                ref_con = Console(
+        with language_context(lang):
+            for dataset in (sample_rows, edge_wrapping):
+                for show_files in (True, False):
+                    ref_con = Console(
+                        file=io.StringIO(),
+                        width=width,
+                        highlight=False,
+                        color_system=color_system,  # type: ignore[arg-type]
+                        force_terminal=(color_system is not None),
+                    )
+                    fast_buf = io.StringIO()
+                    ui_renderer.console = Console(
+                        file=fast_buf,
+                        width=width,
+                        highlight=False,
+                        color_system=color_system,  # type: ignore[arg-type]
+                        force_terminal=(color_system is not None),
+                    )
+                    ref_out = _reference_flat_table(dataset, show_files, ref_con)
+                    ui_renderer.render_challenges_table(dataset, show_files=show_files)
+                    assert fast_buf.getvalue() == ref_out
+
+                ref_grp = Console(
                     file=io.StringIO(),
                     width=width,
                     highlight=False,
                     color_system=color_system,  # type: ignore[arg-type]
                     force_terminal=(color_system is not None),
                 )
-                fast_buf = io.StringIO()
+                fast_grp_buf = io.StringIO()
                 ui_renderer.console = Console(
-                    file=fast_buf,
+                    file=fast_grp_buf,
                     width=width,
                     highlight=False,
                     color_system=color_system,  # type: ignore[arg-type]
                     force_terminal=(color_system is not None),
                 )
-                ref_out = _reference_flat_table(dataset, show_files, ref_con)
-                ui_renderer.render_challenges_table(dataset, show_files=show_files)
-                assert fast_buf.getvalue() == ref_out
-
-            ref_grp = Console(
-                file=io.StringIO(),
-                width=width,
-                highlight=False,
-                color_system=color_system,  # type: ignore[arg-type]
-                force_terminal=(color_system is not None),
-            )
-            fast_grp_buf = io.StringIO()
-            ui_renderer.console = Console(
-                file=fast_grp_buf,
-                width=width,
-                highlight=False,
-                color_system=color_system,  # type: ignore[arg-type]
-                force_terminal=(color_system is not None),
-            )
-            ref_grp_out = _reference_grouped_table(dataset, ref_grp)
-            ui_renderer.render_challenges_by_category(dataset)
-            assert fast_grp_buf.getvalue() == ref_grp_out
+                ref_grp_out = _reference_grouped_table(dataset, ref_grp)
+                ui_renderer.render_challenges_by_category(dataset)
+                assert fast_grp_buf.getvalue() == ref_grp_out
     finally:
         ui_renderer.console = orig_console
 
