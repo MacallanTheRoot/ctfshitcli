@@ -39,3 +39,37 @@ def cmd_export_writeups(out):
     else:
         render_error("Export Failed", result.error or "Writeup export failed.")
     sys.exit(1)
+
+
+@cmd_export_group.command("workspace")
+@click.option("--output", "-o", "output_path", required=True, type=click.Path(path_type=Path), help="Destination .tar.gz bundle path.")
+@click.option("--dry-run", is_flag=True, help="Preview included files without writing a bundle.")
+@click.option("--overwrite", is_flag=True, help="Allow overwriting an existing output bundle.")
+@click.option("--json", "json_output", is_flag=True, help="Emit structured JSON output without ANSI formatting.")
+def cmd_export_workspace(
+    output_path: Path,
+    dry_run: bool = False,
+    overwrite: bool = False,
+    json_output: bool = False,
+) -> None:
+    """Export non-secret workspace metadata and documentation to a .tar.gz bundle."""
+    from ctfshitcli.i18n import t
+    from ctfshitcli.output_json import emit_json_document, serialize_export_result
+    from ctfshitcli.services.portability import export_workspace_bundle
+
+    root = find_workspace_root() or Path.cwd()
+    result = export_workspace_bundle(root, output_path, dry_run=dry_run, overwrite=overwrite)
+    if json_output:
+        emit_json_document(serialize_export_result(result))
+    elif result.errors:
+        for err in result.errors:
+            render_error(t("portability.export_error_title"), err)
+    else:
+        key = "portability.export_dry_run_ok" if result.dry_run else "portability.export_ok"
+        render_info(
+            t("portability.export_title"),
+            t(key, count=len(result.files_included), bytes=result.total_bytes, path=str(result.bundle_path)),
+        )
+        console.print()
+    if result.errors:
+        sys.exit(1)

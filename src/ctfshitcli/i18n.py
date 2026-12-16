@@ -277,6 +277,14 @@ _EN: Dict[str, str] = {
     "stats.limitations_title": "Data Limitations",
     "stats.warning_title": "Statistics Warning",
     "stats.error_title": "Statistics Error",
+    "portability.export_title": "Workspace Export",
+    "portability.export_ok": "Exported {count} file(s) ({bytes} bytes) to {path}.",
+    "portability.export_dry_run_ok": "Dry run: {count} file(s) ({bytes} bytes) would be exported to {path}.",
+    "portability.export_error_title": "Export Error",
+    "portability.import_title": "Workspace Import",
+    "portability.import_ok": "Imported {count} file(s) into {dest}.",
+    "portability.import_dry_run_ok": "Dry run: {count} file(s) validated for import into {dest}.",
+    "portability.import_error_title": "Import Error",
 }
 
 
@@ -536,6 +544,14 @@ _TR: Dict[str, str] = {
     "stats.limitations_title": "Veri Kısıtları",
     "stats.warning_title": "İstatistik Uyarısı",
     "stats.error_title": "İstatistik Hatası",
+    "portability.export_title": "Çalışma Alanı Dışa Aktarımı",
+    "portability.export_ok": "{count} dosya ({bytes} bayt) {path} konumuna dışa aktarıldı.",
+    "portability.export_dry_run_ok": "Deneme çalıştırması: {count} dosya ({bytes} bayt) {path} konumuna aktarılacak.",
+    "portability.export_error_title": "Dışa Aktarım Hatası",
+    "portability.import_title": "Çalışma Alanı İçe Aktarımı",
+    "portability.import_ok": "{count} dosya {dest} konumuna içe aktarıldı.",
+    "portability.import_dry_run_ok": "Deneme çalıştırması: {count} dosya {dest} konumu için doğrulandı.",
+    "portability.import_error_title": "İçe Aktarım Hatası",
 }
 
 

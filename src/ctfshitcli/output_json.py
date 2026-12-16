@@ -15,6 +15,8 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 from ctfshitcli.models import (
     DoctorReport,
     OfflineChallengeListResult,
+    WorkspaceExportResult,
+    WorkspaceImportResult,
     WorkspaceStatsReport,
     WorkspaceStatusReport,
 )
@@ -29,6 +31,8 @@ __all__ = [
     "emit_json_document",
     "render_json_document",
     "serialize_doctor_report",
+    "serialize_export_result",
+    "serialize_import_result",
     "serialize_offline_list_report",
     "serialize_stats_report",
     "serialize_status_report",
@@ -379,6 +383,64 @@ def serialize_stats_report(report: WorkspaceStatsReport) -> Dict[str, Any]:
         },
         "warnings": [_safe_str(w) for w in report.warnings],
         "errors": [_safe_str(e) for e in report.errors],
+    }
+
+
+def serialize_export_result(result: WorkspaceExportResult) -> Dict[str, Any]:
+    """Serialize a WorkspaceExportResult into the allowlisted schema_version=1.0 JSON envelope."""
+    overall_status = "error" if result.errors else ("warning" if result.warnings else "ok")
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "command": "export workspace",
+        "status": overall_status,
+        "data": {
+            "format_version": _safe_str(result.format_version),
+            "bundle_path": _safe_str(result.bundle_path),
+            "workspace_root": _safe_str(result.workspace_root),
+            "dry_run": bool(result.dry_run),
+            "total_bytes": int(result.total_bytes),
+            "skipped_entries": int(result.skipped_entries),
+            "files_included": [
+                {
+                    "arcname": _safe_str(entry.arcname),
+                    "size_bytes": int(entry.size_bytes),
+                    "sha256": _safe_str(entry.sha256),
+                    "kind": _safe_str(entry.kind),
+                }
+                for entry in result.files_included
+            ],
+        },
+        "warnings": [_safe_str(w) for w in result.warnings],
+        "errors": [_safe_str(e) for e in result.errors],
+    }
+
+
+def serialize_import_result(result: WorkspaceImportResult) -> Dict[str, Any]:
+    """Serialize a WorkspaceImportResult into the allowlisted schema_version=1.0 JSON envelope."""
+    overall_status = "error" if result.errors else ("warning" if result.warnings else "ok")
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "command": "import workspace",
+        "status": overall_status,
+        "data": {
+            "format_version": _safe_str(result.format_version),
+            "bundle_path": _safe_str(result.bundle_path),
+            "destination_root": _safe_str(result.destination_root),
+            "dry_run": bool(result.dry_run),
+            "files_written": int(result.files_written),
+            "conflicts": [_safe_str(c) for c in result.conflicts],
+            "files_planned": [
+                {
+                    "arcname": _safe_str(entry.arcname),
+                    "size_bytes": int(entry.size_bytes),
+                    "sha256": _safe_str(entry.sha256),
+                    "kind": _safe_str(entry.kind),
+                }
+                for entry in result.files_planned
+            ],
+        },
+        "warnings": [_safe_str(w) for w in result.warnings],
+        "errors": [_safe_str(e) for e in result.errors],
     }
 
 

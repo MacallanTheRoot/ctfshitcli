@@ -612,3 +612,66 @@ class WorkspaceStatsReport:
     limitations: Tuple[str, ...] = ()
     warnings: Tuple[str, ...] = ()
     errors: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class PortabilityLimits:
+    """Finite resource boundaries for workspace export/import bundles (`T7.6`)."""
+
+    max_files: int = 500
+    max_file_bytes: int = 2 * 1024 * 1024
+    max_total_bytes: int = 20 * 1024 * 1024
+    max_archive_bytes: int = 25 * 1024 * 1024
+    max_path_len: int = 240
+
+    def __post_init__(self) -> None:
+        for name in (
+            "max_files",
+            "max_file_bytes",
+            "max_total_bytes",
+            "max_archive_bytes",
+            "max_path_len",
+        ):
+            val = getattr(self, name)
+            if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+                raise ValueError(f"{name} must be a positive integer, got {val!r}")
+
+
+@dataclass(frozen=True)
+class BundleFileEntry:
+    """Manifest entry for a single allowlisted file in a workspace bundle."""
+
+    arcname: str
+    size_bytes: int
+    sha256: str
+    kind: str  # "config" | "challenge_meta" | "documentation"
+
+
+@dataclass(frozen=True)
+class WorkspaceExportResult:
+    """Result of exporting a local workspace using positive inclusion."""
+
+    bundle_path: Path
+    workspace_root: Path
+    format_version: str
+    dry_run: bool
+    files_included: Tuple[BundleFileEntry, ...] = ()
+    total_bytes: int = 0
+    skipped_entries: int = 0
+    warnings: Tuple[str, ...] = ()
+    errors: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class WorkspaceImportResult:
+    """Result of validating or importing a local workspace bundle."""
+
+    bundle_path: Path
+    destination_root: Path
+    format_version: str
+    dry_run: bool
+    files_planned: Tuple[BundleFileEntry, ...] = ()
+    files_written: int = 0
+    conflicts: Tuple[str, ...] = ()
+    warnings: Tuple[str, ...] = ()
+    errors: Tuple[str, ...] = ()
