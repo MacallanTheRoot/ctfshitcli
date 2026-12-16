@@ -545,3 +545,70 @@ class ProfileOperationResult:
     workspace_path: Path
     active_profile: Optional[str]
     warnings: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class CategoryStatsRow:
+    """Per-category completion and point summary for local workspace statistics."""
+
+    category: str
+    total: Optional[int]
+    completed: Optional[int]
+    remaining: Optional[int]
+    completion_pct: Optional[float]
+    earned_points: Optional[int] = None
+    total_points: Optional[int] = None
+    local_dirs_total: int = 0
+    local_dirs_solved: int = 0
+    source: str = "unavailable"
+
+
+@dataclass(frozen=True)
+class ActivitySummary:
+    """Read-only summary of local submission history timestamps and counts."""
+
+    available: bool
+    total_attempts: int = 0
+    accepted_attempts: int = 0
+    last_activity_at: Optional[str] = None
+    earliest_activity_at: Optional[str] = None
+    challenges_with_history: int = 0
+    missing_timestamp_count: int = 0
+
+
+@dataclass(frozen=True)
+class WorkspaceStatsReport:
+    """Read-only local workspace and team statistics report (`T7.5`)."""
+
+    generated_at: str
+    workspace_root: Optional[Path]
+    workspace_available: bool
+    event_name: Optional[str]
+    event_origin: Optional[str]
+    data_source: str  # "cache" | "local" | "cache_and_local" | "unavailable"
+    cache_status: str
+    cache_available: bool
+    cache_is_stale: Optional[bool]
+    cache_is_legacy: Optional[bool]
+    cache_last_sync_at: Optional[str]
+    team_state: Optional[str]
+    individual_attribution_available: bool
+    total_challenges: Optional[int]
+    completed_challenges: Optional[int]
+    remaining_challenges: Optional[int]
+    completion_pct: Optional[float]
+    earned_points: Optional[int]
+    total_points: Optional[int]
+    points_pct: Optional[float]
+    points_incomplete: bool
+    local_challenges_total: Optional[int]
+    local_challenges_solved: Optional[int]
+    workspace_coverage_pct: Optional[float]
+    duplicate_records_count: int = 0
+    missing_category_count: int = 0
+    partial_records_count: int = 0
+    categories: Tuple[CategoryStatsRow, ...] = ()
+    activity: ActivitySummary = ActivitySummary(available=False)
+    limitations: Tuple[str, ...] = ()
+    warnings: Tuple[str, ...] = ()
+    errors: Tuple[str, ...] = ()

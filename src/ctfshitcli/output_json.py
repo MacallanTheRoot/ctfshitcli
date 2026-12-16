@@ -12,7 +12,12 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
-from ctfshitcli.models import DoctorReport, OfflineChallengeListResult, WorkspaceStatusReport
+from ctfshitcli.models import (
+    DoctorReport,
+    OfflineChallengeListResult,
+    WorkspaceStatsReport,
+    WorkspaceStatusReport,
+)
 from ctfshitcli.security import redact_text, sanitize_url
 
 SCHEMA_VERSION = "1.0"
@@ -25,6 +30,7 @@ __all__ = [
     "render_json_document",
     "serialize_doctor_report",
     "serialize_offline_list_report",
+    "serialize_stats_report",
     "serialize_status_report",
     "utf8_safe_display",
 ]
@@ -298,6 +304,81 @@ def serialize_offline_list_report(
         },
         "warnings": warnings_list,
         "errors": errors_list,
+    }
+
+
+def serialize_stats_report(report: WorkspaceStatsReport) -> Dict[str, Any]:
+    """Serialize a WorkspaceStatsReport into the allowlisted schema_version=1.0 JSON envelope."""
+    overall_status = "error" if report.errors else ("warning" if report.warnings else "ok")
+    categories_out: List[Dict[str, Any]] = [
+        {
+            "category": _safe_str(redact_text(row.category)),
+            "total": row.total,
+            "completed": row.completed,
+            "remaining": row.remaining,
+            "completion_pct": row.completion_pct,
+            "earned_points": row.earned_points,
+            "total_points": row.total_points,
+            "local_dirs_total": int(row.local_dirs_total),
+            "local_dirs_solved": int(row.local_dirs_solved),
+            "source": _safe_str(row.source),
+        }
+        for row in report.categories
+    ]
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "command": "stats",
+        "status": overall_status,
+        "data": {
+            "generated_at": _safe_str(report.generated_at),
+            "workspace_root": _safe_str(report.workspace_root) if report.workspace_root is not None else None,
+            "workspace_available": bool(report.workspace_available),
+            "event_name": _opt_redacted(report.event_name),
+            "event_origin": _opt_sanitized_url(report.event_origin),
+            "data_source": _safe_str(report.data_source),
+            "cache": {
+                "status": _safe_str(report.cache_status),
+                "available": bool(report.cache_available),
+                "is_stale": report.cache_is_stale,
+                "is_legacy": report.cache_is_legacy,
+                "last_sync_at": _opt_redacted(report.cache_last_sync_at),
+                "team_state": _opt_redacted(report.team_state),
+            },
+            "attribution": {
+                "individual_attribution_available": bool(report.individual_attribution_available),
+            },
+            "summary": {
+                "total_challenges": report.total_challenges,
+                "completed_challenges": report.completed_challenges,
+                "remaining_challenges": report.remaining_challenges,
+                "completion_pct": report.completion_pct,
+                "earned_points": report.earned_points,
+                "total_points": report.total_points,
+                "points_pct": report.points_pct,
+                "points_incomplete": bool(report.points_incomplete),
+                "local_challenges_total": report.local_challenges_total,
+                "local_challenges_solved": report.local_challenges_solved,
+                "workspace_coverage_pct": report.workspace_coverage_pct,
+            },
+            "data_quality": {
+                "duplicate_records_count": int(report.duplicate_records_count),
+                "missing_category_count": int(report.missing_category_count),
+                "partial_records_count": int(report.partial_records_count),
+            },
+            "activity": {
+                "available": bool(report.activity.available),
+                "total_attempts": int(report.activity.total_attempts),
+                "accepted_attempts": int(report.activity.accepted_attempts),
+                "last_activity_at": _opt_redacted(report.activity.last_activity_at),
+                "earliest_activity_at": _opt_redacted(report.activity.earliest_activity_at),
+                "challenges_with_history": int(report.activity.challenges_with_history),
+                "missing_timestamp_count": int(report.activity.missing_timestamp_count),
+            },
+            "categories": categories_out,
+            "limitations": [_safe_str(item) for item in report.limitations],
+        },
+        "warnings": [_safe_str(w) for w in report.warnings],
+        "errors": [_safe_str(e) for e in report.errors],
     }
 
 

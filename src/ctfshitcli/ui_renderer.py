@@ -1063,3 +1063,106 @@ def render_status_report(report: Any) -> None:
     for err in report.errors:
         render_error(t("status.error_title"), err)
     console.print()
+
+
+def render_stats_report(report: Any) -> None:
+    """Render a read-only ``WorkspaceStatsReport`` using Rich panels and tables."""
+    lines: List[str] = []
+    event_disp = _safe_markup_text(redact_text(report.event_name)) if report.event_name else t("stats.val.unavailable")
+    lines.append(f"[bold]{t('stats.label.event')}[/bold]  {event_disp}")
+    lines.append(f"[bold]{t('stats.label.source')}[/bold]  {_safe_markup_text(report.data_source)}")
+
+    if report.total_challenges is not None and report.completed_challenges is not None:
+        pct_str = f"{report.completion_pct:.2f}%" if report.completion_pct is not None else "-"
+        comp_str = f"{report.completed_challenges}/{report.total_challenges} ({pct_str})"
+    else:
+        comp_str = t("stats.val.unavailable")
+    lines.append(f"[bold]{t('stats.label.completion')}[/bold]  {comp_str}")
+
+    if report.total_points is not None and report.earned_points is not None:
+        pts_pct = f"{report.points_pct:.2f}%" if report.points_pct is not None else "-"
+        pts_str = f"{report.earned_points}/{report.total_points} ({pts_pct})"
+    else:
+        pts_str = t("stats.val.unavailable")
+    lines.append(f"[bold]{t('stats.label.points')}[/bold]  {pts_str}")
+
+    if report.workspace_coverage_pct is not None and report.local_challenges_total is not None:
+        cov_str = f"{report.local_challenges_total} ({report.workspace_coverage_pct:.2f}%)"
+    elif report.local_challenges_total is not None:
+        cov_str = str(report.local_challenges_total)
+    else:
+        cov_str = t("stats.val.unavailable")
+    lines.append(f"[bold]{t('stats.label.coverage')}[/bold]  {cov_str}")
+
+    if report.activity.available:
+        act_str = f"{report.activity.accepted_attempts}/{report.activity.total_attempts}"
+        if report.activity.last_activity_at:
+            act_str += f" ({_safe_markup_text(report.activity.last_activity_at)})"
+    else:
+        act_str = t("stats.val.no_activity")
+    lines.append(f"[bold]{t('stats.label.activity')}[/bold]  {act_str}")
+    lines.append(f"[bold]{t('stats.label.attribution')}[/bold]  {t('stats.val.team_only')}")
+
+    console.print()
+    console.print(
+        Panel(
+            "\n".join(lines),
+            title=f"[{THEME_TOKENS['heading']}]{t('stats.title')}[/{THEME_TOKENS['heading']}]",
+            border_style=str(THEME_TOKENS["border"]),
+            expand=False,
+            padding=(1, 2),
+        )
+    )
+
+    if report.categories:
+        from rich.table import Table
+
+        cat_table = Table(
+            title=f"[{THEME_TOKENS['subheading']}]{t('stats.table.categories')}[/{THEME_TOKENS['subheading']}]",
+            border_style=str(THEME_TOKENS["border_subtle"]),
+            header_style=str(THEME_TOKENS["table_header"]),
+            show_lines=False,
+            expand=False,
+        )
+        cat_table.add_column(t("stats.col.category"), style=str(THEME_TOKENS["accent_secondary"]), width=20)
+        cat_table.add_column(t("stats.col.completed"), style=str(THEME_TOKENS["success"]), width=10, justify="right")
+        cat_table.add_column(t("stats.col.remaining"), width=7, justify="right")
+        cat_table.add_column(t("stats.col.pct"), width=8, justify="right")
+        cat_table.add_column(t("stats.col.points"), style=str(THEME_TOKENS["points"]), width=12, justify="right")
+        cat_table.add_column(t("stats.col.local"), width=7, justify="right")
+        for row in report.categories:
+            done_str = f"{row.completed}/{row.total}" if row.total is not None and row.completed is not None else "-"
+            rem_str = str(row.remaining) if row.remaining is not None else "-"
+            pct_cell = f"{row.completion_pct:.2f}%" if row.completion_pct is not None else "-"
+            pts_cell = (
+                f"{row.earned_points}/{row.total_points}"
+                if row.earned_points is not None and row.total_points is not None
+                else "-"
+            )
+            local_cell = f"{row.local_dirs_solved}/{row.local_dirs_total}"
+            cat_table.add_row(
+                _safe_markup_text(redact_text(row.category)),
+                done_str,
+                rem_str,
+                pct_cell,
+                pts_cell,
+                local_cell,
+            )
+        console.print(cat_table)
+
+    if report.limitations:
+        lim_lines = "\n".join(f"- {_safe_markup_text(redact_text(item))}" for item in report.limitations)
+        console.print(
+            Panel(
+                lim_lines,
+                title=f"[{THEME_TOKENS['muted']}]{t('stats.limitations_title')}[/{THEME_TOKENS['muted']}]",
+                border_style=str(THEME_TOKENS["border_subtle"]),
+                expand=False,
+            )
+        )
+
+    for warn in report.warnings:
+        render_warning(t("stats.warning_title"), warn)
+    for err in report.errors:
+        render_error(t("stats.error_title"), err)
+    console.print()

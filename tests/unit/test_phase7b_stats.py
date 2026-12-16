@@ -1,0 +1,173 @@
+"""Unit tests for T7.5 local workspace and team statistics."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+from ctfshitcli.adapters import LocalWorkspaceAdapter
+from ctfshitcli.i18n import validate_catalogue_completeness
+from ctfshitcli.offline_cache import OfflineCache, canonical_event_origin
+from ctfshitcli.output_json import serialize_stats_report
+from ctfshitcli.services.stats import (
+    aggregate_challenge_records,
+    collect_workspace_stats,
+    compute_percentage,
+)
+from ctfshitcli.workspace_manager import WORKSPACE_CONFIG_FILENAME
+
+
+def _write_challenge_dir(
+    workspace: Path,
+    category: str,
+    slug: str,
+    *,
+    cid: int,
+    name: str,
+    solved: bool = False,
+    flag: str = "",
+) -> Path:
+    cdir = workspace / category / slug
+    cdir.mkdir(parents=True, exist_ok=True)
+    meta = {
+        "id": cid,
+        "name": name,
+        "category": category,
+        "solved": solved,
+    }
+    if flag:
+        meta["flag"] = flag
+    (cdir / ".challenge.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+    return cdir
+
+
+def test_compute_percentage_deterministic() -> None:
+    assert compute_percentage(None, 10) is None
+    assert compute_percentage(1, None) is None
+    assert compute_percentage(0, 0) == 0.0
+    assert compute_percentage(1, 3) == 33.33
+    assert compute_percentage(2, 3) == 66.67
+    assert compute_percentage(3, 3) == 100.0
+
+
+def test_empty_workspace_returns_unavailable_without_inventing_data(tmp_path: Path) -> None:
+    report = collect_workspace_stats(cwd=tmp_path)
+    assert report.data_source == "unavailable"
+    assert report.total_challenges is None
+    assert report.completed_challenges is None
+    assert report.individual_attribution_available is False
+    assert report.categories == ()
+    assert report.activity.available is False
+    assert validate_catalogue_completeness() == ()
+
+
+def test_stats_with_cache_local_unicode_duplicates_and_activity(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / WORKSPACE_CONFIG_FILENAME).write_text(
+        json.dumps({"event_name": "Kış CTF", "ctf_url": "https://ctf.example.org"}),
+        encoding="utf-8",
+    )
+
+    c1 = _write_challenge_dir(ws, "Kripto", "rsa-1", cid=1, name="RSA Giriş", solved=True, flag="CTF{secret_1}")
+    _write_challenge_dir(ws, "Web", "sqli-1", cid=2, name="SQLi", solved=False)
+
+    (c1 / "attempts.json").write_text(
+        json.dumps(
+            [
+                {"timestamp": "2026-12-16T10:00:00+00:00", "outcome": "incorrect", "flag": "CTF{wrong}"},
+                {"timestamp": "2026-12-16T10:05:00+00:00", "outcome": "correct", "flag": "CTF{secret_1}"},
+                {"timestamp": "", "outcome": "incorrect", "flag": "CTF{empty_ts}"},
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    with OfflineCache(ws) as cache:
+        cache.replace_snapshot(
+            [
+                {"id": 1, "name": "RSA Giriş", "category": "Kripto", "value": 100, "solved_by_me": True},
+                {"id": 2, "name": "SQLi", "category": "Web", "value": 200, "solved_by_me": False},
+                {"id": 3, "name": "NoCat", "category": "", "value": None, "solved_by_me": False},
+            ],
+            solved_team_ids={1, 3},
+            event_origin=canonical_event_origin("https://ctf.example.org"),
+            event_name="Kış CTF",
+        )
+
+    adapter = LocalWorkspaceAdapter()
+    report = adapter.get_stats(cwd=ws)
+
+    assert report.data_source == "cache_and_local"
+    assert report.event_name == "Kış CTF"
+    assert report.total_challenges == 3
+    assert report.completed_challenges == 2
+    assert report.remaining_challenges == 1
+    assert report.completion_pct == 66.67
+    assert report.earned_points == 100
+    assert report.total_points == 300
+    assert report.points_pct == 33.33
+    assert report.points_incomplete is False
+    assert report.missing_category_count == 1
+    assert report.partial_records_count == 0
+    assert report.local_challenges_total == 2
+    assert report.workspace_coverage_pct == 66.67
+    assert report.individual_attribution_available is False
+
+    assert report.activity.available is True
+    assert report.activity.total_attempts == 3
+    assert report.activity.accepted_attempts == 1
+    assert report.activity.missing_timestamp_count == 1
+    assert report.activity.earliest_activity_at == "2026-12-16T10:00:00+00:00"
+    assert report.activity.last_activity_at == "2026-12-16T10:05:00+00:00"
+
+    cat_names = [row.category for row in report.categories]
+    assert cat_names == ["Kripto", "Uncategorized", "Web"]
+
+    payload = serialize_stats_report(report)
+    assert payload["schema_version"] == "1.0"
+    assert payload["command"] == "stats"
+    dumped = json.dumps(payload, ensure_ascii=False)
+    assert "CTF{secret_1}" not in dumped
+    assert "CTF{wrong}" not in dumped
+
+
+def test_stats_local_only_and_readonly_0o555_safe(tmp_path: Path) -> None:
+    ws = tmp_path / "ro-ws"
+    ws.mkdir()
+    (ws / WORKSPACE_CONFIG_FILENAME).write_text(json.dumps({"event_name": "RO CTF"}), encoding="utf-8")
+    _write_challenge_dir(ws, "Misc", "hello", cid=10, name="Hello", solved=True)
+    os.chmod(ws, 0o555)
+    try:
+        report = collect_workspace_stats(cwd=ws)
+        assert report.data_source == "local"
+        assert report.total_challenges == 1
+        assert report.completed_challenges == 1
+        assert report.earned_points is None
+        assert report.total_points is None
+        assert sorted(p.name for p in ws.iterdir()) == [WORKSPACE_CONFIG_FILENAME, "Misc"]
+    finally:
+        os.chmod(ws, 0o755)
+
+
+def test_aggregate_challenge_records_duplicates_and_incomplete_fields() -> None:
+    cat_map, dupes, missing_cat, partial, pts_inc = aggregate_challenge_records(
+        [
+            {"id": 1, "category": "Web", "value": 100, "solved_by_me": False, "solved_by_team": True},
+            {"id": 1, "category": "Web", "value": 100, "solved_by_me": False, "solved_by_team": True},
+            {"id": 2, "category": "", "value": None, "solved_by_me": True, "solved_by_team": False},
+        ]
+    )
+    assert dupes == 1
+    assert missing_cat == 1
+    assert partial == 1
+    assert pts_inc is True
+    assert cat_map["Web"] == {"total": 2, "solved": 2, "earned": 200, "points": 200}
+    assert cat_map["Uncategorized"] == {"total": 1, "solved": 1, "earned": 0, "points": 0}
+
+
+def test_stats_missing_profile_returns_error() -> None:
+    report = collect_workspace_stats(profile="nonexistent-profile-xyz")
+    assert report.data_source == "unavailable"
+    assert any("Profile not found" in err for err in report.errors)

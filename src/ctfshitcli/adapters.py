@@ -17,6 +17,7 @@ if TYPE_CHECKING:
         DoctorReport,
         OfflineChallengeListResult,
         ProfileListResult,
+        WorkspaceStatsReport,
         WorkspaceStatusReport,
     )
     from ctfshitcli.services.dayi_interop import DayiReportSummary
@@ -131,6 +132,16 @@ class LocalWorkspaceReaderPort(Protocol):
         """Read and validate a local DayiStegoSolver ``report-v1.json`` summary."""
         ...
 
+    def get_stats(
+        self,
+        *,
+        cwd: Optional[Path] = None,
+        env_path: Optional[Path] = None,
+        profile: Optional[str] = None,
+    ) -> WorkspaceStatsReport:
+        """Collect read-only local workspace and team statistics."""
+        ...
+
 
 class LocalWorkspaceAdapter:
     """Concrete read-only local workspace adapter backed by existing services."""
@@ -183,6 +194,17 @@ class LocalWorkspaceAdapter:
         from ctfshitcli.services.dayi_interop import load_dayi_report_summary
 
         return load_dayi_report_summary(report_path)
+
+    def get_stats(
+        self,
+        *,
+        cwd: Optional[Path] = None,
+        env_path: Optional[Path] = None,
+        profile: Optional[str] = None,
+    ) -> WorkspaceStatsReport:
+        from ctfshitcli.services.stats import collect_workspace_stats
+
+        return collect_workspace_stats(cwd=cwd, env_path=env_path, profile=profile)
 
 
 CTFD_PLATFORM_CAPABILITIES = PlatformCapabilities(
