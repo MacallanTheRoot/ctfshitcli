@@ -379,6 +379,32 @@ class OfflineCache:
             if self.read_only:
                 uri = f"{self.db_path.resolve().as_uri()}?mode=ro"
                 conn = sqlite3.connect(uri, uri=True, isolation_level=None)
+                conn.row_factory = sqlite3.Row
+                conn.execute(f"PRAGMA busy_timeout = {self.limits.busy_timeout_ms};")
+                try:
+                    conn.execute("PRAGMA query_only = ON;")
+                    self._validate_existing_schema(conn)
+                except sqlite3.OperationalError as ro_exc:
+                    ro_msg = str(ro_exc).lower()
+                    if "readonly" not in ro_msg and "unable to open" not in ro_msg:
+                        raise
+                    try:
+                        conn.close()
+                    except sqlite3.Error:
+                        pass
+                    conn = None
+                    wal_path = Path(f"{self.db_path}-wal")
+                    if os.path.lexists(wal_path) and os.lstat(wal_path).st_size > 0:
+                        raise CacheLockedError(
+                            "Offline cache has uncheckpointed WAL data in a read-only directory "
+                            "and cannot be safely opened without write permission."
+                        ) from ro_exc
+                    immutable_uri = f"{self.db_path.resolve().as_uri()}?mode=ro&immutable=1"
+                    conn = sqlite3.connect(immutable_uri, uri=True, isolation_level=None)
+                    conn.row_factory = sqlite3.Row
+                    conn.execute(f"PRAGMA busy_timeout = {self.limits.busy_timeout_ms};")
+                    conn.execute("PRAGMA query_only = ON;")
+                    self._validate_existing_schema(conn)
             else:
                 if not existed_before:
                     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
@@ -404,13 +430,8 @@ class OfflineCache:
                     except OSError:
                         pass
 
-            conn.row_factory = sqlite3.Row
-            conn.execute(f"PRAGMA busy_timeout = {self.limits.busy_timeout_ms};")
-
-            if self.read_only:
-                conn.execute("PRAGMA query_only = ON;")
-                self._validate_existing_schema(conn)
-            else:
+                conn.row_factory = sqlite3.Row
+                conn.execute(f"PRAGMA busy_timeout = {self.limits.busy_timeout_ms};")
                 conn.execute("PRAGMA journal_mode=WAL;")
                 if existed_before:
                     self._validate_existing_schema(conn)

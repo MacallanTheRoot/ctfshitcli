@@ -88,6 +88,23 @@ def _print_banner() -> None:
 # ── CLI Group ─────────────────────────────────────────────────────────────────
 
 
+def _root_value_taking_options(root_ctx: click.Context) -> dict[str, int]:
+    """Return mapping of root option flags -> nargs for non-flag Click options."""
+    fallback = {"--env": 1, "-e": 1, "--log-level": 1, "-l": 1, "--lang": 1}
+    cmd = getattr(root_ctx, "command", None)
+    params = getattr(cmd, "params", None)
+    if not params:
+        return fallback
+    mapping: dict[str, int] = {}
+    for param in params:
+        if isinstance(param, click.Option) and not param.is_flag:
+            nargs = max(1, int(getattr(param, "nargs", 1) or 1))
+            for opt in (*param.opts, *param.secondary_opts):
+                if opt:
+                    mapping[opt] = nargs
+    return mapping or fallback
+
+
 def _resolve_help_language(ctx: click.Context) -> str:
     """Resolve --lang / CTF_LANG even when eager --help runs before the root callback."""
     cur: Optional[click.Context] = ctx
@@ -101,23 +118,49 @@ def _resolve_help_language(ctx: click.Context) -> str:
     root_ctx = ctx.find_root()
     raw_args = (root_ctx.obj or {}).get("_raw_root_args")
     args_seq = tuple(raw_args) if raw_args is not None else tuple(sys.argv[1:])
+    value_opts = _root_value_taking_options(root_ctx)
+    long_value_opts = tuple(opt for opt in value_opts if opt.startswith("--"))
 
     last_lang: Optional[str] = None
     idx = 0
     while idx < len(args_seq):
         arg = args_seq[idx]
-        if arg == "--":
+        if arg == "--" or not arg.startswith("-") or arg == "-":
             break
-        if arg == "--lang" and idx + 1 < len(args_seq):
-            norm = normalize_language(args_seq[idx + 1])
-            if norm is not None:
-                last_lang = norm
-            idx += 2
+        if arg == "--lang":
+            if idx + 1 < len(args_seq):
+                norm = normalize_language(args_seq[idx + 1])
+                if norm is not None:
+                    last_lang = norm
+                idx += 2
+            else:
+                idx += 1
             continue
         if arg.startswith("--lang="):
             norm = normalize_language(arg.split("=", 1)[1])
             if norm is not None:
                 last_lang = norm
+            idx += 1
+            continue
+        if arg in value_opts:
+            idx += 1 + value_opts[arg]
+            continue
+        if any(arg.startswith(opt + "=") for opt in long_value_opts):
+            idx += 1
+            continue
+        if not arg.startswith("--") and len(arg) > 2:
+            consumed_next = False
+            for pos, ch in enumerate(arg[1:], start=1):
+                short_opt = f"-{ch}"
+                if short_opt in value_opts:
+                    # Remaining characters in the cluster are the attached value;
+                    # only consume subsequent argv tokens if this option ends the cluster.
+                    if pos == len(arg) - 1:
+                        idx += 1 + value_opts[short_opt]
+                        consumed_next = True
+                    break
+            if consumed_next:
+                continue
         idx += 1
 
     if last_lang is not None:
