@@ -224,3 +224,27 @@ def test_import_rollback_on_interruption_cleans_temp_files(
     res = import_workspace_bundle(bundle, dest)
     assert any("rolled back" in e for e in res.errors)
     assert list(dest.iterdir()) == []
+
+
+def test_import_rejects_symlink_traversal_and_undeclared_members(tmp_path: Path) -> None:
+    sym_tar = tmp_path / "sym.tar.gz"
+    with tarfile.open(sym_tar, "w:gz") as tf:
+        info = tarfile.TarInfo(name="workspace/link")
+        info.type = tarfile.SYMTYPE
+        info.linkname = "/etc/passwd"
+        tf.addfile(info)
+    assert any("Unsupported or unsafe" in e for e in import_workspace_bundle(sym_tar, tmp_path / "s1").errors)
+
+    trav_tar = tmp_path / "trav.tar.gz"
+    _build_tar(trav_tar, {"../escape.txt": b"evil"})
+    assert any("traversal" in e for e in import_workspace_bundle(trav_tar, tmp_path / "s2").errors)
+
+    extra_tar = tmp_path / "extra.tar.gz"
+    _build_tar(
+        extra_tar,
+        {
+            "manifest.json": json.dumps({"format_version": PORTABILITY_FORMAT_VERSION, "files": []}).encode("utf-8"),
+            "workspace/undeclared.txt": b"sneaky",
+        },
+    )
+    assert any("undeclared" in e for e in import_workspace_bundle(extra_tar, tmp_path / "s3").errors)

@@ -170,4 +170,33 @@ def test_aggregate_challenge_records_duplicates_and_incomplete_fields() -> None:
 def test_stats_missing_profile_returns_error() -> None:
     report = collect_workspace_stats(profile="nonexistent-profile-xyz")
     assert report.data_source == "unavailable"
-    assert any("Profile not found" in err for err in report.errors)
+    assert any("nonexistent-profile-xyz" in err or "Profile" in err for err in report.errors)
+
+
+def test_stats_local_only_category_in_cache_mode_preserves_summary_sum(tmp_path: Path) -> None:
+    ws = tmp_path / "ws_mixed"
+    ws.mkdir()
+    (ws / WORKSPACE_CONFIG_FILENAME).write_text(
+        json.dumps({"event_name": "Mixed CTF", "ctf_url": "https://ctf.example.org"}),
+        encoding="utf-8",
+    )
+    _write_challenge_dir(ws, "LocalOnly", "untracked", cid=99, name="Untracked", solved=True)
+    with OfflineCache(ws) as cache:
+        cache.replace_snapshot(
+            [{"id": 1, "name": "Web1", "category": "Web", "value": 100, "solved_by_me": True}],
+            solved_team_ids={1},
+            event_origin=canonical_event_origin("https://ctf.example.org"),
+            event_name="Mixed CTF",
+        )
+
+    report = collect_workspace_stats(cwd=ws)
+    assert report.total_challenges == 1
+    assert report.completed_challenges == 1
+    by_cat = {r.category: r for r in report.categories}
+    assert by_cat["LocalOnly"].source == "local"
+    assert by_cat["LocalOnly"].total is None
+    assert by_cat["LocalOnly"].completed is None
+    assert by_cat["LocalOnly"].local_dirs_total == 1
+    assert by_cat["LocalOnly"].local_dirs_solved == 1
+    assert sum(r.total for r in report.categories if r.total is not None) == report.total_challenges
+    assert sum(r.completed for r in report.categories if r.completed is not None) == report.completed_challenges

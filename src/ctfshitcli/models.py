@@ -18,9 +18,12 @@ if TYPE_CHECKING:
     from ctfshitcli.offline_cache import CacheMetadata
 
 __all__ = [
+    "ActivitySummary",
     "BulkPullResult",
     "BulkSubmissionWorkflowResult",
+    "BundleFileEntry",
     "CachedCategoryCount",
+    "CategoryStatsRow",
     "CategorySummaryResult",
     "CategorySummaryRow",
     "ChallengeIdentityResolution",
@@ -36,6 +39,7 @@ __all__ = [
     "ManualSubmissionResult",
     "OfflineChallengeListResult",
     "OnlineChallengeListResult",
+    "PortabilityLimits",
     "ProfileInspection",
     "ProfileLimits",
     "ProfileListResult",
@@ -43,6 +47,9 @@ __all__ = [
     "SinglePullResult",
     "SubmissionHistoryLookupResult",
     "SyncOfflineResult",
+    "WorkspaceExportResult",
+    "WorkspaceImportResult",
+    "WorkspaceStatsReport",
     "WorkspaceStatusLimits",
     "WorkspaceStatusReport",
 ]

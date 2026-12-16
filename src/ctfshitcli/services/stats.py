@@ -16,7 +16,7 @@ from ctfshitcli.models import (
     WorkspaceStatusLimits,
 )
 from ctfshitcli.services.challenges import list_challenges_offline
-from ctfshitcli.services.profiles import list_profiles
+from ctfshitcli.services.profiles import resolve_profile_workspace
 from ctfshitcli.services.status import collect_workspace_status
 from ctfshitcli.submission_history import ATTEMPTS_FILENAME, load_attempts_result
 from ctfshitcli.workspace_manager import CHALLENGE_META_FILENAME
@@ -91,11 +91,10 @@ def _utc_now_iso() -> str:
 
 
 def _resolve_profile_workspace(profile_name: str) -> Tuple[Optional[Path], Optional[str]]:
-    res = list_profiles()
-    for prof in res.profiles:
-        if prof.entry.name == profile_name:
-            return prof.entry.workspace_path, None
-    return None, f"Profile not found: {profile_name}"
+    try:
+        return resolve_profile_workspace(profile_name), None
+    except (FileNotFoundError, KeyError, ValueError, OSError) as exc:
+        return None, str(exc)
 
 
 def _scan_activity_summary(
@@ -296,14 +295,13 @@ def collect_workspace_stats(
                     )
                 )
             else:
-                rem = max(0, lt - ls)
                 categories_out.append(
                     CategoryStatsRow(
                         category=cat,
-                        total=lt,
-                        completed=ls,
-                        remaining=rem,
-                        completion_pct=compute_percentage(ls, lt),
+                        total=None,
+                        completed=None,
+                        remaining=None,
+                        completion_pct=None,
                         earned_points=None,
                         total_points=None,
                         local_dirs_total=lt,

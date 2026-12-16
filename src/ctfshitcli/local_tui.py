@@ -681,7 +681,7 @@ def run_local_tui(
 
             # Tab numbers 1-5 also work from challenges tab when out of item range or if >=6? No, 1-5 on challenges
             # prioritize item selection when in 1..len(page_items), else fall through to tab switch if 1..5:
-            if cleaned in ("1", "2", "3", "4", "5"):
+            if cleaned in ("1", "2", "3", "4", "5", "6"):
                 state.tab = VALID_TABS[int(cleaned) - 1]
                 invalid_attempts = 0
                 continue

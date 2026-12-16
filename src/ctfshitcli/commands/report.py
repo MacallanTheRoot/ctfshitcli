@@ -72,7 +72,7 @@ def cmd_report(
     dayi_reports: Tuple[Path, ...] = (),
 ) -> None:
     """Generate a structured read-only local workspace report."""
-    from ctfshitcli.i18n import get_language
+    from ctfshitcli.i18n import get_language, t
     from ctfshitcli.services.dayi_interop import load_dayi_report_summary
     from ctfshitcli.services.reporting import generate_local_report
     from ctfshitcli.services.stats import collect_workspace_stats
@@ -83,13 +83,13 @@ def cmd_report(
         try:
             dayi_summaries.append(load_dayi_report_summary(path))
         except (OSError, ValueError) as exc:
-            render_error("Report Error", str(exc))
+            render_error(t("report.error_title"), str(exc))
             sys.exit(1)
 
     stats = collect_workspace_stats(cwd=Path.cwd(), profile=profile_name)
     if stats.errors:
         for err in stats.errors:
-            render_error("Report Error", err)
+            render_error(t("report.error_title"), err)
         sys.exit(1)
 
     rendered = generate_local_report(
@@ -103,7 +103,7 @@ def cmd_report(
         try:
             _write_report_file(output_path, rendered)
         except (OSError, ValueError) as exc:
-            render_error("Report Error", str(exc))
+            render_error(t("report.error_title"), str(exc))
             sys.exit(1)
         return
 

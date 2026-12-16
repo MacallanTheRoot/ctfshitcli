@@ -243,6 +243,13 @@ def _render_html_report(
         if stats.total_points is not None and stats.earned_points is not None and stats.points_pct is not None
         else esc(t("report.val.unavailable"))
     )
+    rem_str = esc(str(stats.remaining_challenges) if stats.remaining_challenges is not None else "-")
+    cov_str = (
+        esc(f"{stats.local_challenges_total} ({stats.workspace_coverage_pct:.2f}%)")
+        if stats.workspace_coverage_pct is not None and stats.local_challenges_total is not None
+        else esc(str(stats.local_challenges_total) if stats.local_challenges_total is not None else t("report.val.unavailable"))
+    )
+    last_sync_str = esc(_safe_text(stats.cache_last_sync_at, t("report.val.unavailable")))
 
     cat_rows_html: List[str] = []
     for row in stats.categories:
@@ -314,9 +321,9 @@ def _render_html_report(
         "<body>\n"
         "<main>\n"
         f"  <header><h1>{esc(t('report.title'))}</h1><p>{event_name} &middot; {origin}</p><p>{esc(t('report.lbl.generated_at'))}: {esc(stats.generated_at)}</p></header>\n"
-        f"  <section><h2>{esc(t('report.sec.completion'))}</h2><p>{esc(t('report.lbl.completion'))}: {comp_str}</p><p>{esc(t('report.lbl.points'))}: {pts_str}</p><p>{esc(t('report.lbl.attribution'))}: {esc(t('stats.val.team_only'))}</p></section>\n"
+        f"  <section><h2>{esc(t('report.sec.completion'))}</h2><p>{esc(t('report.lbl.completion'))}: {comp_str} &middot; {esc(t('report.lbl.remaining'))}: {rem_str}</p><p>{esc(t('report.lbl.points'))}: {pts_str} &middot; {esc(t('report.lbl.points_incomplete'))}: {esc(stats.points_incomplete)}</p><p>{esc(t('report.lbl.attribution'))}: {esc(t('stats.val.team_only'))}</p></section>\n"
         f"  <section><h2>{esc(t('report.sec.categories'))}</h2>{cat_section}</section>\n"
-        f"  <section><h2>{esc(t('report.sec.workspace'))}</h2><p>{esc(t('report.lbl.workspace_root'))}: {esc(_safe_text(str(stats.workspace_root) if stats.workspace_root else None, t('report.val.unavailable')))}</p><p>{esc(t('report.lbl.data_source'))}: {esc(stats.data_source)} ({esc(stats.cache_status)})</p></section>\n"
+        f"  <section><h2>{esc(t('report.sec.workspace'))}</h2><p>{esc(t('report.lbl.workspace_root'))}: {esc(_safe_text(str(stats.workspace_root) if stats.workspace_root else None, t('report.val.unavailable')))} &middot; {esc(t('report.lbl.coverage'))}: {cov_str}</p><p>{esc(t('report.lbl.data_source'))}: {esc(stats.data_source)} ({esc(stats.cache_status)}) &middot; {esc(t('report.lbl.last_sync'))}: {last_sync_str}</p></section>\n"
         f"  <section><h2>{esc(t('report.sec.activity'))}</h2>{act_html}</section>\n"
         f"  <section><h2>{esc(t('report.sec.limitations'))}</h2><ul>{lim_items}</ul></section>\n"
         f"  <section><h2>{esc(t('report.sec.provenance'))}</h2><p>ctfshitcli v{esc(__version__)} &middot; {esc(t('report.lbl.dayi_reports'))}: {len(dayi_summaries)}</p><ul>{dayi_items}</ul></section>\n"
