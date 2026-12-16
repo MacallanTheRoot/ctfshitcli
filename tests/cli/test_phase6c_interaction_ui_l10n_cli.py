@@ -205,6 +205,11 @@ def test_cli_phase6c_option_errors_profiles_tr_and_completion(
     assert res_list.exit_code == 0
     assert "Yerel Çalışma Alanı Profilleri" in strip_ansi(res_list.output)
 
+    # CliRunner.invoke eager --help uses actual invocation args and last --lang
+    res_help_tr = cli_runner.invoke(cli, ["--lang", "en", "--lang", "tr", "--help"])
+    assert res_help_tr.exit_code == 0
+    assert "geliştirici: macallantheroot" in strip_ansi(res_help_tr.output)
+
     # Static shell completion exposes --lang and --interactive
     p_comp = subprocess.run(
         [sys.executable, "-m", "ctfshitcli"],

@@ -113,10 +113,11 @@ def compute_local_category_breakdown(
     return tuple(rows)
 
 
-def _check_local_dir_presence(workspace_root: Path, category: str, name: str) -> Tuple[Optional[str], bool]:
+def _check_local_dir_presence(workspace_root: Path, category: Optional[str], name: str) -> Tuple[Optional[str], bool]:
     """Read-only contained check for `<workspace>/<slug(category)>/<slug(name)>` without following symlinks."""
     try:
-        cat_slug = slugify(category or "misc")
+        effective_cat = "misc" if category is None else category
+        cat_slug = slugify(effective_cat)
         ch_slug = slugify(name or "challenge")
         relpath = f"{cat_slug}/{ch_slug}"
         root_resolved = workspace_root.resolve()
@@ -145,7 +146,8 @@ def build_local_challenge_detail(
     raw_id = ch.get("id", 0)
     cid = int(raw_id) if isinstance(raw_id, int) and not isinstance(raw_id, bool) else 0
     name = str(ch.get("name") or "")
-    category = str(ch.get("category") or "")
+    raw_category = ch.get("category")
+    category = "" if raw_category is None else str(raw_category)
     raw_val = ch.get("value")
     points = int(raw_val) if isinstance(raw_val, int) and not isinstance(raw_val, bool) else 0
     solved_by_me = ch.get("solved_by_me") is True
@@ -154,7 +156,8 @@ def build_local_challenge_detail(
     raw_files = ch.get("files")
     file_count = len(raw_files) if isinstance(raw_files, list) else 0
 
-    relpath, exists = _check_local_dir_presence(workspace_root, category, name)
+    dir_cat: Optional[str] = None if raw_category is None else str(raw_category)
+    relpath, exists = _check_local_dir_presence(workspace_root, dir_cat, name)
 
     meta = result.cache_meta
     if meta is None:

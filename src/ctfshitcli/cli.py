@@ -97,21 +97,41 @@ def _resolve_help_language(ctx: click.Context) -> str:
         if norm is not None:
             return norm
         cur = cur.parent
-    argv = sys.argv[1:]
-    for idx, arg in enumerate(argv):
-        if arg == "--lang" and idx + 1 < len(argv):
-            norm = normalize_language(argv[idx + 1])
+
+    root_ctx = ctx.find_root()
+    raw_args = (root_ctx.obj or {}).get("_raw_root_args")
+    args_seq = tuple(raw_args) if raw_args is not None else tuple(sys.argv[1:])
+
+    last_lang: Optional[str] = None
+    idx = 0
+    while idx < len(args_seq):
+        arg = args_seq[idx]
+        if arg == "--":
+            break
+        if arg == "--lang" and idx + 1 < len(args_seq):
+            norm = normalize_language(args_seq[idx + 1])
             if norm is not None:
-                return norm
-        elif arg.startswith("--lang="):
+                last_lang = norm
+            idx += 2
+            continue
+        if arg.startswith("--lang="):
             norm = normalize_language(arg.split("=", 1)[1])
             if norm is not None:
-                return norm
+                last_lang = norm
+        idx += 1
+
+    if last_lang is not None:
+        return last_lang
     return resolve_language(None)
 
 
 class CSCGroup(click.Group):
     """click.Group subclass — injects the banner before every help page."""
+
+    def parse_args(self, ctx: click.Context, args):
+        ctx.ensure_object(dict)
+        ctx.obj["_raw_root_args"] = tuple(args)
+        return super().parse_args(ctx, args)
 
     def get_help(self, ctx: click.Context) -> str:
         with language_context(_resolve_help_language(ctx)):

@@ -303,3 +303,30 @@ def test_interactive_browser_displays_retained_team_state_note(
     assert rc == 0
     out = buf.getvalue()
     assert "team solves retained/stale" in out
+
+
+@pytest.mark.unit
+def test_browser_detail_empty_category_matches_scaffold_slug(tmp_path: Path) -> None:
+    """Empty-string category resolves to `challenge/<slug>` matching pull_all_challenges/add_challenge."""
+    ws = tmp_path / "ws_empty_cat"
+    ws.mkdir()
+    init_workspace(ws, "https://ctf.example.com", "ctfd_CANARY_EMPTY_CAT", "EmptyCatCTF")
+    add_challenge("challenge/alpha", challenge_id=1, points=100, workspace_root=ws)
+    add_challenge("misc/beta", challenge_id=2, points=100, workspace_root=ws)
+
+    res = OfflineChallengeListResult(status="ok", challenges=())
+    detail_empty = browser_mod.build_local_challenge_detail(
+        {"id": 1, "name": "Alpha", "category": "", "value": 100, "solved_by_me": False},
+        workspace_root=ws,
+        result=res,
+    )
+    assert detail_empty.local_dir_relpath == "challenge/alpha"
+    assert detail_empty.local_dir_exists is True
+
+    detail_missing = browser_mod.build_local_challenge_detail(
+        {"id": 2, "name": "Beta", "value": 100, "solved_by_me": False},
+        workspace_root=ws,
+        result=res,
+    )
+    assert detail_missing.local_dir_relpath == "misc/beta"
+    assert detail_missing.local_dir_exists is True
