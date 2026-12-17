@@ -309,3 +309,14 @@ def test_history_diagnostics_strip_control_characters(
     messages = [record.getMessage() for record in caplog.records]
     assert any("historytest" in message for message in messages)
     assert all("\t" not in message for message in messages)
+
+
+@pytest.mark.parametrize(
+    ("original", "expected"),
+    [
+        ("Authorization: Bearer\tdummy-history-value", "Authorization: Bearer[REDACTED]"),
+        ("api_k\tey=dummy-history-value", "api_key=[REDACTED]"),
+    ],
+)
+def test_history_diagnostics_preserve_redaction_when_stripping_controls(original: str, expected: str) -> None:
+    assert submission_history._safe_history_diagnostic(original) == expected

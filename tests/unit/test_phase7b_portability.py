@@ -17,11 +17,16 @@ import pytest
 from ctfshitcli.models import PortabilityLimits
 from ctfshitcli.output_json import serialize_export_result, serialize_import_result
 from ctfshitcli.services.portability import (
+    _IMPORT_SUPPORTS_DIR_FD,
     PORTABILITY_FORMAT_VERSION,
     export_workspace_bundle,
     import_workspace_bundle,
 )
 from ctfshitcli.workspace_manager import CHALLENGE_META_FILENAME, WORKSPACE_CONFIG_FILENAME
+
+requires_live_import = pytest.mark.skipif(
+    not _IMPORT_SUPPORTS_DIR_FD, reason="Live bundle import requires directory descriptor support"
+)
 
 
 def _build_tar(path: Path, files: Dict[str, bytes]) -> None:
@@ -60,6 +65,7 @@ def test_export_import_round_trip_unicode_and_privacy_exclusions(tmp_path: Path)
                 "solved": True,
                 "flag": "CTF{never_export_this_flag}",
                 "session_cookie": "never_export_cookie",
+                "description": "api_key=fixture-description",
             }
         ),
         encoding="utf-8",
@@ -97,12 +103,17 @@ def test_export_import_round_trip_unicode_and_privacy_exclusions(tmp_path: Path)
         assert "SECRET_TOKEN_123" not in raw_blob
         assert "topsecret_env_token" not in raw_blob
         assert "never_export_cookie" not in raw_blob
+        assert "fixture-description" not in raw_blob
+        assert "api_key=[REDACTED]" in raw_blob
         assert "user:pass@" not in raw_blob
 
     dest = tmp_path / "dest_ws"
     imp_dry = import_workspace_bundle(bundle, dest, dry_run=True)
     assert not imp_dry.errors
     assert not dest.exists()
+
+    if not _IMPORT_SUPPORTS_DIR_FD:
+        return
 
     imp_res = import_workspace_bundle(bundle, dest)
     assert not imp_res.errors
@@ -120,7 +131,7 @@ def test_empty_workspace_export_and_import(tmp_path: Path) -> None:
     exp = export_workspace_bundle(ws, bundle)
     assert not exp.errors
     assert exp.files_included == ()
-    imp = import_workspace_bundle(bundle, tmp_path / "empty_dest")
+    imp = import_workspace_bundle(bundle, tmp_path / "empty_dest", dry_run=not _IMPORT_SUPPORTS_DIR_FD)
     assert not imp.errors
     assert imp.files_written == 0
 
@@ -211,6 +222,7 @@ def test_export_and_import_resource_limits(tmp_path: Path) -> None:
     assert any("archive size limit" in e for e in imp_lim.errors)
 
 
+@requires_live_import
 def test_import_rollback_on_interruption_cleans_temp_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -452,11 +464,17 @@ def test_portability_ctf_name_doc_secret_redaction_and_truncated_gzip(tmp_path: 
     assert any("inspect included Markdown files before sharing" in w for w in exp.warnings)
 
     dest = tmp_path / "dest_rel"
-    imp = import_workspace_bundle(bundle, dest)
-    assert not imp.errors
-    cfg_restored = json.loads((dest / WORKSPACE_CONFIG_FILENAME).read_text(encoding="utf-8"))
-    assert cfg_restored["ctf_name"] == "MyEvent2026"
-    wu = (dest / "Crypto" / "c1" / "writeup.md").read_text(encoding="utf-8")
+    if _IMPORT_SUPPORTS_DIR_FD:
+        imp = import_workspace_bundle(bundle, dest)
+        assert not imp.errors
+        cfg_restored = json.loads((dest / WORKSPACE_CONFIG_FILENAME).read_text(encoding="utf-8"))
+        assert cfg_restored["ctf_name"] == "MyEvent2026"
+        wu = (dest / "Crypto" / "c1" / "writeup.md").read_text(encoding="utf-8")
+    else:
+        with tarfile.open(bundle, "r:gz") as archive:
+            extracted = archive.extractfile("workspace/Crypto/c1/writeup.md")
+            assert extracted is not None
+            wu = extracted.read().decode("utf-8")
     assert "CTF{known_chal_flag_777}" not in wu
     assert "tok_cfg_9999" not in wu
     assert "env_secret_8888" not in wu
@@ -484,9 +502,10 @@ def test_portability_tar_metadata_budget_manifest_budget_and_relative_dest(
 
     # Relative destination path round-trip (M7)
     monkeypatch.chdir(tmp_path)
-    rel_imp = import_workspace_bundle(bundle, Path("restored"))
+    rel_imp = import_workspace_bundle(bundle, Path("restored"), dry_run=not _IMPORT_SUPPORTS_DIR_FD)
     assert not rel_imp.errors
-    assert (tmp_path / "restored" / WORKSPACE_CONFIG_FILENAME).exists()
+    assert rel_imp.destination_root == tmp_path / "restored"
+    assert (tmp_path / "restored" / WORKSPACE_CONFIG_FILENAME).exists() == _IMPORT_SUPPORTS_DIR_FD
 
     # Metadata entry limit (M6)
     res_meta_lim = import_workspace_bundle(
@@ -546,6 +565,9 @@ def test_portability_no_replace_and_incomplete_rollback(
         assert export_workspace_bundle(ws, existing_out).errors
     assert existing_out.read_bytes() == b"KEEP_ORIGINAL"
 
+    if not _IMPORT_SUPPORTS_DIR_FD:
+        return
+
     # Incomplete rollback reporting when unlink fails during error cleanup (M9)
     dest = tmp_path / "dest_inc"
     dest.mkdir()
@@ -590,7 +612,10 @@ def test_workspace_import_counts_pax_extension_records(tmp_path: Path) -> None:
     assert not import_workspace_bundle(bundle, dest, dry_run=True).errors
 
 
-@pytest.mark.parametrize("operation", ["allocate_export", "allocate_import", "link", "cleanup", "unlink_stage"])
+@pytest.mark.parametrize(
+    "operation",
+    ["allocate_export", *(pytest.param(op, marks=requires_live_import) for op in ("allocate_import", "link", "cleanup", "unlink_stage"))],
+)
 def test_portability_filesystem_failure_results(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
 ) -> None:
@@ -759,6 +784,7 @@ def test_import_previews_validate_manifest_and_parent_paths(tmp_path: Path, prob
         assert not dest.exists()
 
 
+@requires_live_import
 def test_import_rolls_back_if_interrupted_right_after_link(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -810,6 +836,7 @@ def test_import_rejects_metadata_outside_the_portable_format(
         assert not dest.exists()
 
 
+@requires_live_import
 def test_import_aborts_when_a_planned_parent_changes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -840,6 +867,7 @@ def test_import_aborts_when_a_planned_parent_changes(
     assert not (original / "notes.md").exists()
 
 
+@requires_live_import
 def test_import_preserves_recovery_information_after_process_exit(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     (ws / "Web").mkdir(parents=True)
@@ -896,3 +924,122 @@ def test_import_preview_remains_available_without_directory_descriptors(
     result = import_workspace_bundle(bundle, dest)
     assert any("descriptor-relative" in error for error in result.errors)
     assert not dest.exists()
+
+
+@requires_live_import
+@pytest.mark.skipif(not (hasattr(os, "O_SEARCH") or hasattr(os, "O_PATH")), reason="No search-only directory handles")
+def test_import_traverses_search_only_ancestors(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / WORKSPACE_CONFIG_FILENAME).write_text('{"ctf_name": "Demo"}', encoding="utf-8")
+    bundle = tmp_path / "bundle.tar.gz"
+    assert not export_workspace_bundle(ws, bundle).errors
+    ancestor = tmp_path / "search-only"
+    dest = ancestor / "dest"
+    dest.mkdir(parents=True)
+    original = ancestor.stat().st_mode & 0o777
+    ancestor.chmod(0o111)
+    try:
+        result = import_workspace_bundle(bundle, dest)
+        assert not result.errors
+        assert result.files_written == 1
+    finally:
+        ancestor.chmod(original)
+
+
+@requires_live_import
+@pytest.mark.parametrize("allocation", ["destination", "staging"])
+def test_import_reports_allocation_with_unavailable_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, allocation: str
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    bundle = tmp_path / "bundle.tar.gz"
+    assert not export_workspace_bundle(ws, bundle).errors
+    dest = tmp_path / "dest"
+    if allocation == "staging":
+        dest.mkdir()
+
+    real_stat = os.stat
+
+    def stat_after_mkdir(path: Any, *, dir_fd: int | None = None, follow_symlinks: bool = True) -> os.stat_result:
+        name = str(path)
+        if dir_fd is not None and (
+            (allocation == "destination" and name == dest.name)
+            or (allocation == "staging" and name.startswith(".ctf_import_tmp_"))
+        ):
+            raise OSError("Injected directory identity failure")
+        return real_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(os, "stat", stat_after_mkdir)
+    result = import_workspace_bundle(bundle, dest)
+    assert any("rollback incomplete" in error for error in result.errors)
+    assert dest.is_dir()
+    if allocation == "staging":
+        assert list(dest.glob(".ctf_import_tmp_*"))
+
+
+@requires_live_import
+def test_import_distinguishes_staging_cleanup_from_sync_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ctfshitcli.services import portability
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / WORKSPACE_CONFIG_FILENAME).write_text('{"ctf_name": "Demo"}', encoding="utf-8")
+    bundle = tmp_path / "bundle.tar.gz"
+    assert not export_workspace_bundle(ws, bundle).errors
+    dest = tmp_path / "dest"
+    dest.mkdir()
+
+    def deny_publish(*args: Any, **options: Any) -> None:
+        raise OSError("Injected publication failure")
+
+    def sync_directory(directory_fd: int) -> None:
+        if not list(dest.glob(".ctf_import_tmp_*")):
+            raise OSError("Injected cleanup sync failure")
+
+    monkeypatch.setattr(portability, "_publish_file_no_replace", deny_publish)
+    monkeypatch.setattr(portability, "_sync_import_directory", sync_directory)
+    result = import_workspace_bundle(bundle, dest)
+    assert any("rolled back cleanly" in error for error in result.errors)
+    assert any("Could not sync import directory" in warning for warning in result.warnings)
+    assert not list(dest.iterdir())
+
+
+@requires_live_import
+@pytest.mark.parametrize("include_config", [False, True])
+def test_import_verifies_publication_and_rolls_back_in_the_original_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, include_config: bool
+) -> None:
+    from ctfshitcli.services import portability
+
+    ws = tmp_path / "ws"
+    source = ws / "Web" / "notes.md"
+    source.parent.mkdir(parents=True)
+    source.write_text("fixture", encoding="utf-8")
+    if include_config:
+        (ws / WORKSPACE_CONFIG_FILENAME).write_text('{"ctf_name": "Demo"}', encoding="utf-8")
+    bundle = tmp_path / "bundle.tar.gz"
+    assert not export_workspace_bundle(ws, bundle).errors
+
+    dest = tmp_path / "dest"
+    parent = dest / "Web"
+    parent.mkdir(parents=True)
+    archived = dest / "Archived"
+    link_file = portability._publish_file_no_replace
+
+    def publish_after_rename(src: Path, dst: Path, **options: Any) -> None:
+        if dst.name == "notes.md":
+            parent.rename(archived)
+            parent.mkdir()
+        link_file(src, dst, **options)
+
+    monkeypatch.setattr(portability, "_publish_file_no_replace", publish_after_rename)
+    result = import_workspace_bundle(bundle, dest)
+    assert any("directory changed since planning" in error for error in result.errors)
+    assert result.files_written == 0
+    assert not (archived / "notes.md").exists()
+    assert not (parent / "notes.md").exists()
+    assert not (dest / WORKSPACE_CONFIG_FILENAME).exists()

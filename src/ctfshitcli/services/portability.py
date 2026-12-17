@@ -13,7 +13,7 @@ import json
 import os
 import stat
 import tempfile
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Dict, Iterator, List, Optional, Set, Tuple, cast
@@ -599,10 +599,11 @@ def export_workspace_bundle(
 def _open_import_directory(
     path: Path,
     expected: Dict[Path, os.stat_result],
-    created: Optional[Dict[Path, os.stat_result]] = None,
+    created: Optional[Dict[Path, Optional[os.stat_result]]] = None,
 ) -> Iterator[int]:
     """Walk a resolved absolute path without reopening its members by name."""
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    search = getattr(os, "O_SEARCH", getattr(os, "O_PATH", os.O_RDONLY))
+    flags = search | os.O_DIRECTORY | os.O_NOFOLLOW
     current = Path(path.anchor)
     fd = os.open(current, flags)
     try:
@@ -614,8 +615,9 @@ def _open_import_directory(
                 except FileExistsError:
                     pass
                 else:
-                    created[current] = os.stat(part, dir_fd=fd, follow_symlinks=False)
-                    expected[current] = created[current]
+                    created[current] = None
+                    identity = os.stat(part, dir_fd=fd, follow_symlinks=False)
+                    created[current] = expected[current] = identity
             next_fd = os.open(part, flags, dir_fd=fd)
             os.close(fd)
             fd = next_fd
@@ -637,6 +639,15 @@ def _write_import_file(directory: int, name: str, data: bytes, *, mode: int = 0o
         return os.fstat(handle.fileno())
 
 
+def _sync_import_directory(directory_fd: int) -> None:
+    """Sync through a readable handle to the already verified directory."""
+    fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=directory_fd)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def _remove_import_staging_directory(destination_fd: int, staging_fd: int, name: str) -> None:
     if not os.path.samestat(
         os.stat(name, dir_fd=destination_fd, follow_symlinks=False), os.fstat(staging_fd)
@@ -645,7 +656,6 @@ def _remove_import_staging_directory(destination_fd: int, staging_fd: int, name:
     for item in os.listdir(staging_fd):
         os.unlink(item, dir_fd=staging_fd)
     os.rmdir(name, dir_fd=destination_fd)
-    os.fsync(destination_fd)
 
 
 def import_workspace_bundle(
@@ -1127,8 +1137,11 @@ def import_workspace_bundle(
         )
 
     created_files: List[Tuple[Path, os.stat_result]] = []
-    created_dirs: Dict[Path, os.stat_result] = {}
+    created_dirs: Dict[Path, Optional[os.stat_result]] = {}
+    rollback_directories: Dict[Path, int] = {}
+    rollback_handles = ExitStack()
     warnings: List[str] = []
+    staging_allocated = False
     staging_fd: Optional[int] = None
     staging_identity: Optional[os.stat_result] = None
 
@@ -1144,10 +1157,22 @@ def import_workspace_bundle(
                 os.rmdir(staging_name, dir_fd=dest_fd)
             else:
                 raise ValueError("Import staging directory changed during cleanup.")
+            try:
+                _sync_import_directory(dest_fd)
+            except OSError as exc:
+                warnings.append(f"Staging removed. Could not sync import directory {dest}: {exc}")
+
+    def verify_published_files() -> None:
+        for path, original in created_files:
+            with _open_import_directory(path.parent, expected_directories) as parent_fd:
+                actual = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+                if not os.path.samestat(actual, original):
+                    raise ValueError(f"Published file changed during import: {path}")
 
     try:
         with _open_import_directory(dest, expected_directories, created_dirs) as dest_fd:
             os.mkdir(staging_name, 0o700, dir_fd=dest_fd)
+            staging_allocated = True
             staging_identity = os.stat(staging_name, dir_fd=dest_fd, follow_symlinks=False)
             staging_fd = os.open(staging_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dest_fd)
             if not os.path.samestat(staging_identity, os.fstat(staging_fd)):
@@ -1172,41 +1197,57 @@ def import_workspace_bundle(
             }
             _write_import_file(staging_fd, "recovery.json", json.dumps(recovery).encode("utf-8"))
             os.fsync(staging_fd)
-            os.fsync(dest_fd)
+            _sync_import_directory(dest_fd)
 
         # A newly restored config only becomes discoverable after the other files are in place.
-        for target, _, name, identity in sorted(staged, key=lambda item: item[1] == WORKSPACE_CONFIG_FILENAME):
+        for target, rel_sub, name, identity in sorted(staged, key=lambda item: item[1] == WORKSPACE_CONFIG_FILENAME):
+            if rel_sub == WORKSPACE_CONFIG_FILENAME:
+                verify_published_files()
             with _open_import_directory(target.parent, expected_directories, created_dirs) as parent_fd:
+                if target.parent not in rollback_directories:
+                    saved_parent = os.dup(parent_fd)
+                    rollback_handles.callback(os.close, saved_parent)
+                    rollback_directories[target.parent] = saved_parent
                 created_files.append((target, identity))
                 _publish_file_no_replace(
                     Path(name), target, src_dir_fd=staging_fd, dst_dir_fd=parent_fd
                 )
                 os.unlink(name, dir_fd=staging_fd)
-                os.fsync(parent_fd)
+                _sync_import_directory(parent_fd)
+        verify_published_files()
+        try:
+            clean_staging()
+        except (OSError, ValueError) as exc:
+            warnings.append(f"Import published. Could not confirm staging cleanup at {staging_dir}: {exc}")
+        else:
+            staging_allocated = False
+        verify_published_files()
 
     except BaseException as exc:
         leftover_files: List[Path] = []
         leftover_dirs: List[Path] = []
         for path, original in reversed(created_files):
+            parent_fd = rollback_directories[path.parent]
             try:
-                with _open_import_directory(path.parent, expected_directories) as parent_fd:
-                    try:
-                        actual = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
-                    except FileNotFoundError:
-                        continue
-                    if os.path.samestat(actual, original):
-                        os.unlink(path.name, dir_fd=parent_fd)
-            except (OSError, ValueError):
+                actual = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+                if os.path.samestat(actual, original):
+                    os.unlink(path.name, dir_fd=parent_fd)
+            except FileNotFoundError:
+                pass
+            except OSError:
                 leftover_files.append(path)
-        if staging_identity is not None:
+        if staging_allocated:
             try:
-                if leftover_files:
+                if leftover_files or staging_identity is None:
                     leftover_dirs.append(staging_dir)
                 else:
                     clean_staging()
             except (OSError, ValueError):
                 leftover_dirs.append(staging_dir)
         for path, original in reversed(list(created_dirs.items())):
+            if original is None:
+                leftover_dirs.append(path)
+                continue
             try:
                 with _open_import_directory(path.parent, expected_directories) as parent_fd:
                     if os.path.samestat(os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False), original):
@@ -1215,15 +1256,13 @@ def import_workspace_bundle(
                 pass
             except (OSError, ValueError):
                 leftover_dirs.append(path)
-        if staging_fd is not None:
-            os.close(staging_fd)
         if not isinstance(exc, Exception):
             raise
         if leftover_files or leftover_dirs:
             remaining = ", ".join(str(path) for path in (leftover_files + leftover_dirs)[:5])
             error = (
                 f"Import failed; rollback incomplete ({len(leftover_files)} file(s) remain, "
-                f"{len(leftover_dirs)} remaining directories) at {remaining}: {exc}"
+                f"{len(leftover_dirs)} directories may remain) at {remaining}: {exc}"
             )
         else:
             error = f"Import failed and rolled back cleanly: {exc}"
@@ -1234,14 +1273,12 @@ def import_workspace_bundle(
             dry_run=False,
             files_planned=tuple(planned),
             files_written=len(leftover_files),
+            warnings=tuple(warnings),
             errors=(error,),
         )
 
-    try:
-        clean_staging()
-    except (OSError, ValueError) as exc:
-        warnings.append(f"Import published. Could not confirm staging cleanup at {staging_dir}: {exc}")
     finally:
+        rollback_handles.close()
         if staging_fd is not None:
             os.close(staging_fd)
     return WorkspaceImportResult(

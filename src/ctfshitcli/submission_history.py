@@ -256,6 +256,11 @@ def log_attempt(
 
 # ── Read ──────────────────────────────────────────────────────────────────────
 
+def _safe_history_diagnostic(text: str) -> str:
+    """Redact before and after removing controls that can separate credential fields."""
+    return redact_text(strip_control_chars(redact_text(text)))
+
+
 def load_attempts_result(challenge_dir: Path) -> HistoryLoadResult:
     """
     Load submission attempts from <challenge_dir>/attempts.json with explicit status.
@@ -269,14 +274,14 @@ def load_attempts_result(challenge_dir: Path) -> HistoryLoadResult:
     try:
         data = read_safe_json_file(attempts_path, max_bytes=MAX_ATTEMPTS_JSON_BYTES)
     except (json.JSONDecodeError, OSError, ValueError) as exc:
-        detail = redact_text(strip_control_chars(str(exc)))
+        detail = _safe_history_diagnostic(str(exc))
         err_msg = f"Could not read {attempts_path.name}: {detail}"
-        logger.error("Could not read %s: %s", redact_text(strip_control_chars(str(attempts_path))), detail)
+        logger.error("Could not read %s: %s", _safe_history_diagnostic(str(attempts_path)), detail)
         return HistoryLoadResult(attempts=[], status="error", error=err_msg, path=attempts_path)
 
     if not isinstance(data, list):
         err_msg = f"Invalid format in {attempts_path.name}: expected JSON array."
-        logger.warning("Unexpected format in %s", redact_text(strip_control_chars(str(attempts_path))))
+        logger.warning("Unexpected format in %s", _safe_history_diagnostic(str(attempts_path)))
         return HistoryLoadResult(attempts=[], status="error", error=err_msg, path=attempts_path)
 
     if len(data) > MAX_ATTEMPTS_RECORDS:

@@ -82,7 +82,8 @@ _DISCORD_WEBHOOK_URL_RE = re.compile(
     r"https?://(?:(?:canary|ptb)\.)?discord(?:app)?\.com/api(?:/v\d+)?/webhooks/\d+/[^\s'\"<>()\[\]{}]+"
 )
 _AUTH_HEADER_RE = re.compile(
-    r"(?i)(['\"]?authorization['\"]?\s*[:=]\s*['\"]?(?:token|bearer|basic)\s+)([^\s'\",;}\]]+)"
+    r"(?i)(['\"]?authorization['\"]?\s*[:=]\s*['\"]?(?:token|bearer|basic)\s+)"
+    rf"(?:{re.escape(REDACTED_PLACEHOLDER)}[^\s'\",;}}\]]*|[^\s'\",;}}\]]+)"
 )
 _AUTH_SCHEME_TOKEN_RE = re.compile(
     r"(?i)\b(token|bearer)\s+((?:ctfd_|aiza)[^\s'\",;}\]]+)"
@@ -95,7 +96,7 @@ _SENSITIVE_QUERY_PARAM_RE = re.compile(
 _URL_USERINFO_RE = re.compile(r"(?i)((?:https?|ftp|ftps|ws|wss)://)([^/\s?#'\"<>]+)@")
 _STRUCTURED_KV_RE = re.compile(
     r"(?i)\b(ctf_token|llm_api_key|discord_webhook_url|api_token|api_key|webhook_url|x-goog-api-key)"
-    r"(\s*[:=]\s*)(?:'[^']*'|\"[^\"]*\"|[^\s,;}\]]+)"
+    rf"(\s*[:=]\s*)(?:'[^']*'|\"[^\"]*\"|{re.escape(REDACTED_PLACEHOLDER)}[^\s,;}}\]]*|[^\s,;}}\]]+)"
 )
 
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")

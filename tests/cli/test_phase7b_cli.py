@@ -12,6 +12,7 @@ from click.testing import CliRunner
 
 from ctfshitcli.cli import cli
 from ctfshitcli.offline_cache import OfflineCache, canonical_event_origin
+from ctfshitcli.services.portability import _IMPORT_SUPPORTS_DIR_FD
 from ctfshitcli.workspace_manager import CHALLENGE_META_FILENAME, WORKSPACE_CONFIG_FILENAME
 
 
@@ -82,7 +83,14 @@ def test_cli_export_and_import_workspace_round_trip(tmp_path: Path, monkeypatch)
     assert bundle.exists()
     assert "CTF{hidden_flag}" not in exp.output
 
-    imp = runner.invoke(cli, ["import", "workspace", "--input", str(bundle), "--dest", str(dest), "--json"])
+    args = ["import", "workspace", "--input", str(bundle), "--dest", str(dest), "--json"]
+    if not _IMPORT_SUPPORTS_DIR_FD:
+        preview = runner.invoke(cli, [*args, "--dry-run"])
+        assert preview.exit_code == 0
+        assert not dest.exists()
+        return
+
+    imp = runner.invoke(cli, args)
     assert imp.exit_code == 0
     imp_data = json.loads(imp.output)
     assert imp_data["command"] == "import workspace"
@@ -166,6 +174,9 @@ def test_cli_stats_human_report_output_dayi_and_portability_human_flows(tmp_path
 
     dest = tmp_path / "human_dest"
     assert runner.invoke(cli, ["import", "workspace", "--input", str(bundle), "--dest", str(dest), "--dry-run"]).exit_code == 0
+    if not _IMPORT_SUPPORTS_DIR_FD:
+        return
+
     assert runner.invoke(cli, ["import", "workspace", "--input", str(bundle), "--dest", str(dest)]).exit_code == 0
     assert runner.invoke(cli, ["import", "workspace", "--input", str(bundle), "--dest", str(dest)]).exit_code == 1
 
