@@ -13,7 +13,7 @@ Run standalone::
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -38,8 +38,6 @@ from ctfshitcli.services.browser import (
     is_interactive_terminal,
 )
 from ctfshitcli.services.challenges import filter_offline_challenges, validate_offline_search_query
-from ctfshitcli.services.dayi_interop import DAYI_INTEROP_CONTRACT
-from ctfshitcli.services.reporting import generate_local_report
 from ctfshitcli.terminal_theme import THEME_TOKENS, glyphs_for_console
 from ctfshitcli.ui_renderer import _safe_markup_text
 
@@ -94,11 +92,50 @@ class LocalTUISnapshotData:
     stats_report: Optional[WorkspaceStatsReport] = None
 
 
+def _load_stats_report(
+    ws_resolved: Path,
+    status_rep: WorkspaceStatusReport,
+    challenges_res: OfflineChallengeListResult,
+    *,
+    adapter: Optional[LocalWorkspaceReaderPort] = None,
+    env_path: Optional[Path] = None,
+) -> WorkspaceStatsReport:
+    if adapter is not None:
+        return adapter.get_stats(cwd=ws_resolved, env_path=env_path)
+    from ctfshitcli.services.stats import collect_workspace_stats
+
+    return collect_workspace_stats(
+        cwd=ws_resolved,
+        env_path=env_path,
+        preloaded_status=status_rep,
+        preloaded_offline=challenges_res,
+    )
+
+
+def _ensure_stats_loaded(
+    data: LocalTUISnapshotData,
+    *,
+    adapter: Optional[LocalWorkspaceReaderPort] = None,
+    env_path: Optional[Path] = None,
+) -> LocalTUISnapshotData:
+    if data.stats_report is not None:
+        return data
+    stats_rep = _load_stats_report(
+        data.workspace_root,
+        data.status_report,
+        data.challenges_result,
+        adapter=adapter,
+        env_path=env_path,
+    )
+    return replace(data, stats_report=stats_rep)
+
+
 def load_local_tui_data(
     workspace_root: Path,
     *,
     adapter: Optional[LocalWorkspaceReaderPort] = None,
     env_path: Optional[Path] = None,
+    include_stats: bool = False,
 ) -> LocalTUISnapshotData:
     """Load read-only workspace status, cached challenges, diagnostics, and profiles."""
     ws_resolved = Path(workspace_root).resolve()
@@ -118,7 +155,17 @@ def load_local_tui_data(
     )
     doctor_rep = reader.run_diagnostics(cwd=ws_resolved, env_path=env_path)
     profiles_rep = reader.list_profiles()
-    stats_rep = reader.get_stats(cwd=ws_resolved, env_path=env_path)
+    stats_rep: Optional[WorkspaceStatsReport] = (
+        _load_stats_report(
+            ws_resolved,
+            status_rep,
+            challenges_res,
+            adapter=adapter,
+            env_path=env_path,
+        )
+        if include_stats
+        else None
+    )
     return LocalTUISnapshotData(
         workspace_root=ws_resolved,
         status_report=status_rep,
@@ -414,6 +461,9 @@ def _render_stats_tab(console: Console, data: LocalTUISnapshotData, lang: str) -
         )
         return
 
+    from ctfshitcli.services.dayi_interop import DAYI_INTEROP_CONTRACT
+    from ctfshitcli.services.reporting import generate_local_report
+
     preview_md = generate_local_report(stats, fmt="markdown", language=lang)
     preview_lines = preview_md.splitlines()[:18]
     compat_line = (
@@ -532,10 +582,17 @@ def run_local_tui(
                     )
                 return 1
 
-        data = load_local_tui_data(workspace_root, adapter=adapter, env_path=env_path)
+        data = load_local_tui_data(
+            workspace_root,
+            adapter=adapter,
+            env_path=env_path,
+            include_stats=(tab_norm == "stats"),
+        )
         state = TUIState(tab=tab_norm, lang=effective_lang)
 
         if snapshot:
+            if state.tab == "stats":
+                data = _ensure_stats_loaded(data, adapter=adapter, env_path=env_path)
             render_tui_frame(active_console, data, state, active_limits)
             return 0
 
@@ -545,6 +602,8 @@ def run_local_tui(
 
         while turns < active_limits.max_session_turns:
             turns += 1
+            if state.tab == "stats":
+                data = _ensure_stats_loaded(data, adapter=adapter, env_path=env_path)
             page_items = render_tui_frame(active_console, data, state, active_limits)
             try:
                 with language_context(state.lang):
@@ -620,7 +679,12 @@ def run_local_tui(
                 invalid_attempts = 0
                 continue
             if cmd == "r":
-                data = load_local_tui_data(workspace_root, adapter=adapter, env_path=env_path)
+                data = load_local_tui_data(
+                    workspace_root,
+                    adapter=adapter,
+                    env_path=env_path,
+                    include_stats=(state.tab == "stats"),
+                )
                 invalid_attempts = 0
                 continue
 

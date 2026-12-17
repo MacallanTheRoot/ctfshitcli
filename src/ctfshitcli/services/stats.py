@@ -12,8 +12,10 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 from ctfshitcli.models import (
     ActivitySummary,
     CategoryStatsRow,
+    OfflineChallengeListResult,
     WorkspaceStatsReport,
     WorkspaceStatusLimits,
+    WorkspaceStatusReport,
 )
 from ctfshitcli.services.challenges import list_challenges_offline
 from ctfshitcli.services.profiles import resolve_profile_workspace
@@ -184,6 +186,8 @@ def collect_workspace_stats(
     env_path: Optional[Path] = None,
     profile: Optional[str] = None,
     limits: Optional[WorkspaceStatusLimits] = None,
+    preloaded_status: Optional[WorkspaceStatusReport] = None,
+    preloaded_offline: Optional[OfflineChallengeListResult] = None,
 ) -> WorkspaceStatsReport:
     """Collect read-only local workspace and team statistics without inventing missing data."""
     target_cwd = cwd
@@ -224,7 +228,11 @@ def collect_workspace_stats(
             if candidate_env.exists():
                 env_path = candidate_env
 
-    status = collect_workspace_status(cwd=target_cwd, env_path=env_path, limits=limits)
+    status = (
+        preloaded_status
+        if preloaded_status is not None and profile is None
+        else collect_workspace_status(cwd=target_cwd, env_path=env_path, limits=limits)
+    )
     warnings: List[str] = list(status.warnings)
     errors: List[str] = list(status.errors)
     limitations: List[str] = [
@@ -243,9 +251,13 @@ def collect_workspace_stats(
     offline_ok = False
 
     if status.cache_available and status.workspace_root is not None:
-        offline_res = list_challenges_offline(
-            workspace_root=status.workspace_root,
-            expected_origin=status.event_origin,
+        offline_res = (
+            preloaded_offline
+            if preloaded_offline is not None and profile is None
+            else list_challenges_offline(
+                workspace_root=status.workspace_root,
+                expected_origin=status.event_origin,
+            )
         )
         warnings.extend(w for w in offline_res.warnings if w not in warnings)
         if offline_res.error and offline_res.error not in errors:

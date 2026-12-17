@@ -247,3 +247,59 @@ def test_local_tui_cli_isolation_and_snapshot_subprocess(tmp_path: Path) -> None
     assert "CtfShitCli Yerel TUI" in p_snap.stdout
     assert "Alpha SQLi" in p_snap.stdout
     assert "\x1b" not in p_snap.stdout
+
+
+@pytest.mark.unit
+def test_local_tui_defers_stats_until_stats_tab_and_reuses_in_session(tmp_path: Path) -> None:
+    """Overview and non-stats tabs never trigger stats collection; stats tab loads once per refresh."""
+    from ctfshitcli.adapters import LocalWorkspaceAdapter
+
+    ws = tmp_path / "ws_lazy"
+    _setup_tui_workspace(ws)
+
+    class _SpyAdapter(LocalWorkspaceAdapter):
+        def __init__(self) -> None:
+            self.get_stats_calls = 0
+
+        def get_stats(self, *, cwd=None, env_path=None, profile=None):  # type: ignore[override]
+            self.get_stats_calls += 1
+            return super().get_stats(cwd=cwd, env_path=env_path, profile=profile)
+
+    # 1. Non-stats snapshots & refresh on overview do not load stats
+    for tab in ("overview", "challenges", "profiles", "diagnostics", "docs"):
+        spy = _SpyAdapter()
+        buf = io.StringIO()
+        con = Console(file=buf, width=100, force_terminal=False, color_system=None)
+        assert run_local_tui(ws, initial_tab=tab, snapshot=True, adapter=spy, console=con) == 0
+        assert spy.get_stats_calls == 0
+
+    # 2. Interactive: overview -> refresh -> docs -> stats (loads once) -> overview -> stats (reused) -> refresh (reloads) -> quit
+    spy_int = _SpyAdapter()
+    buf_int = io.StringIO()
+    con_int = Console(file=buf_int, width=100, force_terminal=False, color_system=None)
+    cmds = iter(["r", "5", "6", "1", "s", "r", "q"])
+    rc = run_local_tui(
+        ws,
+        initial_tab="overview",
+        adapter=spy_int,
+        console=con_int,
+        input_fn=lambda _p: next(cmds),
+        is_tty=True,
+    )
+    assert rc == 0
+    assert spy_int.get_stats_calls == 2
+    assert "Local Statistics & Report Preview" in buf_int.getvalue()
+
+    # 3. Direct --tab stats --snapshot loads stats once (EN/TR) & works on empty workspace
+    for lang in ("en", "tr"):
+        spy_snap = _SpyAdapter()
+        buf_snap = io.StringIO()
+        con_snap = Console(file=buf_snap, width=100, force_terminal=False, color_system=None)
+        assert run_local_tui(ws, lang=lang, initial_tab="stats", snapshot=True, adapter=spy_snap, console=con_snap) == 0
+        assert spy_snap.get_stats_calls == 1
+
+    empty_ws = tmp_path / "empty_ws"
+    empty_ws.mkdir()
+    buf_empty = io.StringIO()
+    con_empty = Console(file=buf_empty, width=100, force_terminal=False, color_system=None)
+    assert run_local_tui(empty_ws, initial_tab="stats", snapshot=True, console=con_empty) == 0
