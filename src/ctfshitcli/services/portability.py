@@ -104,6 +104,7 @@ def _read_bounded_regular_file(path: Path, *, max_bytes: int) -> Tuple[bytes, bo
         if st.st_nlink > 1:
             raise ValueError(f"Refusing hardlinked file: {path}")
         if st.st_size > max_bytes:
+            os.close(fd)
             return b"", True
     except BaseException:
         os.close(fd)

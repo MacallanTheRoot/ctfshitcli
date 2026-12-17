@@ -302,6 +302,15 @@ def test_bounded_documentation_reads_and_memory_safety(
     assert big_res.files_included == ()
     assert peak_bytes < 1024 * 1024
 
+    if Path("/proc/self/fd").exists():
+        before_fds = len(os.listdir("/proc/self/fd"))
+        for _ in range(20):
+            data_ov, exceeded_ov = _read_bounded_regular_file(big_doc, max_bytes=65536)
+            assert exceeded_ov is True
+            assert data_ov == b""
+        after_fds = len(os.listdir("/proc/self/fd"))
+        assert after_fds == before_fds
+
     # File growing during read (initial fstat <= max_bytes, stream yields > max_bytes)
     grow_file = tmp_path / "grow.md"
     grow_file.write_bytes(b"small")
