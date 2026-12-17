@@ -38,9 +38,20 @@ Downloading attachments is asynchronous, memory-efficient, and enforces trusted-
 - **`ctf set`:** Dynamically update your configurations like `ctf set flag_format CTF{}` or `ctf set llm_api_key AIza...` without touching files.
 - **`ctf add`:** Instantly scaffold a challenge directory (`web/easy-sqli`) with a clean `challenge.txt` setup, ready for action.
 
-### 📊 Live Tracking & Reporting
+### 📊 Live Tracking, Local Statistics & Reporting
 - **`ctf track`:** Launch a live scoreboard polling tracker in your terminal.
+- **`ctf stats [--json] [--profile NAME]`:** Display read-only local workspace and team completion/point statistics without inventing missing data or inferring individual attribution from team-only records.
+- **`ctf report --format markdown|json|csv|html [--output PATH] [--profile NAME] [--dayi-report PATH]`:** Generate structured local reports with language-invariant JSON, spreadsheet-safe CSV, localized Markdown, and self-contained static HTML (inline CSS, `@media print`, zero JavaScript or external requests).
 - **`ctf export writeups`:** Compile all your solved challenges and scripts into a single, beautifully formatted `writeups.md` file for your blog or GitHub.
+
+### 🖥️ Local Rich TUI Prototype, Portability & Interoperability
+- **Read-Only Rich TUI Prototype:** Inspect workspace overview, offline challenges, profiles, diagnostics, docs, and deferred statistics/report previews locally without Textual or network calls:
+  ```bash
+  python -m ctfshitcli.local_tui --workspace /path/to/workspace --snapshot --tab overview --lang en
+  ```
+- **Workspace Portability (`ctf export workspace` / `ctf import workspace`):** Export non-secret workspace metadata (`.ctf_config.json`, sanitized `.challenge.json`) and allowlisted UTF-8 docs (`README.md`, `notes.md`, `writeup.md`, `solution.md`) into a versioned `.tar.gz` bundle with SHA-256 manifest verification, `--dry-run` previews, conflict preservation (no automatic overwrites), and atomic rollback on error.
+- **Read-Only DayiStegoSolver Interoperability:** `ctf report --dayi-report <path>` reads user-selected local DayiStegoSolver `report-v1.json` (`schema_version = 1`) metadata summaries only. CtfShitCli never launches DayiStegoSolver automatically, never executes embedded commands, and never exposes raw flags or tool output.
+- **Localization (`--lang en|tr` / `CTF_LANG`):** Human-readable local CLI, TUI, Markdown, and HTML outputs support English (`en`) and Turkish (`tr`), while `--json` envelopes preserve stable field names across languages.
 
 ## 📦 Installation
 
@@ -68,6 +79,14 @@ pip install -e .
 | `ctf hint unlock <id>` | Unlock a specific hint. |
 | `ctf submissions <id>` | View your local flag submission history. |
 | `ctf export writeups` | Export all solved challenges to a single Markdown file. |
+| `ctf export workspace --output <path> [--dry-run] [--overwrite]` | Export non-secret workspace metadata and allowlisted docs to a versioned `.tar.gz` bundle. |
+| `ctf import workspace --input <path> [--dest <dir>] [--dry-run]` | Validate manifest/SHA-256 checksums and import a workspace bundle without overwriting conflicts. |
+| `ctf stats [--json] [--profile <name>]` | Display read-only local workspace and team statistics. |
+| `ctf report [--format markdown\|json\|csv\|html] [--output <path>] [--dayi-report <path>]` | Generate a structured read-only local workspace report. |
+| `ctf doctor [--json]` | Run read-only local environment, config, and cache diagnostics. |
+| `ctf status [--json] [--profile <name>]` | Display a read-only summary of local scaffolds vs offline cache. |
+| `ctf profile {list,show,add,use,remove}` | Manage named local CTF workspace references without moving files. |
+| `ctf completion <bash\|zsh\|fish>` | Output a static shell autocompletion script. |
 | `ctf script list` | List built-in CTF automation and solver scripts. |
 | `ctf script generate <name>` | Generate an automation script in the cwd. |
 | `ctf ai analyze [--dry-run] [--yes]` | Privacy-bounded local preview and explicit-consent AI analysis using Google Gemini. |
@@ -93,6 +112,7 @@ pip install -e .
 - **Submission Outcomes, History & Bulk CSV Bounds:** `ctf submit` and `ctf bulk` normalize remote responses (`correct`, `incorrect`, `already_solved`, `paused`, `ratelimited`, `error`, `unknown`), separate remote outcomes from local `.challenge.json`/`attempts.json` persistence, and avoid modifying a mismatched challenge directory when `--id` differs. Local `attempts.json` is bounded (`10 MiB`, `10,000` records, `16 KiB`/record, `200` rendered rows) and `ctf bulk` validates regular CSV files (`1 MiB`, `2,000` visited rows, `500` records, `4,096` field chars, `1,024` flag chars) before any submission. Exit codes distinguish accepted/already-solved (`0`), rejected/all-incorrect/invalid (`1`), paused/rate-limited (`3`), definite API error (`4`), and ambiguous outcome (`5`).
 - **Configuration Consistency & Bounded Writeup Export (`ctf init`, `ctf set`, `ctf export writeups`):** Configuration resolution distinguishes missing files, missing keys, explicit blank values, and malformed/null `.ctf_config.json` files without silently switching events when an explicit `--env` file is missing or invalid; `ctf list --offline` resolves event identity without requiring API credentials and matches `ctf sync --offline`. `ctf set` validates URLs, numeric bounds (`poll_interval` `5–3600`, `api_timeout` `1–120`, `max_retries` `0–10`), `flag_format`, and `discord_webhook_url` before atomic publication. `ctf export writeups` uses bounded `os.scandir()` traversal, rejects symlinks/special files/hardlinks, enforces file/aggregate/output byte budgets, protects workspace files and input sources from overwrite, and publishes atomically (`0600`).
 - **Watch Daemon & Offline Cache Reliability (`ctf watch`, `ctf sync --offline`, `ctf list --offline`):** `ctf watch` validates watch-root containment, rejects symlinks and special files (`O_NOFOLLOW | O_NONBLOCK`), enforces bounded `flag.txt` reads (`64 KiB`), match/queue/dedup caps (`16` matches/event, `1,024` flag chars, `64` pending events/submissions, `2,048` dedup entries), normalizes responses via shared Phase 3B outcomes without automatic `POST` replay, and shuts down tracked async tasks within finite timeouts. `ctf sync --offline` and `ctf list --offline` enforce explicit SQLite transactions/rollbacks, symlink/hardlink/special-file checks on `ctf_cache.db` and sidecars, non-secret event-origin matching, bounded row/byte limits (`5,000` sync / `10,000` stored / `5,000` query rows, `20 MiB` payload, `64 MiB` DB storage), read-only offline listing without network or credentials, and distinct personal vs team solved-state reporting.
+- **Workspace Portability Privacy, Bounded Reads & DayiStegoSolver Interop (`ctf export workspace`, `ctf import workspace`, `ctf report --dayi-report`):** Bundle export uses a strict positive-inclusion model that strips secret/flag keys from `.challenge.json` and excludes `.env*`, tokens, passwords, SQLite caches, `attempts.json`, binary attachments, symlinks, and hardlinks. Documentation reads are bounded incrementally (`PortabilityLimits`: `2 MiB`/file, `20 MiB` total, `25 MiB` archive, `500` files) before full allocation. Imports validate `manifest.json` (`format_version = "1.0"`), SHA-256 checksums, path containment, and destination conflicts, rolling back staged files atomically on failure. DayiStegoSolver integration is strictly limited to read-only local `report-v1.json` metadata counts without raw flag exposure, auto-launch, or command execution.
 - **Supported Python & Dependency Advisories:** Python `>=3.9` remains installable, while Python `>=3.10` is recommended so dependency resolution uses security-fixed `aiohttp`, `python-dotenv`, `pytest`, and `setuptools` releases without upstream Python 3.9 EOL advisories (Python 3.9 and 3.10 have both reached upstream EOL; `>=3.11` is recommended where available).
 
 ---
@@ -133,9 +153,20 @@ Dosya ekleri `aiohttp` ile asenkron olarak indirilir ve güvenilen kaynak (trust
 - **`ctf set`:** Dosyalara dokunmadan `flag_format`, `llm_api_key`, `discord_webhook_url` gibi anahtarları canlı olarak günceller.
 - **`ctf add`:** CTFd kategorisine göre temiz bir `challenge.txt` iskeleti oluşturarak ortamı analize hazır hale getirir.
 
-### 📊 Canlı Takip ve Raporlama
+### 📊 Canlı Takip, Yerel İstatistikler ve Raporlama
 - **`ctf track`:** Rakiplerinizin ilerleyişini terminalinizden anlık scoreboard üzerinden izleyin.
+- **`ctf stats [--json] [--profile AD]`:** Eksik veri uydurmadan ve takım-düzeyi kayıtlardan bireysel atıf çıkarmadan salt okunur yerel çalışma alanı ve takım istatistiklerini gösterir.
+- **`ctf report --format markdown|json|csv|html [--output YOL] [--profile AD] [--dayi-report YOL]`:** Dil-bağımsız JSON, tablo-güvenli CSV, yerelleştirilmiş Markdown ve kendi kendine yeten statik HTML (satır içi CSS, `@media print`, sıfır JavaScript ve sıfır dış istek) biçimlerinde yapılandırılmış yerel raporlar üretir.
 - **`ctf export writeups`:** Çözdüğünüz tüm soruları, kodladığınız çözüm betiklerini ve açıklamaları tek bir harika `writeups.md` dosyasına dönüştürerek blogunuzda paylaşmaya hazır hale getirin.
+
+### 🖥️ Yerel Rich TUI Prototipi, Taşınabilirlik ve Birlikte Çalışabilirlik
+- **Salt Okunur Rich TUI Prototipi:** Textual bağımlılığı veya ağ isteği olmadan yerel çalışma alanı özeti, çevrimdışı sorular, profiller, tanılama, belgeler ve ertelenmiş istatistik/rapor önizlemelerini inceleyin:
+  ```bash
+  python -m ctfshitcli.local_tui --workspace /path/to/workspace --snapshot --tab overview --lang tr
+  ```
+- **Çalışma Alanı Taşınabilirliği (`ctf export workspace` / `ctf import workspace`):** Yalnızca temizlenmiş `.ctf_config.json`, sır/flag anahtarları ayıklanmış `.challenge.json` ve izin verilen UTF-8 belgelerini (`README.md`, `notes.md`, `writeup.md`, `solution.md`) SHA-256 doğrulamalı sürümlü `.tar.gz` paketine aktarır; `--dry-run` önizleme, çakışma koruma ve hata durumunda atomik geri alma sağlar.
+- **Salt Okunur DayiStegoSolver Uyumluluğu:** `ctf report --dayi-report <yol>` yalnızca kullanıcının seçtiği yerel `report-v1.json` (`schema_version = 1`) üstveri özetlerini okur; DayiStegoSolver'ı otomatik başlatmaz, gömülü komutları çalıştırmaz ve ham flag değerlerini sızdırmaz.
+- **Yerelleştirme (`--lang en|tr` / `CTF_LANG`):** İnsan-okunur yerel CLI, TUI, Markdown ve HTML çıktıları İngilizce (`en`) ve Türkçe (`tr`) destekler; `--json` şemaları diller arasında kararlıdır. Python `>=3.9` desteklenir (`>=3.10`/`>=3.11` önerilir).
 
 ## 📦 Kurulum
 
@@ -163,6 +194,14 @@ pip install -e .
 | `ctf hint unlock <id>` | Belirli bir ipucunun kilidini açar. |
 | `ctf submissions <id>` | Lokal flag deneme geçmişinizi gösterir. |
 | `ctf export writeups` | Çözülen tüm soruları tek bir Markdown dosyasına dönüştürür. |
+| `ctf export workspace --output <yol> [--dry-run] [--overwrite]` | Sır içermeyen çalışma alanı üstverisini ve izinli belgeleri `.tar.gz` paketine aktarır. |
+| `ctf import workspace --input <yol> [--dest <dizin>] [--dry-run]` | Manifest/SHA-256 doğrulaması yaparak çakışmaları ezmeden paketi içe aktarır. |
+| `ctf stats [--json] [--profile <ad>]` | Salt okunur yerel çalışma alanı ve takım istatistiklerini gösterir. |
+| `ctf report [--format markdown\|json\|csv\|html] [--output <yol>] [--dayi-report <yol>]` | Yapılandırılmış salt okunur yerel çalışma alanı raporu üretir. |
+| `ctf doctor [--json]` | Salt okunur yerel ortam, yapılandırma ve önbellek tanılamasını çalıştırır. |
+| `ctf status [--json] [--profile <ad>]` | Yerel dizinler ve çevrimdışı önbellek özetini gösterir. |
+| `ctf profile {list,show,add,use,remove}` | Dosyaları taşımadan adlandırılmış yerel çalışma alanı profillerini yönetir. |
+| `ctf completion <bash\|zsh\|fish>` | Statik kabuk otomatik tamamlama betiği üretir. |
 | `ctf script list` | CTF'lerde zaman kazandıran hazır otomasyon betiklerini listeler. |
 | `ctf script generate <name>` | Seçilen otomasyon scriptini bulunduğunuz dizine kaydeder. |
 | `ctf ai analyze [--dry-run] [--yes]` | Gizlilik sınırlı yerel önizleme ve açık onaylı Google Gemini analizi yapar. |
@@ -187,6 +226,7 @@ pip install -e .
 - **API Yeniden Deneme, Gönderim Sonuçları ve CSV/Geçmiş Sınırları:** CTFd API istekleri yönlendirmeleri devre dışı bırakır, çözümlenmiş JSON yanıtlarını sınırlar (`2 MiB` standart, `10 MiB` liste, `64 KiB` hata, JSON derinliği `64`), toplam işlem süresi uygular ve yalnızca idempotent `GET`/`HEAD`/`OPTIONS` istekleri için `1 + max_retries` deneme yapar (`POST` istekleri yeniden denenmez). `ctf submit` ve `ctf bulk` sonuçları normalize eder, uzak durum ile yerel `attempts.json` / `.challenge.json` kaydını ayırır ve çıkış kodlarını (`0` kabul/çözülmüş, `1` reddedilmiş/tümü yanlış/geçersiz girdi, `3` duraklatılmış/hız sınırı, `4` API hatası, `5` belirsiz) raporlar; `attempts.json` (`10 MiB`, `10.000` kayıt) ve toplu CSV (`1 MiB`, `2.000` satır, `500` kayıt) sınırları uygulanır.
 - **Yapılandırma Tutarlılığı, Discord Gizliliği ve Sınırlı Writeup Dışa Aktarımı:** Açık `--env` seçimi eksik veya geçersiz olduğunda sessizce başka bir etkinliğe geçilmez; `ctf list --offline` API kimlik bilgileri olmadan etkinlik kimliğini çözer. `ctf set` tüm değerleri ve sayısal aralıkları atomik yazmadan önce doğrular; `discord_include_flag` (`false`) Discord bildirimlerinden flag spoiler alanını kaldırabilir. `ctf export writeups` sınırlı `os.scandir()` taraması, sembolik bağlantı/özel dosya reddi, bayt bütçeleri ve atomik (`0600`) yazma uygular.
 - **İzleme İblisi ve Çevrimdışı Önbellek Güvenilirliği (`ctf watch`, `ctf sync --offline`, `ctf list --offline`):** `ctf watch` sembolik bağlantıları ve özel dosyaları reddeder, `flag.txt` okumalarını (`64 KiB`) ve kuyruk/tekilleştirme sınırlarını uygular, otomatik `POST` tekrarı yapmadan normalize edilmiş sonuçları kullanır ve görevleri sonlu sürede kapatır. `ctf sync --offline` ve `ctf list --offline` açık SQLite işlemleri/geri alma, `ctf_cache.db` dosya güvenliği, etkinlik kimliği doğrulaması, sonlu satır/bayt sınırları ve ağ/kimlik bilgisi gerektirmeyen salt okunur çevrimdışı listeleme sağlar.
+- **Çalışma Alanı Taşınabilirliği Gizliliği, Sınırlı Okumalar ve DayiStegoSolver Uyumluluğu:** `ctf export workspace` katı bir pozitif kapsam modeliyle `.challenge.json` içindeki gizli/flag anahtarlarını ayıklar; `.env*`, token'lar, parolalar, SQLite önbellekleri, `attempts.json`, ikili ekler ve sembolik/sabit bağlantıları hariç tutar, belge okumalarını `PortabilityLimits` (`2 MiB`/dosya, `20 MiB` toplam, `25 MiB` arşiv, `500` dosya) içinde artımlı olarak sınırlar. `ctf import workspace` manifest (`format_version = "1.0"`), SHA-256 ve çakışma doğrulaması sonrası hata durumunda atomik geri alma uygular. DayiStegoSolver uyumluluğu yalnızca salt okunur yerel `report-v1.json` özetleriyle sınırlıdır.
 
 ---
 **Lisans:** MIT  
