@@ -6,6 +6,8 @@ import json
 import os
 from pathlib import Path
 
+import pytest
+
 from ctfshitcli.adapters import LocalWorkspaceAdapter
 from ctfshitcli.i18n import validate_catalogue_completeness
 from ctfshitcli.offline_cache import OfflineCache, canonical_event_origin
@@ -257,16 +259,24 @@ def test_stats_canonical_submitted_at_result_and_mixed_tz_ordering(tmp_path: Pat
 
 
 
-def test_stats_uses_cache_status_and_totals_from_the_same_snapshot(tmp_path: Path) -> None:
+@pytest.mark.parametrize("initial_cache", ["empty", "missing", "corrupt"])
+def test_stats_uses_cache_status_and_totals_from_the_same_snapshot(tmp_path: Path, initial_cache: str) -> None:
+    from ctfshitcli.offline_cache import get_cache_path
+    from ctfshitcli.services.challenges import list_challenges_offline
     from ctfshitcli.services.status import collect_workspace_status
 
     origin = "https://ctf.example.org"
     (tmp_path / WORKSPACE_CONFIG_FILENAME).write_text(json.dumps({"ctf_url": origin}), encoding="utf-8")
     _write_challenge_dir(tmp_path, "Web", "first", cid=1, name="First")
-    with OfflineCache(tmp_path):
-        pass
+    if initial_cache == "empty":
+        with OfflineCache(tmp_path):
+            pass
+    elif initial_cache == "corrupt":
+        get_cache_path(tmp_path).write_bytes(b"Fixture: invalid SQLite")
     old_status = collect_workspace_status(cwd=tmp_path)
-    assert old_status.cache_status == "empty"
+    assert old_status.cache_status == initial_cache
+    if initial_cache == "corrupt":
+        get_cache_path(tmp_path).unlink()
     with OfflineCache(tmp_path) as cache:
         cache.replace_snapshot(
             [
@@ -277,8 +287,10 @@ def test_stats_uses_cache_status_and_totals_from_the_same_snapshot(tmp_path: Pat
             solved_team_ids=set(),
         )
 
-    report = collect_workspace_stats(cwd=tmp_path, preloaded_status=old_status)
+    offline = list_challenges_offline(workspace_root=tmp_path, expected_origin=canonical_event_origin(origin))
+    report = collect_workspace_stats(cwd=tmp_path, preloaded_status=old_status, preloaded_offline=offline)
     assert report.cache_status == "ok"
     assert report.total_challenges == 2
     assert report.workspace_coverage_pct == 50.0
-    assert not any("contains 0 challenges" in warning for warning in report.warnings)
+    assert not report.errors and report.cache_available
+    assert not any("contains 0 challenges" in warning or "is not present" in warning for warning in report.warnings)

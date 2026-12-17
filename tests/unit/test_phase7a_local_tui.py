@@ -337,3 +337,28 @@ def test_tui_discovers_workspace_root_from_challenge_subdir(tmp_path: Path) -> N
     assert data.workspace_root == ws.resolve()
     assert len(data.challenges_result.challenges) >= 2
 
+
+
+def test_tui_explicit_adapter_preserves_configuration_discovery_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ctfshitcli.adapters import LocalWorkspaceAdapter
+    from ctfshitcli.local_tui import _ensure_stats_loaded, load_local_tui_data
+
+    workspace = tmp_path / "ws"
+    _setup_tui_workspace(workspace)
+    child = workspace / "nested"
+    child.mkdir()
+    (workspace / ".ctf_config.json").write_text("{}", encoding="utf-8")
+    (workspace / ".env").unlink(missing_ok=True)
+    (child / ".env").write_text("CTF_URL=https://other-event.example.org\n", encoding="utf-8")
+    monkeypatch.delenv("CTF_URL", raising=False)
+    adapter = LocalWorkspaceAdapter()
+    eager = load_local_tui_data(child, adapter=adapter, include_stats=True)
+    lazy = _ensure_stats_loaded(load_local_tui_data(child, adapter=adapter), adapter=adapter)
+    for data in (eager, lazy):
+        assert data.workspace_root == workspace
+        assert data.challenges_result.cache_status == "identity_mismatch"
+        assert data.stats_report is not None
+        assert data.stats_report.cache_status == "identity_mismatch"
+        assert not data.stats_report.cache_available

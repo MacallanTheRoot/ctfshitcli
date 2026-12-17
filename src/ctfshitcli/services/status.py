@@ -467,9 +467,12 @@ def collect_workspace_status(
     cache_team_state: Optional[str] = None
     cache_cats: Tuple[CachedCategoryCount, ...] = ()
 
+    from ctfshitcli.services.challenges import CACHE_EMPTY_WARNING, CACHE_MISSING_WARNING, build_cache_warnings
+
+    cache_error_start = len(errors)
     db_path = get_cache_path(workspace_root)
     if not os.path.lexists(db_path):
-        warnings.append("Offline cache 'ctf_cache.db' is not present; run 'ctf sync --offline' to populate.")
+        warnings.append(CACHE_MISSING_WARNING)
     else:
         in_query = False
         try:
@@ -510,8 +513,6 @@ def collect_workspace_status(
                     )
                     for r in summary_rows
                 )
-
-                from ctfshitcli.services.challenges import CACHE_EMPTY_WARNING, build_cache_warnings
 
                 if meta.row_count == 0:
                     warnings.append(CACHE_EMPTY_WARNING)
@@ -592,4 +593,5 @@ def collect_workspace_status(
         cache_categories=cache_cats,
         warnings=tuple(warnings),
         errors=tuple(errors),
+        cache_errors=tuple(errors[cache_error_start:]),
     )

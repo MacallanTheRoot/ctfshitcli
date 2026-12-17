@@ -164,7 +164,7 @@ Dosya ekleri `aiohttp` ile asenkron olarak indirilir ve güvenilen kaynak (trust
   ```bash
   python -m ctfshitcli.local_tui --workspace /path/to/workspace --snapshot --tab overview --lang tr
   ```
-- **Çalışma Alanı Taşınabilirliği (`ctf export workspace` / `ctf import workspace`):** Yalnızca temizlenmiş `.ctf_config.json`, sır/flag anahtarları ayıklanmış `.challenge.json` ve bilinen sır/flag kalıplarına karşı sezgisel olarak maskelenmiş izin verilen UTF-8 belgelerini (`README.md`, `notes.md`, `writeup.md`, `solution.md`) SHA-256 doğrulamalı sürümlü `.tar.gz` paketine aktarır; `--dry-run` önizleme, çakışma koruma ve hata durumunda atomik geri alma sağlar.
+- **Çalışma Alanı Taşınabilirliği (`ctf export workspace` / `ctf import workspace`):** Yalnızca temizlenmiş `.ctf_config.json`, sır/flag anahtarları ayıklanmış `.challenge.json` ve bilinen sır/flag kalıplarına karşı sezgisel olarak maskelenmiş izin verilen UTF-8 belgelerini (`README.md`, `notes.md`, `writeup.md`, `solution.md`) SHA-256 doğrulamalı sürümlü `.tar.gz` paketine aktarır; `--dry-run` önizleme, çakışma koruma, aşamalı yayınlama ve hata durumunda geri alma sağlar.
 - **Salt Okunur DayiStegoSolver Uyumluluğu:** `ctf report --dayi-report <yol>` yalnızca kullanıcının seçtiği yerel `report-v1.json` (`schema_version = 1`) üstveri özetlerini okur; DayiStegoSolver'ı otomatik başlatmaz, gömülü komutları çalıştırmaz ve ham flag değerlerini sızdırmaz.
 - **Yerelleştirme (`--lang en|tr` / `CTF_LANG`):** İnsan-okunur yerel CLI, TUI, Markdown ve HTML çıktıları İngilizce (`en`) ve Türkçe (`tr`) destekler; `--json` şemaları diller arasında kararlıdır. Python `>=3.9` desteklenir (`>=3.10`/`>=3.11` önerilir).
 

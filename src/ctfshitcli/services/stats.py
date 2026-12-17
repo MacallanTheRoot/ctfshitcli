@@ -317,23 +317,23 @@ def collect_workspace_stats(
     snapshot_meta = None
     cache_status = status.cache_status
 
-    if status.cache_available and status.workspace_root is not None:
-        offline_res = (
-            preloaded_offline
-            if preloaded_offline is not None and profile is None
-            else list_challenges_offline(
-                workspace_root=status.workspace_root,
-                expected_origin=status.event_origin,
-            )
+    offline_res = preloaded_offline if profile is None else None
+    if offline_res is None and status.cache_available and status.workspace_root is not None:
+        offline_res = list_challenges_offline(
+            workspace_root=status.workspace_root,
+            expected_origin=status.event_origin,
         )
-        if offline_res.error and offline_res.error not in errors:
-            errors.append(offline_res.error)
-
+    if offline_res is not None and (
+        status.cache_available
+        or (status.workspace_root is not None and offline_res.cache_meta is not None)
+    ):
         if offline_res.status in ("ok", "empty_snapshot"):
             offline_ok = True
             snapshot_meta = offline_res.cache_meta
             cache_status = offline_res.cache_status
             warnings = [w for w in warnings if w not in CACHE_SNAPSHOT_WARNINGS]
+            if status.cache_errors:
+                del errors[-len(status.cache_errors):]
             if cache_status == "empty":
                 warnings.append(CACHE_EMPTY_WARNING)
             (
@@ -343,6 +343,8 @@ def collect_workspace_stats(
                 partial_records,
                 points_incomplete,
             ) = aggregate_challenge_records(offline_res.challenges)
+        elif offline_res.error and offline_res.error not in errors:
+            errors.append(offline_res.error)
 
         warnings.extend(w for w in offline_res.warnings if w not in warnings)
 
@@ -371,7 +373,7 @@ def collect_workspace_stats(
         limitations.append(f"{duplicate_records} duplicate challenge record(s) observed in local snapshot.")
 
     categories_out: List[CategoryStatsRow] = []
-    if status.cache_available and offline_ok:
+    if offline_ok:
         all_cats = sorted(set(cache_cat_map.keys()) | set(local_by_cat.keys()), key=str.casefold)
         for cat in all_cats:
             cb = cache_cat_map.get(cat)
@@ -475,11 +477,12 @@ def collect_workspace_stats(
         data_source = "unavailable"
         limitations.append("Neither an offline cache nor local challenge directories were found.")
 
-    coverage_denom = total_ch if (status.cache_available and offline_ok) else status.cache_challenges_total
+    cache_available = offline_ok or status.cache_available
+    coverage_denom = total_ch if offline_ok else status.cache_challenges_total
     coverage_pct: Optional[float] = None
     if (
         status.local_challenges_total is not None
-        and status.cache_available
+        and cache_available
         and coverage_denom is not None
     ):
         coverage_pct = compute_percentage(status.local_challenges_total, coverage_denom)
@@ -498,7 +501,7 @@ def collect_workspace_stats(
         event_origin=eff_origin,
         data_source=data_source,
         cache_status=cache_status,
-        cache_available=status.cache_available,
+        cache_available=cache_available,
         cache_is_stale=eff_is_stale,
         cache_is_legacy=eff_is_legacy,
         cache_last_sync_at=eff_last_sync,

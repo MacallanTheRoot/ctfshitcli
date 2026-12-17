@@ -306,8 +306,11 @@ def export_workspace_bundle(
     def _add_entry(rel_posix: str, data: bytes, kind: str) -> Optional[str]:
         nonlocal total_bytes
         arcname = f"workspace/{rel_posix}"
-        if len(arcname) > active_limits.max_path_len:
-            return f"Path exceeds portability limit ({len(arcname)} > {active_limits.max_path_len}): {arcname}"
+        try:
+            _validate_archive_member_path(arcname, max_path_len=active_limits.max_path_len)
+            arcname.encode("utf-8")
+        except ValueError:
+            return f"Unsupported workspace bundle path: {arcname!r}"
         if len(staged_items) >= active_limits.max_files:
             return f"Export exceeds maximum file count limit ({active_limits.max_files})."
         if len(data) > active_limits.max_file_bytes:
@@ -518,9 +521,16 @@ def export_workspace_bundle(
         else:
             _publish_file_no_replace(tmp_path, out_file)
             try:
-                tmp_path.unlink()
+                tmp_path.unlink(missing_ok=True)
             except OSError as exc:
-                warnings.append(f"Bundle published; could not remove temporary file {tmp_path}: {exc}")
+                return WorkspaceExportResult(
+                    bundle_path=out_file,
+                    workspace_root=root,
+                    format_version=PORTABILITY_FORMAT_VERSION,
+                    dry_run=False,
+                    warnings=tuple(warnings),
+                    errors=(f"Export left linked files at {out_file} and {tmp_path}: {exc}",),
+                )
     except FileExistsError:
         if tmp_path is not None:
             try:
@@ -738,7 +748,7 @@ def import_workspace_bundle(
 
     try:
         manifest = json.loads(member_bytes["manifest.json"].decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+    except (ValueError, RecursionError) as exc:
         return WorkspaceImportResult(
             bundle_path=bundle,
             destination_root=dest,
@@ -879,24 +889,47 @@ def import_workspace_bundle(
             dry_run=dry_run,
             errors=(f"Refusing symlink destination directory: {dest}",),
         )
-    dest = dest.resolve()
+    try:
+        try:
+            dest = dest.resolve(strict=True)
+        except FileNotFoundError:
+            dest = dest.resolve()
+    except (OSError, RuntimeError) as exc:
+        return WorkspaceImportResult(
+            bundle_path=bundle,
+            destination_root=dest,
+            format_version=PORTABILITY_FORMAT_VERSION,
+            dry_run=dry_run,
+            errors=(f"Could not resolve import destination {dest}: {exc}",),
+        )
 
     conflicts: List[str] = []
     seen_target_keys: Set[str] = set()
     target_pairs: List[Tuple[Path, str, bytes]] = []
     for entry in planned:
         rel_sub = entry.arcname[len("workspace/") :]
-        # Reject any existing symlink component along rel_sub inside dest
         cur_check = dest
         for seg in Path(rel_sub).parts[:-1]:
-            cur_check = cur_check / seg
-            if os.path.lexists(cur_check) and os.path.islink(cur_check):
+            cur_check /= seg
+            try:
+                mode = cur_check.lstat().st_mode
+            except FileNotFoundError:
+                break
+            except OSError as exc:
+                mode = None
+                problem = f"Could not inspect import parent {cur_check}: {exc}"
+            else:
+                problem = (
+                    f"Refusing symlink directory inside destination: {cur_check}"
+                    if stat.S_ISLNK(mode) else f"Import parent is not a directory: {cur_check}"
+                )
+            if mode is None or not stat.S_ISDIR(mode):
                 return WorkspaceImportResult(
                     bundle_path=bundle,
                     destination_root=dest,
                     format_version=PORTABILITY_FORMAT_VERSION,
                     dry_run=dry_run,
-                    errors=(f"Refusing symlink directory inside destination: {cur_check}",),
+                    errors=(problem,),
                 )
         lexical_target = dest / rel_sub
         if os.path.lexists(lexical_target):
@@ -934,6 +967,16 @@ def import_workspace_bundle(
             conflicts=tuple(conflicts),
             errors=(f"Import aborted: {len(conflicts)} destination conflict(s) exist (no files overwritten).",),
         )
+
+    for target, rel_sub, _ in target_pairs:
+        if any(os.path.normcase(str(parent)) in seen_target_keys for parent in target.parents):
+            return WorkspaceImportResult(
+                bundle_path=bundle,
+                destination_root=dest,
+                format_version=PORTABILITY_FORMAT_VERSION,
+                dry_run=dry_run,
+                errors=(f"An import parent is also a planned file: {rel_sub}",),
+            )
 
     if dest.exists() and not dest.is_dir():
         return WorkspaceImportResult(
@@ -989,6 +1032,8 @@ def import_workspace_bundle(
             staged_file = staging_dir / rel_sub
             staged_file.parent.mkdir(parents=True, exist_ok=True)
             staged_file.write_bytes(payload)
+            if rel_sub == WORKSPACE_CONFIG_FILENAME and os.name == "posix":
+                staged_file.chmod(0o600)
             staged_sources.append((staged_file, target))
 
         for staged_file, target in staged_sources:
@@ -996,9 +1041,9 @@ def import_workspace_bundle(
             for segment in target.parent.relative_to(dest).parts:
                 parent /= segment
                 make_directory(parent)
-            staged_stat = staged_file.stat()
+            created_files.append((target, staged_file.stat()))
             _publish_file_no_replace(staged_file, target)
-            created_files.append((target, staged_stat))
+            staged_file.unlink()
     except BaseException as exc:
         leftover_files: List[Path] = []
         leftover_dirs: List[Path] = []

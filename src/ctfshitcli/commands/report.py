@@ -101,6 +101,8 @@ def cmd_report(
 ) -> None:
     """Generate a structured read-only local workspace report."""
     from ctfshitcli.i18n import get_language, t
+    from ctfshitcli.output_json import utf8_safe_display
+    from ctfshitcli.security import redact_text, strip_control_chars
     from ctfshitcli.services.dayi_interop import load_dayi_report_summary
     from ctfshitcli.services.reporting import generate_local_report
     from ctfshitcli.services.stats import collect_workspace_stats
@@ -143,7 +145,8 @@ def cmd_report(
             sys.exit(1)
 
     for warn in stats.warnings:
-        click.echo(f"{t('alert.warning')}: {warn}", err=True)
+        message = utf8_safe_display(redact_text(strip_control_chars(warn)))
+        click.echo(f"{t('alert.warning')}: {message}", err=True)
 
     if output_path is not None:
         return

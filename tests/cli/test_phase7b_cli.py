@@ -254,3 +254,17 @@ def test_report_preserves_selected_profile_registry(tmp_path: Path, monkeypatch)
 
     assert result.exit_code == 1 and "selected input file" in result.output
     assert registry.read_bytes() == before
+
+
+def test_report_stderr_sanitizes_metadata_warning(tmp_path: Path, monkeypatch) -> None:
+    ws = _make_workspace(tmp_path)
+    monkeypatch.chdir(ws)
+    bad_dir = ws / "Web" / "fixture-\x1b[2J"
+    bad_dir.mkdir()
+    (bad_dir / CHALLENGE_META_FILENAME).write_text("{corrupt", encoding="utf-8")
+
+    result = CliRunner().invoke(cli, ["report", "--format", "csv"], color=True)
+
+    assert result.exit_code == 0
+    assert "Warning:" in result.output and "fixture-" in result.output
+    assert "\x1b[2J" not in result.output

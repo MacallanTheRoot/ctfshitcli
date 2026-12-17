@@ -164,6 +164,7 @@ def filter_offline_challenges(
     return out
 
 
+CACHE_MISSING_WARNING = "Offline cache 'ctf_cache.db' is not present; run 'ctf sync --offline' to populate."
 CACHE_EMPTY_WARNING = "Offline cache exists but contains 0 challenges."
 _CACHE_STALE_WARNING = "Offline cache is stale; run 'ctf sync --offline' to refresh."
 _CACHE_LEGACY_WARNING = "Legacy offline cache detected without verified event provenance."
@@ -171,7 +172,7 @@ _CACHE_ORIGIN_WARNING = "Offline cache has v1 metadata without a recorded event 
 _CACHE_TEAM_UNAVAILABLE_WARNING = "Cached team solves are unavailable (personal solves only)."
 _CACHE_TEAM_STALE_WARNING = "Cached team solves are retained from an older sync."
 CACHE_SNAPSHOT_WARNINGS = frozenset({
-    CACHE_EMPTY_WARNING, _CACHE_STALE_WARNING, _CACHE_LEGACY_WARNING, _CACHE_ORIGIN_WARNING,
+    CACHE_MISSING_WARNING, CACHE_EMPTY_WARNING, _CACHE_STALE_WARNING, _CACHE_LEGACY_WARNING, _CACHE_ORIGIN_WARNING,
     _CACHE_TEAM_UNAVAILABLE_WARNING, _CACHE_TEAM_STALE_WARNING,
 })
 

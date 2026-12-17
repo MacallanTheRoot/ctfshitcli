@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -104,6 +105,8 @@ def test_export_import_round_trip_unicode_and_privacy_exclusions(tmp_path: Path)
     imp_res = import_workspace_bundle(bundle, dest)
     assert not imp_res.errors
     assert imp_res.files_written == 3
+    if os.name == "posix":
+        assert (dest / WORKSPACE_CONFIG_FILENAME).stat().st_mode & 0o777 == 0o600
     assert (dest / "Kripto" / "Şifre-Çözümü" / "README.md").read_text(encoding="utf-8") == "# Şifre Çözümü\nNotlar\n"
     assert serialize_import_result(imp_res)["command"] == "import workspace"
 
@@ -497,8 +500,6 @@ def test_portability_tar_metadata_budget_manifest_budget_and_relative_dest(
     col_tar = tmp_path / "col.tar.gz"
     f1 = b"one"
     f2 = b"two"
-    import hashlib
-
     m_col = {
         "format_version": PORTABILITY_FORMAT_VERSION,
         "files": [
@@ -531,13 +532,16 @@ def test_portability_no_replace_and_incomplete_rollback(
     bundle = tmp_path / "rb2.tar.gz"
     assert not export_workspace_bundle(ws, bundle).errors
 
-    # Export no-replace race: target created before _publish_file_no_replace -> FileExistsError, no overwrite
     existing_out = tmp_path / "race.tar.gz"
-    existing_out.write_bytes(b"KEEP_ORIGINAL")
-    with pytest.raises(FileExistsError):
-        tmp_src = tmp_path / "tmp_src.bin"
-        tmp_src.write_bytes(b"NEW_DATA")
-        port_mod._publish_file_no_replace(tmp_src, existing_out)
+    publish_no_replace = port_mod._publish_file_no_replace
+
+    def publish_with_competitor(src: Path, dst: Path) -> None:
+        dst.write_bytes(b"KEEP_ORIGINAL")
+        publish_no_replace(src, dst)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(port_mod, "_publish_file_no_replace", publish_with_competitor)
+        assert export_workspace_bundle(ws, existing_out).errors
     assert existing_out.read_bytes() == b"KEEP_ORIGINAL"
 
     # Incomplete rollback reporting when unlink fails during error cleanup (M9)
@@ -584,7 +588,7 @@ def test_workspace_import_counts_pax_extension_records(tmp_path: Path) -> None:
     assert not import_workspace_bundle(bundle, dest, dry_run=True).errors
 
 
-@pytest.mark.parametrize("operation", ["allocate_export", "allocate_import", "link", "cleanup"])
+@pytest.mark.parametrize("operation", ["allocate_export", "allocate_import", "link", "cleanup", "unlink_stage"])
 def test_portability_filesystem_failure_results(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
 ) -> None:
@@ -608,6 +612,15 @@ def test_portability_filesystem_failure_results(
     assert not export_workspace_bundle(ws, bundle).errors
     if operation == "allocate_import":
         monkeypatch.setattr(portability.tempfile, "mkdtemp", deny)
+    elif operation == "unlink_stage":
+        real_unlink = Path.unlink
+
+        def fail_staged_file(path: Path, missing_ok: bool = False) -> None:
+            if path.parent.name.startswith(".ctf_import_tmp_"):
+                raise PermissionError("Injected staging link cleanup failure")
+            real_unlink(path, missing_ok=missing_ok)
+
+        monkeypatch.setattr(Path, "unlink", fail_staged_file)
     else:
         monkeypatch.setattr(os, "link", deny)
         if operation == "cleanup":
@@ -653,3 +666,106 @@ def test_import_preview_rejects_existing_non_directory(tmp_path: Path) -> None:
         result = import_workspace_bundle(bundle, dest, dry_run=dry_run)
         assert "not a directory" in result.errors[0]
         assert dest.read_bytes() == b"preserve this fixture"
+
+
+@pytest.mark.parametrize("directory", ["literal\\backslash", os.fsdecode(b"invalid-\xff")])
+def test_export_returns_structured_error_for_unsupported_names(tmp_path: Path, directory: str) -> None:
+    if os.name != "posix":
+        pytest.skip("POSIX filename fixture")
+    ws = tmp_path / "ws"
+    doc = ws / directory / "README.md"
+    doc.parent.mkdir(parents=True)
+    doc.write_text("fixture", encoding="utf-8")
+    output = tmp_path / "bundle.tar.gz"
+
+    for dry_run in (True, False):
+        result = export_workspace_bundle(ws, output, dry_run=dry_run)
+        assert "Unsupported workspace bundle path" in result.errors[0]
+        assert not output.exists()
+
+
+def test_export_reports_unusable_bundle_if_staging_link_remains(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    bundle = tmp_path / "bundle.tar.gz"
+    real_unlink = Path.unlink
+
+    def fail_staging_unlink(path: Path, missing_ok: bool = False) -> None:
+        if path.name.startswith(".ctf_bundle_"):
+            raise PermissionError("Injected staging link cleanup failure")
+        real_unlink(path, missing_ok=missing_ok)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", fail_staging_unlink)
+        result = export_workspace_bundle(ws, bundle)
+        staging_file, = tmp_path.glob(".ctf_bundle_*")
+        assert "Export left linked files" in result.errors[0]
+        assert str(staging_file) in result.errors[0]
+        assert bundle.samefile(staging_file)
+
+    staging_file.unlink()
+    assert not import_workspace_bundle(bundle, tmp_path / "restore", dry_run=True).errors
+
+
+@pytest.mark.parametrize("problem", ["value_error", "ancestor_loop", "existing_parent_file", "planned_parent_file"])
+def test_import_previews_validate_manifest_and_parent_paths(tmp_path: Path, problem: str) -> None:
+    dest = tmp_path / "restore"
+    payloads = {"workspace/Web/README.md": b"notes"}
+    if problem == "planned_parent_file":
+        payloads["workspace/Web/README.md/notes.md"] = b"nested"
+    if problem == "existing_parent_file":
+        dest.mkdir()
+        (dest / "Web").write_bytes(b"preserve file")
+    if problem == "ancestor_loop":
+        loop = tmp_path / "loop"
+        loop.symlink_to(loop)
+        dest = loop / "restore"
+    manifest = {
+        "format_version": PORTABILITY_FORMAT_VERSION,
+        "files": [
+            {"arcname": path, "size_bytes": len(content), "sha256": hashlib.sha256(content).hexdigest(),
+             "kind": "documentation"}
+            for path, content in payloads.items()
+        ],
+    }
+    payloads["manifest.json"] = (
+        b'{"format_version":"1.0","files":' + b"9" * 5000 + b"}"
+        if problem == "value_error"
+        else json.dumps(manifest).encode()
+    )
+    bundle = tmp_path / "bundle.tar.gz"
+    _build_tar(bundle, payloads)
+
+    for dry_run in (True, False):
+        result = import_workspace_bundle(bundle, dest, dry_run=dry_run)
+        assert result.errors and result.files_written == 0
+    if problem == "existing_parent_file":
+        assert (dest / "Web").read_bytes() == b"preserve file"
+    else:
+        assert not dest.exists()
+
+
+def test_import_rolls_back_if_interrupted_right_after_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ctfshitcli.services import portability
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / WORKSPACE_CONFIG_FILENAME).write_text('{"ctf_name": "Synthetic"}', encoding="utf-8")
+    output = tmp_path / "bundle.tar.gz"
+    assert not export_workspace_bundle(ws, output).errors
+
+    real_publish = portability._publish_file_no_replace
+
+    def interrupt_after_publish(src: Path, dst: Path) -> None:
+        real_publish(src, dst)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(portability, "_publish_file_no_replace", interrupt_after_publish)
+    dest = tmp_path / "dest"
+    with pytest.raises(KeyboardInterrupt):
+        import_workspace_bundle(output, dest)
+    assert not dest.exists()

@@ -93,7 +93,6 @@ class LocalTUISnapshotData:
 
 
 def _load_stats_report(
-    ws_resolved: Path,
     status_rep: WorkspaceStatusReport,
     challenges_res: OfflineChallengeListResult,
     *,
@@ -101,11 +100,11 @@ def _load_stats_report(
     env_path: Optional[Path] = None,
 ) -> WorkspaceStatsReport:
     if adapter is not None:
-        return adapter.get_stats(cwd=ws_resolved, env_path=env_path)
+        return adapter.get_stats(cwd=status_rep.cwd, env_path=env_path)
     from ctfshitcli.services.stats import collect_workspace_stats
 
     return collect_workspace_stats(
-        cwd=ws_resolved,
+        cwd=status_rep.cwd,
         env_path=env_path,
         preloaded_status=status_rep,
         preloaded_offline=challenges_res,
@@ -121,7 +120,6 @@ def _ensure_stats_loaded(
     if data.stats_report is not None:
         return data
     stats_rep = _load_stats_report(
-        data.workspace_root,
         data.status_report,
         data.challenges_result,
         adapter=adapter,
@@ -146,7 +144,7 @@ def load_local_tui_data(
     expected_origin: Optional[str] = status_rep.event_origin
     if expected_origin is None:
         try:
-            expected_origin = resolve_offline_expected_origin({"env": env_path}, effective_ws, cwd=effective_ws)
+            expected_origin = resolve_offline_expected_origin({"env": env_path}, effective_ws, cwd=ws_resolved)
         except (FileNotFoundError, ValueError, OSError):
             expected_origin = None
 
@@ -158,7 +156,6 @@ def load_local_tui_data(
     profiles_rep = reader.list_profiles()
     stats_rep: Optional[WorkspaceStatsReport] = (
         _load_stats_report(
-            effective_ws,
             status_rep,
             challenges_res,
             adapter=adapter,

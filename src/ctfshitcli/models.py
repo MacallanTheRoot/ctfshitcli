@@ -482,6 +482,7 @@ class WorkspaceStatusReport:
     cache_categories: Tuple[CachedCategoryCount, ...] = ()
     warnings: Tuple[str, ...] = ()
     errors: Tuple[str, ...] = ()
+    cache_errors: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
