@@ -157,25 +157,34 @@ def test_import_rejects_missing_manifest_bad_version_checksum_and_duplicates(tmp
     assert any("Duplicate" in e for e in res4.errors)
 
 
-def test_import_conflict_no_overwrite_and_readonly_dest_rejected(tmp_path: Path) -> None:
+def test_import_conflict_no_overwrite_and_readonly_dest_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     ws = tmp_path / "ws"
     ws.mkdir()
-    (ws / WORKSPACE_CONFIG_FILENAME).write_text('{"event_name": "Demo"}', encoding="utf-8")
+    (ws / WORKSPACE_CONFIG_FILENAME).write_text('{"ctf_name": "Demo"}', encoding="utf-8")
     bundle = tmp_path / "b.tar.gz"
     export_workspace_bundle(ws, bundle)
 
     dest = tmp_path / "existing_dest"
     dest.mkdir()
-    (dest / WORKSPACE_CONFIG_FILENAME).write_text('{"event_name": "KeepMe"}', encoding="utf-8")
+    (dest / WORKSPACE_CONFIG_FILENAME).write_text('{"ctf_name": "KeepMe"}', encoding="utf-8")
     res = import_workspace_bundle(bundle, dest)
     assert res.conflicts == (WORKSPACE_CONFIG_FILENAME,)
     assert res.errors
-    assert (dest / WORKSPACE_CONFIG_FILENAME).read_text(encoding="utf-8") == '{"event_name": "KeepMe"}'
+    assert (dest / WORKSPACE_CONFIG_FILENAME).read_text(encoding="utf-8") == '{"ctf_name": "KeepMe"}'
 
     ro_dest = tmp_path / "ro_dest"
     ro_dest.mkdir()
     os.chmod(ro_dest, 0o555)
     try:
+        real_access = os.access
+        if real_access(ro_dest, os.W_OK | os.X_OK):
+            monkeypatch.setattr(
+                os,
+                "access",
+                lambda p, mode: False if Path(p) == ro_dest.resolve() else real_access(p, mode),
+            )
         ro_res = import_workspace_bundle(bundle, ro_dest)
         assert any("not writable" in e for e in ro_res.errors)
         assert list(ro_dest.iterdir()) == []
@@ -211,16 +220,16 @@ def test_import_rollback_on_interruption_cleans_temp_files(
 
     dest = tmp_path / "dest_rb"
     dest.mkdir()
-    real_replace = os.replace
+    real_link = os.link
     calls = {"n": 0}
 
     def _boom_on_second(src: object, dst: object) -> None:
         calls["n"] += 1
         if calls["n"] == 2:
             raise OSError("Simulated disk full")
-        real_replace(src, dst)  # type: ignore[arg-type]
+        real_link(src, dst)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(os, "replace", _boom_on_second)
+    monkeypatch.setattr(os, "link", _boom_on_second)
     res = import_workspace_bundle(bundle, dest)
     assert any("rolled back" in e for e in res.errors)
     assert list(dest.iterdir()) == []
@@ -415,3 +424,141 @@ def test_portability_corrupt_inputs_overwrite_and_manifest_edge_cases(tmp_path: 
         },
     )
     assert any("missing from archive" in e for e in import_workspace_bundle(miss_m, tmp_path / "c3").errors)
+
+
+def test_portability_ctf_name_doc_secret_redaction_and_truncated_gzip(tmp_path: Path) -> None:
+    ws = tmp_path / "ws_priv"
+    cdir = ws / "Crypto" / "c1"
+    cdir.mkdir(parents=True)
+    (ws / WORKSPACE_CONFIG_FILENAME).write_text(
+        json.dumps({"ctf_name": "MyEvent2026", "ctf_token": "tok_cfg_9999"}), encoding="utf-8"
+    )
+    (ws / ".env").write_text("API_SECRET=env_secret_8888\n", encoding="utf-8")
+    (cdir / CHALLENGE_META_FILENAME).write_text(
+        json.dumps({"id": 1, "name": "C1", "flag": "CTF{known_chal_flag_777}"}), encoding="utf-8"
+    )
+    (cdir / "writeup.md").write_text(
+        "Flag was CTF{known_chal_flag_777}, token tok_cfg_9999, env env_secret_8888.\n",
+        encoding="utf-8",
+    )
+    bundle = tmp_path / "priv.tar.gz"
+    exp = export_workspace_bundle(ws, bundle)
+    assert not exp.errors
+    assert any("inspect included Markdown files before sharing" in w for w in exp.warnings)
+
+    dest = tmp_path / "dest_rel"
+    imp = import_workspace_bundle(bundle, dest)
+    assert not imp.errors
+    cfg_restored = json.loads((dest / WORKSPACE_CONFIG_FILENAME).read_text(encoding="utf-8"))
+    assert cfg_restored["ctf_name"] == "MyEvent2026"
+    wu = (dest / "Crypto" / "c1" / "writeup.md").read_text(encoding="utf-8")
+    assert "CTF{known_chal_flag_777}" not in wu
+    assert "tok_cfg_9999" not in wu
+    assert "env_secret_8888" not in wu
+
+    # Truncated gzip archive -> structured invalid-bundle error (catches EOFError)
+    raw_gz = bundle.read_bytes()
+    trunc = tmp_path / "trunc.tar.gz"
+    trunc.write_bytes(raw_gz[: max(10, len(raw_gz) // 2)])
+    res_trunc = import_workspace_bundle(trunc, tmp_path / "d_trunc")
+    assert res_trunc.errors
+
+
+def test_portability_tar_metadata_budget_manifest_budget_and_relative_dest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = tmp_path / "ws_rel"
+    cdir = ws / "Web" / "x"
+    cdir.mkdir(parents=True)
+    (ws / WORKSPACE_CONFIG_FILENAME).write_text('{"ctf_name": "Rel"}', encoding="utf-8")
+    (cdir / CHALLENGE_META_FILENAME).write_text('{"id": 1, "name": "X"}', encoding="utf-8")
+    bundle = tmp_path / "rel.tar.gz"
+    assert not export_workspace_bundle(ws, bundle).errors
+
+    # Relative destination path round-trip (M7)
+    monkeypatch.chdir(tmp_path)
+    rel_imp = import_workspace_bundle(bundle, Path("restored"))
+    assert not rel_imp.errors
+    assert (tmp_path / "restored" / WORKSPACE_CONFIG_FILENAME).exists()
+
+    # Metadata entry limit (M6)
+    res_meta_lim = import_workspace_bundle(
+        bundle, tmp_path / "d_lim", limits=PortabilityLimits(max_tar_entries=1)
+    )
+    assert any("tar entry metadata limit" in e for e in res_meta_lim.errors)
+
+    # Symlink dir inside destination causing collision (m19)
+    sym_dest = tmp_path / "sym_dest"
+    sym_dest.mkdir()
+    (sym_dest / "real_dir").mkdir()
+    (sym_dest / "alias_dir").symlink_to(sym_dest / "real_dir")
+    col_tar = tmp_path / "col.tar.gz"
+    f1 = b"one"
+    f2 = b"two"
+    import hashlib
+
+    m_col = {
+        "format_version": PORTABILITY_FORMAT_VERSION,
+        "files": [
+            {"arcname": "workspace/real_dir/a.md", "size_bytes": len(f1), "sha256": hashlib.sha256(f1).hexdigest(), "kind": "documentation"},
+            {"arcname": "workspace/alias_dir/a.md", "size_bytes": len(f2), "sha256": hashlib.sha256(f2).hexdigest(), "kind": "documentation"},
+        ],
+    }
+    _build_tar(
+        col_tar,
+        {
+            "manifest.json": json.dumps(m_col).encode("utf-8"),
+            "workspace/real_dir/a.md": f1,
+            "workspace/alias_dir/a.md": f2,
+        },
+    )
+    col_res = import_workspace_bundle(col_tar, sym_dest)
+    assert any("symlink directory" in e or "resolve to the same" in e for e in col_res.errors)
+
+
+def test_portability_no_replace_and_incomplete_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ctfshitcli.services import portability as port_mod
+
+    ws = tmp_path / "ws_rb2"
+    cdir = ws / "Web" / "a"
+    cdir.mkdir(parents=True)
+    (ws / WORKSPACE_CONFIG_FILENAME).write_text('{"ctf_name": "RB"}', encoding="utf-8")
+    (cdir / CHALLENGE_META_FILENAME).write_text('{"id": 1, "name": "A"}', encoding="utf-8")
+    bundle = tmp_path / "rb2.tar.gz"
+    assert not export_workspace_bundle(ws, bundle).errors
+
+    # Export no-replace race: target created before _publish_file_no_replace -> FileExistsError, no overwrite
+    existing_out = tmp_path / "race.tar.gz"
+    existing_out.write_bytes(b"KEEP_ORIGINAL")
+    with pytest.raises(FileExistsError):
+        tmp_src = tmp_path / "tmp_src.bin"
+        tmp_src.write_bytes(b"NEW_DATA")
+        port_mod._publish_file_no_replace(tmp_src, existing_out)
+    assert existing_out.read_bytes() == b"KEEP_ORIGINAL"
+
+    # Incomplete rollback reporting when unlink fails during error cleanup (M9)
+    dest = tmp_path / "dest_inc"
+    dest.mkdir()
+    real_pub = port_mod._publish_file_no_replace
+    calls = {"n": 0}
+
+    def _fail_second(src: Path, dst: Path) -> None:
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError("Simulated publish failure")
+        real_pub(src, dst)
+
+    real_unlink = Path.unlink
+
+    def _fail_unlink(self: Path, missing_ok: bool = False) -> None:
+        if self.name == WORKSPACE_CONFIG_FILENAME and self.parent == dest.resolve():
+            raise OSError("Cannot unlink")
+        real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(port_mod, "_publish_file_no_replace", _fail_second)
+    monkeypatch.setattr(Path, "unlink", _fail_unlink)
+    res = import_workspace_bundle(bundle, dest)
+    assert res.files_written == 1
+    assert any("rollback incomplete" in e for e in res.errors)

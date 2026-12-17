@@ -56,20 +56,28 @@ def cmd_export_workspace(
     from ctfshitcli.i18n import t
     from ctfshitcli.output_json import emit_json_document, serialize_export_result
     from ctfshitcli.services.portability import export_workspace_bundle
+    from ctfshitcli.ui_renderer import _safe_markup_text
 
     root = find_workspace_root() or Path.cwd()
     result = export_workspace_bundle(root, output_path, dry_run=dry_run, overwrite=overwrite)
     if json_output:
         emit_json_document(serialize_export_result(result))
     elif result.errors:
+        for warn in result.warnings:
+            render_warning(t("portability.export_title"), warn)
         for err in result.errors:
             render_error(t("portability.export_error_title"), err)
     else:
+        for warn in result.warnings:
+            render_warning(t("portability.export_title"), warn)
         key = "portability.export_dry_run_ok" if result.dry_run else "portability.export_ok"
         render_info(
             t("portability.export_title"),
             t(key, count=len(result.files_included), bytes=result.total_bytes, path=str(result.bundle_path)),
         )
+        if result.dry_run and result.files_included:
+            for entry in result.files_included:
+                console.print(f"  - {_safe_markup_text(entry.arcname)} ({entry.size_bytes} B)")
         console.print()
     if result.errors:
         sys.exit(1)

@@ -152,9 +152,12 @@ def test_cli_stats_human_report_output_dayi_and_portability_human_flows(tmp_path
     rep_bad_prof = runner.invoke(cli, ["report", "--profile", "no-such-profile"])
     assert rep_bad_prof.exit_code == 1
 
-    # Human export/import workspace + overwrite refusal + --overwrite + conflict error
+    # Human export/import workspace + dry-run file list/warnings + overwrite refusal + relative/default --dest
     bundle = tmp_path / "human.tar.gz"
-    assert runner.invoke(cli, ["export", "workspace", "--output", str(bundle), "--dry-run"]).exit_code == 0
+    dry_human = runner.invoke(cli, ["export", "workspace", "--output", str(bundle), "--dry-run"])
+    assert dry_human.exit_code == 0
+    assert "workspace/Web/xss/README.md" in dry_human.output
+    assert "Warning" in dry_human.output and "redacted" in dry_human.output
     assert runner.invoke(cli, ["export", "workspace", "--output", str(bundle)]).exit_code == 0
     assert runner.invoke(cli, ["export", "workspace", "--output", str(bundle)]).exit_code == 1
     assert runner.invoke(cli, ["export", "workspace", "--output", str(bundle), "--overwrite"]).exit_code == 0
@@ -163,3 +166,12 @@ def test_cli_stats_human_report_output_dayi_and_portability_human_flows(tmp_path
     assert runner.invoke(cli, ["import", "workspace", "--input", str(bundle), "--dest", str(dest), "--dry-run"]).exit_code == 0
     assert runner.invoke(cli, ["import", "workspace", "--input", str(bundle), "--dest", str(dest)]).exit_code == 0
     assert runner.invoke(cli, ["import", "workspace", "--input", str(bundle), "--dest", str(dest)]).exit_code == 1
+
+    # Default --dest (omitted) and relative --dest restored
+    empty_cwd = tmp_path / "empty_cwd"
+    empty_cwd.mkdir()
+    monkeypatch.chdir(empty_cwd)
+    assert runner.invoke(cli, ["import", "workspace", "--input", str(bundle)]).exit_code == 0
+    assert (empty_cwd / "Web" / "xss" / "README.md").exists()
+    assert runner.invoke(cli, ["import", "workspace", "--input", str(bundle), "--dest", "restored"]).exit_code == 0
+    assert (empty_cwd / "restored" / "Web" / "xss" / "README.md").exists()

@@ -630,6 +630,8 @@ class PortabilityLimits:
     max_total_bytes: int = 20 * 1024 * 1024
     max_archive_bytes: int = 25 * 1024 * 1024
     max_path_len: int = 240
+    max_manifest_bytes: int = 1 * 1024 * 1024
+    max_tar_entries: int = 2000
 
     def __post_init__(self) -> None:
         for name in (
@@ -638,6 +640,8 @@ class PortabilityLimits:
             "max_total_bytes",
             "max_archive_bytes",
             "max_path_len",
+            "max_manifest_bytes",
+            "max_tar_entries",
         ):
             val = getattr(self, name)
             if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
