@@ -302,3 +302,55 @@ def test_sqlite_readonly_0o555_wal_and_uncheckpointed_wal_fail_closed(tmp_path: 
         assert insp_locked.status == "locked"
     finally:
         os.chmod(ws_unckpt, 0o755)
+
+
+def test_readonly_open_fails_closed_on_hot_rollback_journal(tmp_path: Path) -> None:
+    ws = tmp_path / "ws_hot_journal"
+    ws.mkdir()
+    url = "https://ctf.example.com"
+    init_workspace(ws, url, "ctfd_CANARY_HOT_JOURNAL", "JournalCTF")
+    origin = canonical_event_origin(url)
+    with OfflineCache(ws, expected_origin=origin) as cache:
+        cache.replace_snapshot(
+            [{"id": 1, "name": "Warmup", "category": "Misc", "value": 100, "solved_by_me": False}],
+            solved_team_ids=set(),
+            event_origin=origin,
+            event_name="JournalCTF",
+        )
+    db_path = get_cache_path(ws)
+    Path(f"{db_path}-journal").write_bytes(b"\xd9\xd5\x05\xf9\x20\xa1\x63\xd7" + b"\x00" * 512)
+    os.chmod(ws, 0o555)
+    try:
+        with pytest.raises(CacheLockedError, match="rollback journal"):
+            with OfflineCache(ws, read_only=True, expected_origin=origin):
+                pass
+    finally:
+        os.chmod(ws, 0o755)
+
+
+def test_readonly_open_wal_db_in_writable_dir_creates_no_sidecars(tmp_path: Path) -> None:
+    ws = tmp_path / "ws_writable_ro"
+    ws.mkdir()
+    url = "https://ctf.example.com"
+    init_workspace(ws, url, "ctfd_CANARY_WRITABLE_RO", "WritableROCTF")
+    origin = canonical_event_origin(url)
+    with OfflineCache(ws, expected_origin=origin) as cache:
+        cache.replace_snapshot(
+            [{"id": 7, "name": "CleanRO", "category": "Web", "value": 150, "solved_by_me": True}],
+            solved_team_ids={7},
+            event_origin=origin,
+            event_name="WritableROCTF",
+        )
+    db_path = get_cache_path(ws)
+    for suffix in ("-wal", "-shm", "-journal"):
+        assert not Path(f"{db_path}{suffix}").exists()
+
+    cache_ro = OfflineCache(ws, read_only=True, expected_origin=origin)
+    with cache_ro:
+        rows = cache_ro.get_challenges()
+        assert len(rows) == 1
+        assert rows[0]["name"] == "CleanRO"
+        for suffix in ("-wal", "-shm", "-journal"):
+            assert not Path(f"{db_path}{suffix}").exists()
+    assert cache_ro._temp_snapshot_dir is None
+

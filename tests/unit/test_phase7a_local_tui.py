@@ -303,3 +303,32 @@ def test_local_tui_defers_stats_until_stats_tab_and_reuses_in_session(tmp_path: 
     buf_empty = io.StringIO()
     con_empty = Console(file=buf_empty, width=100, force_terminal=False, color_system=None)
     assert run_local_tui(empty_ws, initial_tab="stats", snapshot=True, console=con_empty) == 0
+
+
+def test_tui_search_invalid_attempts_enforces_limit(tmp_path: Path) -> None:
+    ws = tmp_path / "ws_search_limit"
+    _setup_tui_workspace(ws)
+    buf = io.StringIO()
+    con = Console(file=buf, width=100, force_terminal=False, color_system=None)
+    # Trigger search ('/') then feed oversized invalid search strings until limit=2
+    inputs = iter(["/", "x" * 300, "/", "y" * 300])
+    rc = run_local_tui(
+        ws,
+        initial_tab="challenges",
+        console=con,
+        limits=TUILimits(max_invalid_attempts=2),
+        input_fn=lambda _p: next(inputs),
+        is_tty=True,
+    )
+    assert rc == 1
+
+
+def test_tui_discovers_workspace_root_from_challenge_subdir(tmp_path: Path) -> None:
+    ws = tmp_path / "ws_subdir"
+    _setup_tui_workspace(ws)
+    subdir = ws / "web" / "alpha-sqli"
+    assert subdir.is_dir()
+    data = local_tui.load_local_tui_data(subdir)
+    assert data.workspace_root == ws.resolve()
+    assert len(data.challenges_result.challenges) >= 2
+

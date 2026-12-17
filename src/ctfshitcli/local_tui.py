@@ -141,23 +141,24 @@ def load_local_tui_data(
     ws_resolved = Path(workspace_root).resolve()
     reader: LocalWorkspaceReaderPort = adapter or LocalWorkspaceAdapter()
     status_rep = reader.get_status(cwd=ws_resolved, env_path=env_path)
+    effective_ws = status_rep.workspace_root or ws_resolved
 
     expected_origin: Optional[str] = status_rep.event_origin
     if expected_origin is None:
         try:
-            expected_origin = resolve_offline_expected_origin({"env": env_path}, ws_resolved, cwd=ws_resolved)
+            expected_origin = resolve_offline_expected_origin({"env": env_path}, effective_ws, cwd=effective_ws)
         except (FileNotFoundError, ValueError, OSError):
             expected_origin = None
 
     challenges_res = reader.list_offline_challenges(
-        workspace_root=ws_resolved,
+        workspace_root=effective_ws,
         expected_origin=expected_origin,
     )
     doctor_rep = reader.run_diagnostics(cwd=ws_resolved, env_path=env_path)
     profiles_rep = reader.list_profiles()
     stats_rep: Optional[WorkspaceStatsReport] = (
         _load_stats_report(
-            ws_resolved,
+            effective_ws,
             status_rep,
             challenges_res,
             adapter=adapter,
@@ -167,7 +168,7 @@ def load_local_tui_data(
         else None
     )
     return LocalTUISnapshotData(
-        workspace_root=ws_resolved,
+        workspace_root=effective_ws,
         status_report=status_rep,
         challenges_result=challenges_res,
         doctor_report=doctor_rep,
@@ -700,6 +701,10 @@ def run_local_tui(
                     cleaned_q = _validate_tui_input(raw_q, active_limits.max_input_chars)
                     if cleaned_q is None:
                         invalid_attempts += 1
+                        if invalid_attempts >= active_limits.max_invalid_attempts:
+                            with language_context(state.lang):
+                                active_console.print(f"[{THEME_TOKENS['error']}]{t('tui.too_many_invalid')}[/{THEME_TOKENS['error']}]")
+                            return 1
                         continue
                     if cleaned_q == "":
                         state.search_query = None

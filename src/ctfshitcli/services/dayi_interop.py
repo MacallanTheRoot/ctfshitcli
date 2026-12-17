@@ -8,12 +8,11 @@ strings, stdout/stderr, or command lines in its returned summary.
 
 from __future__ import annotations
 
-import os
-import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from ctfshitcli.output_json import utf8_safe_display
 from ctfshitcli.security import read_safe_json_file, strip_control_chars
 
 __all__ = [
@@ -124,7 +123,7 @@ class DayiReportSummary:
 def _clean_text(value: Any, *, default: str = "") -> str:
     if not isinstance(value, str):
         return default
-    cleaned = strip_control_chars(value).strip()
+    cleaned = utf8_safe_display(strip_control_chars(value)).strip()
     return cleaned if cleaned else default
 
 
@@ -133,7 +132,7 @@ def _clean_optional_text(value: Any) -> Optional[str]:
         return None
     if not isinstance(value, str):
         raise ValueError(f"Expected string or null, got {type(value).__name__}.")
-    cleaned = strip_control_chars(value).strip()
+    cleaned = utf8_safe_display(strip_control_chars(value)).strip()
     return cleaned or None
 
 
@@ -152,7 +151,7 @@ def _extract_unique_labels(
         for key in keys:
             raw = item.get(key)
             if isinstance(raw, str) and raw.strip():
-                label = strip_control_chars(raw).strip()
+                label = utf8_safe_display(strip_control_chars(raw)).strip()
                 break
         if label and label not in seen:
             seen.add(label)
@@ -160,18 +159,6 @@ def _extract_unique_labels(
             if len(labels) >= limit:
                 break
     return tuple(sorted(labels))
-
-
-def _validate_report_file_path(report_path: Path) -> None:
-    if not os.path.lexists(report_path):
-        raise FileNotFoundError(f"DayiStegoSolver report not found: {report_path}")
-    st = os.lstat(report_path)
-    if stat.S_ISLNK(st.st_mode):
-        raise ValueError(f"Refusing to read symlink DayiStegoSolver report: {report_path}")
-    if not stat.S_ISREG(st.st_mode):
-        raise ValueError(f"Refusing to read non-regular DayiStegoSolver report: {report_path}")
-    if st.st_nlink > 1:
-        raise ValueError(f"Refusing to read hardlinked DayiStegoSolver report: {report_path}")
 
 
 def load_dayi_report_summary(
@@ -186,8 +173,11 @@ def load_dayi_report_summary(
     unsupported ``schema_version``.
     """
     active_limits = limits or DayiInteropLimits()
-    _validate_report_file_path(report_path)
-    payload = read_safe_json_file(report_path, max_bytes=active_limits.max_bytes)
+    payload = read_safe_json_file(
+        report_path,
+        max_bytes=active_limits.max_bytes,
+        reject_hardlinks=True,
+    )
 
     if not isinstance(payload, dict):
         raise ValueError("DayiStegoSolver report root must be a JSON object.")
@@ -293,5 +283,5 @@ def load_dayi_report_summary(
         target_integrity_status=integrity_status,
         target_sha256=target_sha256,
         target_size_bytes=target_size_bytes,
-        source_path=strip_control_chars(str(report_path)),
+        source_path=utf8_safe_display(strip_control_chars(str(report_path))),
     )

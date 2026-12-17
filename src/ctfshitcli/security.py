@@ -665,13 +665,21 @@ def write_secure_json_file(
     )
 
 
-def _read_json_from_fd(fd: int, label: object, max_bytes: Optional[int]) -> Any:
+def _read_json_from_fd(
+    fd: int,
+    label: object,
+    max_bytes: Optional[int],
+    *,
+    reject_hardlinks: bool = False,
+) -> Any:
     """Read and parse JSON from an already-opened regular file descriptor, always closing it."""
     fd_open = True
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ValueError(f"Refusing to read non-regular file: {label}")
+        if reject_hardlinks and st.st_nlink > 1:
+            raise ValueError(f"Refusing to read hardlinked file: {label}")
         if max_bytes is not None and st.st_size > max_bytes:
             raise ValueError(f"JSON file exceeds size limit ({st.st_size} > {max_bytes} bytes): {label}")
         with os.fdopen(fd, "rb") as handle:
@@ -706,7 +714,12 @@ def read_safe_json_at_fd(dir_fd: int, filename: str, *, max_bytes: Optional[int]
     return _read_json_from_fd(fd, filename, max_bytes)
 
 
-def read_safe_json_file(target_path: Path, *, max_bytes: Optional[int] = None) -> Any:
+def read_safe_json_file(
+    target_path: Path,
+    *,
+    max_bytes: Optional[int] = None,
+    reject_hardlinks: bool = False,
+) -> Any:
     """Read and parse a regular JSON file, rejecting symlinks and special files."""
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
     o_nonblock = getattr(os, "O_NONBLOCK", 0)
@@ -719,7 +732,7 @@ def read_safe_json_file(target_path: Path, *, max_bytes: Optional[int] = None) -
             if exc.errno in (errno.EISDIR, errno.ENXIO):
                 raise ValueError(f"Refusing to read non-regular file: {target_path}") from exc
             raise
-        return _read_json_from_fd(fd, target_path, max_bytes)
+        return _read_json_from_fd(fd, target_path, max_bytes, reject_hardlinks=reject_hardlinks)
 
     if not os.path.lexists(target_path):
         raise FileNotFoundError(f"File not found: {target_path}")
@@ -728,6 +741,8 @@ def read_safe_json_file(target_path: Path, *, max_bytes: Optional[int] = None) -
         st = os.fstat(handle.fileno())
         if not stat.S_ISREG(st.st_mode):
             raise ValueError(f"Refusing to read non-regular file: {target_path}")
+        if reject_hardlinks and st.st_nlink > 1:
+            raise ValueError(f"Refusing to read hardlinked file: {target_path}")
         if max_bytes is not None and st.st_size > max_bytes:
             raise ValueError(f"JSON file exceeds size limit ({st.st_size} > {max_bytes} bytes): {target_path}")
         raw_bytes = handle.read(max_bytes + 1) if max_bytes is not None else handle.read()

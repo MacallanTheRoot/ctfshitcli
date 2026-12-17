@@ -213,3 +213,31 @@ def test_dayi_rejects_malformed_root_meta_and_field_types(tmp_path: Path) -> Non
         p4.write_text(json.dumps(d4), encoding="utf-8")
         with pytest.raises(ValueError):
             load_dayi_report_summary(p4)
+
+
+def test_dayi_sanitizes_surrogate_characters_for_utf8_json(tmp_path: Path) -> None:
+    report_path = tmp_path / "report-surrogate.json"
+    # Embed surrogate escapes in JSON (\ud800) which json.loads decodes to lone surrogates.
+    payload = _valid_report_v1()
+    raw_json = json.dumps(payload).replace("dayi-stego-solver", r"dayi-\ud800-solver")
+    report_path.write_text(raw_json, encoding="utf-8")
+
+    summary = load_dayi_report_summary(report_path)
+    assert "\ud800" not in summary.tool_name
+    encoded = json.dumps(summary.to_dict(), ensure_ascii=False).encode("utf-8")
+    assert b"dayi-" in encoded
+
+
+def test_dayi_rejects_hardlinks_via_single_fd_read(tmp_path: Path) -> None:
+    import os
+
+    import ctfshitcli.services.dayi_interop as dayi_mod
+
+    assert not hasattr(dayi_mod, "_validate_report_file_path")
+    src = tmp_path / "orig.json"
+    src.write_text(json.dumps(_valid_report_v1()), encoding="utf-8")
+    hard = tmp_path / "hard.json"
+    os.link(src, hard)
+    with pytest.raises(ValueError, match="hardlink"):
+        load_dayi_report_summary(hard)
+
