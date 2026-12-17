@@ -485,14 +485,16 @@ def _resolve_final_mode(
     return base
 
 
-def _open_temp_file_at_fd(dir_fd: int, filename: str) -> Tuple[int, str]:
+def open_private_temp_file_at_fd(
+    dir_fd: int, *, prefix: str = ".ctf-tmp-", suffix: str = ".tmp"
+) -> Tuple[int, str]:
     """Exclusively create a `0o600` temporary file inside `dir_fd` with bounded collision retries."""
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
     o_nonblock = getattr(os, "O_NONBLOCK", 0)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow | o_nonblock
     last_exc: Optional[OSError] = None
     for _ in range(8):
-        tmp_name = f".ctf-tmp-{secrets.token_hex(8)}.tmp"
+        tmp_name = f"{prefix}{secrets.token_hex(8)}{suffix}"
         try:
             fd = os.open(tmp_name, flags, 0o600, dir_fd=dir_fd)
         except FileExistsError as exc:
@@ -913,7 +915,7 @@ def write_regular_file_at_fd(
         )
 
         if hasattr(os, "link") and os.link in os.supports_dir_fd:
-            fd, tmp_name = _open_temp_file_at_fd(dir_fd, filename)
+            fd, tmp_name = open_private_temp_file_at_fd(dir_fd)
             tmp_created = True
             fd_open = True
             link_fallback = False
@@ -995,7 +997,7 @@ def write_regular_file_at_fd(
         mode=mode,
         preserve_existing_mode=preserve_existing_mode,
     )
-    fd, tmp_name = _open_temp_file_at_fd(dir_fd, filename)
+    fd, tmp_name = open_private_temp_file_at_fd(dir_fd)
     tmp_created = True
     fd_open = True
     try:

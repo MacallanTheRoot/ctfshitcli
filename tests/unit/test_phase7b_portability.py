@@ -556,9 +556,9 @@ def test_portability_no_replace_and_incomplete_rollback(
     existing_out = tmp_path / "race.tar.gz"
     publish_no_replace = port_mod._publish_file_no_replace
 
-    def publish_with_competitor(src: Path, dst: Path) -> None:
-        dst.write_bytes(b"KEEP_ORIGINAL")
-        publish_no_replace(src, dst)
+    def publish_with_competitor(src: Path, dst: Path, **kwargs: int | None) -> None:
+        existing_out.write_bytes(b"KEEP_ORIGINAL")
+        publish_no_replace(src, dst, **kwargs)
 
     with monkeypatch.context() as patch:
         patch.setattr(port_mod, "_publish_file_no_replace", publish_with_competitor)
@@ -632,6 +632,7 @@ def test_portability_filesystem_failure_results(
 
     if operation == "allocate_export":
         monkeypatch.setattr(portability.tempfile, "mkstemp", deny)
+        monkeypatch.setattr(portability, "open_private_temp_file_at_fd", deny)
         assert export_workspace_bundle(ws, bundle).errors
         assert not bundle.exists()
         return
@@ -724,18 +725,22 @@ def test_export_returns_structured_error_for_unsupported_names(tmp_path: Path, d
 def test_export_reports_unusable_bundle_if_staging_link_remains(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from ctfshitcli.services import portability
+
     ws = tmp_path / "workspace"
     ws.mkdir()
     bundle = tmp_path / "bundle.tar.gz"
-    real_unlink = Path.unlink
+    dir_fd_supported = portability.supports_dir_fd()
+    real_unlink = os.unlink
 
-    def fail_staging_unlink(path: Path, missing_ok: bool = False) -> None:
-        if path.name.startswith(".ctf_bundle_"):
+    def fail_staging_unlink(path: Path, *, dir_fd: int | None = None) -> None:
+        if Path(path).name.startswith(".ctf_bundle_"):
             raise PermissionError("Injected staging link cleanup failure")
-        real_unlink(path, missing_ok=missing_ok)
+        real_unlink(path, dir_fd=dir_fd)
 
     with monkeypatch.context() as patch:
-        patch.setattr(Path, "unlink", fail_staging_unlink)
+        patch.setattr(portability, "supports_dir_fd", lambda: dir_fd_supported)
+        patch.setattr(os, "unlink", fail_staging_unlink)
         result = export_workspace_bundle(ws, bundle)
         staging_file, = tmp_path.glob(".ctf_bundle_*")
         assert "Export left linked files" in result.errors[0]
@@ -744,6 +749,78 @@ def test_export_reports_unusable_bundle_if_staging_link_remains(
 
     staging_file.unlink()
     assert not import_workspace_bundle(bundle, tmp_path / "restore", dry_run=True).errors
+
+
+@requires_live_import
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_export_aborts_if_destination_directory_moves_after_staging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, overwrite: bool
+) -> None:
+    from ctfshitcli.services import portability
+
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    original = tmp_path / "original"
+    output = parent / "bundle.tar.gz"
+    previous = None
+    if overwrite:
+        assert not export_workspace_bundle(ws, output).errors
+        previous = output.read_bytes()
+    open_temp = portability.open_private_temp_file_at_fd
+
+    def move_destination(directory: int, **kwargs: str) -> tuple[int, str]:
+        result = open_temp(directory, **kwargs)
+        parent.rename(original)
+        parent.mkdir()
+        return result
+
+    monkeypatch.setattr(portability, "open_private_temp_file_at_fd", move_destination)
+    result = export_workspace_bundle(ws, output, overwrite=overwrite)
+
+    assert "Output parent directory changed" in result.errors[0]
+    assert list(parent.iterdir()) == []
+    assert list(original.glob(".ctf_bundle_*")) == []
+    if previous is not None:
+        assert (original / output.name).read_bytes() == previous
+    else:
+        assert list(original.iterdir()) == []
+
+
+@pytest.mark.parametrize("name", [WORKSPACE_CONFIG_FILENAME, ".env.local", "README.md", "ctf_cache.db"])
+def test_export_does_not_overwrite_workspace_data(tmp_path: Path, name: str) -> None:
+    output = tmp_path / name
+    original = b'{"event_name":"Synthetic"}\n'
+    output.write_bytes(original)
+
+    result = export_workspace_bundle(tmp_path, output, overwrite=True)
+
+    assert "protected workspace file" in result.errors[0]
+    assert output.read_bytes() == original
+
+
+def test_export_without_directory_descriptors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from ctfshitcli.services import portability
+
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    output = tmp_path / "bundle.tar.gz"
+    monkeypatch.setattr(portability, "supports_dir_fd", lambda: False)
+
+    assert not export_workspace_bundle(ws, output).errors
+    previous = output.read_bytes()
+    assert export_workspace_bundle(ws, output).errors
+    assert output.read_bytes() == previous
+    (ws / WORKSPACE_CONFIG_FILENAME).write_text('{"event_name":"Updated event"}', encoding="utf-8")
+    assert not export_workspace_bundle(ws, output, overwrite=True).errors
+    with tarfile.open(output) as bundle:
+        member = bundle.extractfile(f"workspace/{WORKSPACE_CONFIG_FILENAME}")
+        assert member is not None
+        assert json.load(member) == {"event_name": "Updated event"}
+    if os.name == "posix":
+        assert output.stat().st_mode & 0o777 == 0o600
+    assert not list(tmp_path.glob(".ctf_bundle_*"))
 
 
 @pytest.mark.parametrize("problem", ["value_error", "ancestor_loop", "existing_parent_file", "planned_parent_file"])

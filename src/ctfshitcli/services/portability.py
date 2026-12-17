@@ -32,6 +32,7 @@ from ctfshitcli.models import (
 from ctfshitcli.security import (
     REDACTED_PLACEHOLDER,
     ensure_contained_path,
+    open_private_temp_file_at_fd,
     read_safe_json_file,
     redact_text,
     sanitize_url,
@@ -59,6 +60,11 @@ DOCUMENT_REDACTION_WARNING = (
     "inspect included Markdown files before sharing."
 )
 _ALLOWED_DOC_FILENAMES = frozenset({"readme.md", "notes.md", "writeup.md", "solution.md"})
+_PROTECTED_EXPORT_FILENAMES = _ALLOWED_DOC_FILENAMES | {
+    WORKSPACE_CONFIG_FILENAME, CHALLENGE_META_FILENAME, "ctf_cache.db", "ctf_cache.db-wal",
+    "ctf_cache.db-shm", "ctf_cache.db-journal", "attempts.json", "flag.txt", "flags.csv",
+    "ctf_client.log",
+}
 _ALLOWED_CONFIG_KEYS = frozenset(
     {"ctf_name", "event_name", "ctf_url", "event_origin", "flat", "version", "created_at"}
 )
@@ -317,7 +323,17 @@ def export_workspace_bundle(
             errors=(f"Workspace directory not found or unsafe: {root}",),
         )
 
+    parent_identity: Optional[os.stat_result] = None
     if not dry_run:
+        output_name = out_file.name.lower()
+        if output_name in _PROTECTED_EXPORT_FILENAMES or output_name == ".env" or output_name.startswith(".env."):
+            return WorkspaceExportResult(
+                bundle_path=out_file,
+                workspace_root=root,
+                format_version=PORTABILITY_FORMAT_VERSION,
+                dry_run=False,
+                errors=(f"Refusing to overwrite protected workspace file: {out_file}",),
+            )
         if os.path.lexists(out_file):
             if os.path.islink(out_file) or not overwrite:
                 return WorkspaceExportResult(
@@ -327,7 +343,11 @@ def export_workspace_bundle(
                     dry_run=dry_run,
                     errors=(f"Output bundle already exists (use --overwrite): {out_file}",),
                 )
-        if not out_file.parent.exists() or not out_file.parent.is_dir():
+        try:
+            parent_identity = out_file.parent.stat()
+            if not stat.S_ISDIR(parent_identity.st_mode):
+                raise NotADirectoryError(out_file.parent)
+        except OSError:
             return WorkspaceExportResult(
                 bundle_path=out_file,
                 workspace_root=root,
@@ -548,65 +568,82 @@ def export_workspace_bundle(
             warnings=tuple(warnings),
         )
 
+    assert parent_identity is not None
+    errors: List[str] = []
     tmp_path: Optional[Path] = None
-    try:
-        tmp_fd, tmp_name = tempfile.mkstemp(prefix=".ctf_bundle_", suffix=".tar.gz", dir=str(out_file.parent))
-        tmp_path = Path(tmp_name)
-        os.close(tmp_fd)
-        with tarfile.open(tmp_path, mode="w:gz", format=tarfile.PAX_FORMAT) as tf:
-            for info, data in tar_items:
-                tf.addfile(info, io.BytesIO(data))
-
-        if tmp_path.stat().st_size > active_limits.max_archive_bytes:
-            raise ValueError(
-                f"Generated archive exceeds size limit ({tmp_path.stat().st_size} > {active_limits.max_archive_bytes})."
-            )
-        if overwrite:
-            os.replace(tmp_path, out_file)
-        else:
-            _publish_file_no_replace(tmp_path, out_file)
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError as exc:
-                return WorkspaceExportResult(
-                    bundle_path=out_file,
-                    workspace_root=root,
-                    format_version=PORTABILITY_FORMAT_VERSION,
-                    dry_run=False,
-                    warnings=tuple(warnings),
-                    errors=(f"Export left linked files at {out_file} and {tmp_path}: {exc}",),
+    tmp_target: Optional[Path] = None
+    identity: Optional[os.stat_result] = None
+    parent_fd: Optional[int] = None
+    linked = False
+    with ExitStack() as handles:
+        try:
+            if supports_dir_fd() and (overwrite or os.link in os.supports_dir_fd):
+                parent_fd = handles.enter_context(_open_verified_directory(out_file.parent.resolve(strict=True), {}))
+                if not os.path.samestat(parent_identity, os.fstat(parent_fd)):
+                    raise ValueError(f"Output parent directory changed: {out_file.parent}")
+                tmp_fd, tmp_name = open_private_temp_file_at_fd(
+                    parent_fd, prefix=".ctf_bundle_", suffix=".tar.gz"
                 )
-    except FileExistsError:
-        if tmp_path is not None:
-            try:
-                if tmp_path.exists():
-                    tmp_path.unlink()
-            except OSError:
-                pass
+                tmp_path = out_file.parent / tmp_name
+                tmp_target = Path(tmp_name)
+                destination = Path(out_file.name)
+            else:
+                tmp_fd, tmp_name = tempfile.mkstemp(prefix=".ctf_bundle_", suffix=".tar.gz", dir=out_file.parent)
+                tmp_path = tmp_target = Path(tmp_name)
+                destination = out_file
+
+            with os.fdopen(tmp_fd, "wb") as handle:
+                identity = os.fstat(handle.fileno())
+                with tarfile.open(fileobj=handle, mode="w:gz", format=tarfile.PAX_FORMAT) as tf:
+                    for info, data in tar_items:
+                        tf.addfile(info, io.BytesIO(data))
+                handle.flush()
+                archive_size = os.fstat(handle.fileno()).st_size
+                if archive_size > active_limits.max_archive_bytes:
+                    raise ValueError(
+                        f"Generated archive exceeds size limit ({archive_size} > {active_limits.max_archive_bytes})."
+                    )
+                os.fsync(handle.fileno())
+
+            if not os.path.samestat(parent_identity, out_file.parent.stat()):
+                raise ValueError(f"Output parent directory changed: {out_file.parent}")
+            stage = os.stat(tmp_target, dir_fd=parent_fd, follow_symlinks=False)
+            if not os.path.samestat(identity, stage) or stage.st_nlink != 1:
+                raise ValueError(f"Staged bundle changed before publication: {tmp_path}")
+            if overwrite:
+                os.replace(tmp_target, destination, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                tmp_target = None
+            else:
+                _publish_file_no_replace(tmp_target, destination, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                linked = True
+        except FileExistsError:
+            errors.append(f"Output bundle already exists (use --overwrite): {out_file}")
+        except Exception as exc:
+            errors.append(f"Failed to write bundle: {exc}")
+        finally:
+            if tmp_target is not None and identity is not None:
+                try:
+                    stage = os.stat(tmp_target, dir_fd=parent_fd, follow_symlinks=False)
+                    if not os.path.samestat(identity, stage):
+                        raise ValueError("Staged path no longer refers to the original file.")
+                    os.unlink(tmp_target, dir_fd=parent_fd)
+                except FileNotFoundError:
+                    if parent_fd is None:
+                        errors.append(f"Could not confirm removal of staged bundle at {tmp_path}.")
+                except (OSError, ValueError) as exc:
+                    if linked:
+                        errors.append(f"Export left linked files at {out_file} and {tmp_path}: {exc}")
+                    else:
+                        errors.append(f"Could not remove staged bundle at {tmp_path}: {exc}")
+
+    if errors:
         return WorkspaceExportResult(
             bundle_path=out_file,
             workspace_root=root,
             format_version=PORTABILITY_FORMAT_VERSION,
             dry_run=False,
             warnings=tuple(warnings),
-            errors=(f"Output bundle already exists (use --overwrite): {out_file}",),
-        )
-    except BaseException as exc:
-        if tmp_path is not None:
-            try:
-                if tmp_path.exists():
-                    tmp_path.unlink()
-            except OSError:
-                pass
-        if isinstance(exc, KeyboardInterrupt):
-            raise
-        return WorkspaceExportResult(
-            bundle_path=out_file,
-            workspace_root=root,
-            format_version=PORTABILITY_FORMAT_VERSION,
-            dry_run=False,
-            warnings=tuple(warnings),
-            errors=(f"Failed to write bundle: {exc}",),
+            errors=tuple(errors),
         )
 
     return WorkspaceExportResult(
@@ -623,7 +660,7 @@ def export_workspace_bundle(
 
 
 @contextmanager
-def _open_import_directory(
+def _open_verified_directory(
     path: Path,
     expected: Dict[Path, os.stat_result],
     created: Optional[Dict[Path, Optional[os.stat_result]]] = None,
@@ -1185,7 +1222,7 @@ def import_workspace_bundle(
     def clean_staging() -> None:
         if staging_identity is None:
             return
-        with _open_import_directory(dest, expected_directories) as dest_fd:
+        with _open_verified_directory(dest, expected_directories) as dest_fd:
             if staging_fd is not None:
                 _remove_import_staging_directory(dest_fd, staging_fd, staging_name)
             elif os.path.samestat(
@@ -1201,13 +1238,13 @@ def import_workspace_bundle(
 
     def verify_published_files() -> None:
         for path, original in created_files:
-            with _open_import_directory(path.parent, expected_directories) as parent_fd:
+            with _open_verified_directory(path.parent, expected_directories) as parent_fd:
                 actual = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
                 if not os.path.samestat(actual, original):
                     raise ValueError(f"Published file changed during import: {path}")
 
     try:
-        with _open_import_directory(dest, expected_directories, created_dirs) as dest_fd:
+        with _open_verified_directory(dest, expected_directories, created_dirs) as dest_fd:
             os.mkdir(staging_name, 0o700, dir_fd=dest_fd)
             staging_allocated = True
             staging_identity = os.stat(staging_name, dir_fd=dest_fd, follow_symlinks=False)
@@ -1242,7 +1279,7 @@ def import_workspace_bundle(
                 parent = target.parent
                 if parent not in rollback_directories:
                     rollback_directories[parent] = rollback_handles.enter_context(
-                        _open_import_directory(parent, expected_directories, created_dirs)
+                        _open_verified_directory(parent, expected_directories, created_dirs)
                     )
             if staged:
                 with ExitStack() as reserve:
@@ -1257,7 +1294,7 @@ def import_workspace_bundle(
         for target, rel_sub, name, identity in sorted(staged, key=lambda item: item[1] == WORKSPACE_CONFIG_FILENAME):
             if rel_sub == WORKSPACE_CONFIG_FILENAME:
                 verify_published_files()
-            with _open_import_directory(target.parent, expected_directories):
+            with _open_verified_directory(target.parent, expected_directories):
                 parent_fd = rollback_directories[target.parent]
                 created_files.append((target, identity))
                 _publish_file_no_replace(
@@ -1301,7 +1338,7 @@ def import_workspace_bundle(
                 leftover_dirs.append(path)
                 continue
             try:
-                with _open_import_directory(path.parent, expected_directories) as parent_fd:
+                with _open_verified_directory(path.parent, expected_directories) as parent_fd:
                     if os.path.samestat(os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False), original):
                         os.rmdir(path.name, dir_fd=parent_fd)
             except FileNotFoundError:
