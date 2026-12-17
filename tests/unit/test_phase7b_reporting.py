@@ -167,3 +167,27 @@ def test_html_report_is_self_contained_escaped_and_no_js_or_remote_refs() -> Non
 def test_invalid_report_format_raises() -> None:
     with pytest.raises(ValueError, match="Unsupported report format"):
         generate_local_report(_sample_stats(), fmt="pdf")
+
+
+def test_reporting_preserves_warnings_and_localizes_limitations() -> None:
+    from dataclasses import replace
+
+    stats = replace(
+        _sample_stats(),
+        warnings=("Skipped unreadable attempts.json in Web/xss",),
+    )
+
+    js = json.loads(generate_local_report(stats, fmt="json", language="en"))
+    assert js["status"] == "warning"
+    assert js["warnings"] == ["Skipped unreadable attempts.json in Web/xss"]
+
+    md_tr = generate_local_report(stats, fmt="markdown", language="tr")
+    assert "## Uyarılar" in md_tr
+    assert "Skipped unreadable attempts.json in Web/xss" in md_tr
+    assert "bireysel üye atfı" in md_tr
+
+    html_tr = generate_local_report(stats, fmt="html", language="tr")
+    assert "<h2>Uyarılar</h2>" in html_tr
+    assert "Skipped unreadable attempts.json in Web/xss" in html_tr
+    assert "bireysel üye atfı" in html_tr
+

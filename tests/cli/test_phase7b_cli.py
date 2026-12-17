@@ -175,3 +175,54 @@ def test_cli_stats_human_report_output_dayi_and_portability_human_flows(tmp_path
     assert (empty_cwd / "Web" / "xss" / "README.md").exists()
     assert runner.invoke(cli, ["import", "workspace", "--input", str(bundle), "--dest", "restored"]).exit_code == 0
     assert (empty_cwd / "restored" / "Web" / "xss" / "README.md").exists()
+
+
+def test_cli_stats_report_env_validation_protected_targets_and_csv_warnings(tmp_path: Path, monkeypatch) -> None:
+    ws = _make_workspace(tmp_path)
+    monkeypatch.chdir(ws)
+    runner = CliRunner()
+
+    # M3: missing --env must fail with exit 1 on both stats and report
+    missing_env = tmp_path / "missing.env"
+    assert runner.invoke(cli, ["--env", str(missing_env), "stats"]).exit_code == 1
+    assert runner.invoke(cli, ["--env", str(missing_env), "report"]).exit_code == 1
+
+    # M2: refuse overwriting protected workspace files or --dayi-report inputs
+    cfg_before = (ws / WORKSPACE_CONFIG_FILENAME).read_text(encoding="utf-8")
+    rep_prot = runner.invoke(cli, ["report", "--output", str(ws / WORKSPACE_CONFIG_FILENAME)])
+    assert rep_prot.exit_code == 1
+    assert (ws / WORKSPACE_CONFIG_FILENAME).read_text(encoding="utf-8") == cfg_before
+
+    dayi_json = tmp_path / "dayi-in.json"
+    dayi_payload = {
+        "schema_version": 1,
+        "full_scan": True,
+        "meta": {
+            "tool": "dayi-stego-solver",
+            "target_file": "img.png",
+            "flag_pattern": "CTF\\{.*\\}",
+            "flag_pattern_source": "default",
+            "wordlist": "",
+            "started_at": "2026-12-17T00:00:00+00:00",
+            "finished_at": "2026-12-17T00:00:01+00:00",
+        },
+        "all_flags_found": [],
+        "flag_attribution": {},
+        "artifacts_found": [],
+        "retained_workspace": None,
+        "scan_status": "completed",
+        "plugins_not_run": [],
+        "analysis_limits": [],
+        "tool_results": [],
+    }
+    dayi_json.write_text(json.dumps(dayi_payload), encoding="utf-8")
+    rep_dayi_out = runner.invoke(cli, ["report", "--dayi-report", str(dayi_json), "--output", str(dayi_json)])
+    assert rep_dayi_out.exit_code == 1
+    assert json.loads(dayi_json.read_text(encoding="utf-8"))["schema_version"] == 1
+
+    # m9: corrupt attempts.json warning is emitted to stderr even for CSV output
+    (ws / "Web" / "xss" / "attempts.json").write_text("{corrupt", encoding="utf-8")
+    rep_csv = runner.invoke(cli, ["report", "--format", "csv"])
+    assert rep_csv.exit_code == 0
+    assert "Warning:" in rep_csv.output
+

@@ -7,7 +7,7 @@ import stat
 import sys
 import tempfile
 from pathlib import Path
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Iterable, List, Optional, Tuple
 
 import click
 
@@ -15,13 +15,39 @@ if TYPE_CHECKING:
     from ctfshitcli.services.dayi_interop import DayiReportSummary
 
 _REPORT_FORMATS = ("markdown", "json", "csv", "html")
+_PROTECTED_REPORT_TARGET_FILENAMES = frozenset(
+    {
+        ".ctf_config.json",
+        ".challenge.json",
+        ".env",
+        "ctf_cache.db",
+        "ctf_cache.db-wal",
+        "ctf_cache.db-shm",
+        "ctf_cache.db-journal",
+        "attempts.json",
+        "flag.txt",
+        "flags.csv",
+        "ctf_client.log",
+    }
+)
 
 
-def _write_report_file(target: Path, content: str) -> None:
+def _write_report_file(
+    target: Path,
+    content: str,
+    *,
+    forbidden_paths: Iterable[Path] = (),
+) -> None:
     if os.path.lexists(target):
         st = os.lstat(target)
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
             raise ValueError(f"Refusing unsafe report output target: {target}")
+    resolved_target = target.resolve()
+    if resolved_target.name.lower() in _PROTECTED_REPORT_TARGET_FILENAMES:
+        raise ValueError(f"Refusing to overwrite protected workspace file: {target}")
+    for forbidden in forbidden_paths:
+        if resolved_target == forbidden.resolve():
+            raise ValueError(f"Refusing to overwrite selected input file: {target}")
     if not target.parent.exists() or not target.parent.is_dir():
         raise ValueError(f"Output parent directory does not exist: {target.parent}")
 
@@ -65,7 +91,9 @@ def _write_report_file(target: Path, content: str) -> None:
     type=click.Path(path_type=Path),
     help="Optional local DayiStegoSolver report-v1.json path for provenance summary.",
 )
+@click.pass_context
 def cmd_report(
+    ctx: click.Context,
     fmt: str = "markdown",
     output_path: Optional[Path] = None,
     profile_name: Optional[str] = None,
@@ -86,7 +114,8 @@ def cmd_report(
             render_error(t("report.error_title"), str(exc))
             sys.exit(1)
 
-    stats = collect_workspace_stats(cwd=Path.cwd(), profile=profile_name)
+    env_path = (ctx.obj or {}).get("env")
+    stats = collect_workspace_stats(cwd=Path.cwd(), env_path=env_path, profile=profile_name)
     if stats.errors:
         for err in stats.errors:
             render_error(t("report.error_title"), err)
@@ -101,10 +130,15 @@ def cmd_report(
 
     if output_path is not None:
         try:
-            _write_report_file(output_path, rendered)
+            _write_report_file(output_path, rendered, forbidden_paths=dayi_reports)
         except (OSError, ValueError) as exc:
             render_error(t("report.error_title"), str(exc))
             sys.exit(1)
+
+    for warn in stats.warnings:
+        click.echo(f"Warning: {warn}", err=True)
+
+    if output_path is not None:
         return
 
     sys.stdout.write(rendered)

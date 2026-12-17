@@ -11,6 +11,7 @@ from ctfshitcli.models import WorkspaceStatsReport
 from ctfshitcli.output_json import SCHEMA_VERSION, serialize_stats_report
 from ctfshitcli.security import redact_text, sanitize_url, strip_control_chars
 from ctfshitcli.services.dayi_interop import DayiReportSummary
+from ctfshitcli.services.stats import localize_limitation
 
 __all__ = [
     "CSV_REPORT_COLUMNS",
@@ -62,9 +63,11 @@ def _render_json_report(
     stats: WorkspaceStatsReport,
     dayi_summaries: Sequence[DayiReportSummary],
 ) -> str:
+    stats_env = serialize_stats_report(stats)
     payload: Dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "report_format": "json",
+        "status": stats_env["status"],
         "generated_at": stats.generated_at,
         "provenance": {
             "application": "ctfshitcli",
@@ -76,8 +79,9 @@ def _render_json_report(
             "cache_last_sync_at": stats.cache_last_sync_at,
             "individual_attribution_available": bool(stats.individual_attribution_available),
         },
-        "stats": serialize_stats_report(stats)["data"],
+        "stats": stats_env["data"],
         "dayi_reports": [item.to_dict() for item in dayi_summaries],
+        "warnings": stats_env["warnings"],
     }
     return json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
 
@@ -201,9 +205,14 @@ def _render_markdown_report(
     lines.extend(["", f"## {t('report.sec.limitations')}"])
     if stats.limitations:
         for lim in stats.limitations:
-            lines.append(f"- {_md_escape(_safe_text(lim))}")
+            lines.append(f"- {_md_escape(_safe_text(localize_limitation(lim)))}")
     else:
         lines.append(f"- {t('report.val.none')}")
+
+    if stats.warnings:
+        lines.extend(["", f"## {t('report.sec.warnings')}"])
+        for warn in stats.warnings:
+            lines.append(f"- {_md_escape(_safe_text(warn))}")
 
     lines.extend(
         [
@@ -286,7 +295,16 @@ def _render_html_report(
         else f"<p>{esc(t('report.val.unavailable'))}</p>"
     )
 
-    lim_items = "".join(f"<li>{esc(lim)}</li>" for lim in stats.limitations) or f"<li>{esc(t('report.val.none'))}</li>"
+    lim_items = "".join(
+        f"<li>{esc(localize_limitation(lim))}</li>" for lim in stats.limitations
+    ) or f"<li>{esc(t('report.val.none'))}</li>"
+    warn_section = (
+        f"  <section><h2>{esc(t('report.sec.warnings'))}</h2><ul>"
+        + "".join(f"<li>{esc(w)}</li>" for w in stats.warnings)
+        + "</ul></section>\n"
+        if stats.warnings
+        else ""
+    )
     dayi_items = "".join(
         f"<li>{esc(item.target_name)} ({esc(item.scan_status or 'unknown')}, "
         f"flags={item.flags_found_count}, artifacts={item.artifacts_count})</li>"
@@ -326,6 +344,7 @@ def _render_html_report(
         f"  <section><h2>{esc(t('report.sec.workspace'))}</h2><p>{esc(t('report.lbl.workspace_root'))}: {esc(_safe_text(str(stats.workspace_root) if stats.workspace_root else None, t('report.val.unavailable')))} &middot; {esc(t('report.lbl.coverage'))}: {cov_str}</p><p>{esc(t('report.lbl.data_source'))}: {esc(stats.data_source)} ({esc(stats.cache_status)}) &middot; {esc(t('report.lbl.last_sync'))}: {last_sync_str}</p></section>\n"
         f"  <section><h2>{esc(t('report.sec.activity'))}</h2>{act_html}</section>\n"
         f"  <section><h2>{esc(t('report.sec.limitations'))}</h2><ul>{lim_items}</ul></section>\n"
+        f"{warn_section}"
         f"  <section><h2>{esc(t('report.sec.provenance'))}</h2><p>ctfshitcli v{esc(__version__)} &middot; {esc(t('report.lbl.dayi_reports'))}: {len(dayi_summaries)}</p><ul>{dayi_items}</ul></section>\n"
         "</main>\n"
         "</body>\n"

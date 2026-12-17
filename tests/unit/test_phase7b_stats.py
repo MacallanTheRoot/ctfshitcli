@@ -222,3 +222,33 @@ def test_stats_empty_initialized_workspace_and_corrupt_attempts_warning(tmp_path
     rep2 = collect_workspace_stats(cwd=ws2)
     assert rep2.data_source == "unavailable"
     assert any("Neither an offline cache" in lim for lim in rep2.limitations)
+
+
+def test_stats_canonical_submitted_at_result_and_mixed_tz_ordering(tmp_path: Path) -> None:
+    ws = tmp_path / "ws_canon"
+    ws.mkdir()
+    (ws / WORKSPACE_CONFIG_FILENAME).write_text(json.dumps({"event_name": "Canon CTF"}), encoding="utf-8")
+    cdir = _write_challenge_dir(ws, "Web", "auth", cid=5, name="Auth", solved=True)
+    # Canonical log_attempt keys: result + submitted_at, with mixed timezone offsets.
+    # 2026-12-16T11:30:00+03:00 == 08:30:00 UTC (earliest!)
+    # 2026-12-16T10:00:00+00:00 == 10:00:00 UTC
+    # 2026-12-16T13:30:00+03:00 == 10:30:00 UTC (latest!)
+    (cdir / "attempts.json").write_text(
+        json.dumps(
+            [
+                {"submitted_at": "2026-12-16T10:00:00+00:00", "result": "incorrect", "flag": "CTF{x}"},
+                {"submitted_at": "2026-12-16T11:30:00+03:00", "result": "incorrect", "flag": "CTF{y}"},
+                {"submitted_at": "2026-12-16T13:30:00+03:00", "result": "correct", "flag": "CTF{z}"},
+                {"timestamp": "2026-12-16T09:00:00+00:00", "outcome": "correct", "flag": "CTF{legacy}"},
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    report = collect_workspace_stats(cwd=ws)
+    assert report.activity.available is True
+    assert report.activity.total_attempts == 4
+    assert report.activity.accepted_attempts == 2
+    assert report.activity.earliest_activity_at == "2026-12-16T11:30:00+03:00"
+    assert report.activity.last_activity_at == "2026-12-16T13:30:00+03:00"
+

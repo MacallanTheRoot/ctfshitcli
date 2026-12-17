@@ -1151,7 +1151,12 @@ def render_stats_report(report: Any) -> None:
         console.print(cat_table)
 
     if report.limitations:
-        lim_lines = "\n".join(f"- {_safe_markup_text(redact_text(item))}" for item in report.limitations)
+        from ctfshitcli.services.stats import localize_limitation
+
+        lim_lines = "\n".join(
+            f"- {_safe_markup_text(redact_text(localize_limitation(item)))}"
+            for item in report.limitations
+        )
         console.print(
             Panel(
                 lim_lines,

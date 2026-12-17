@@ -27,6 +27,7 @@ __all__ = [
     "aggregate_challenge_records",
     "collect_workspace_stats",
     "compute_percentage",
+    "localize_limitation",
 ]
 
 _SKIP_DIRS = frozenset({".git", "__pycache__"})
@@ -86,6 +87,55 @@ def aggregate_challenge_records(
             bucket["earned"] += pts
 
     return dict(cat_map), duplicate_records, missing_category, partial_records, points_incomplete
+
+
+def _parse_iso_instant(raw_ts: str) -> Optional[datetime]:
+    """Parse an ISO-8601 timestamp into an aware UTC datetime when possible."""
+    text = raw_ts.strip()
+    if not text:
+        return None
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def localize_limitation(text: str) -> str:
+    """Map canonical English limitation strings to the active i18n language."""
+    import re
+
+    from ctfshitcli.i18n import t
+
+    exact_map = {
+        "Profile lookup failed.": "stats.lim.profile_failed",
+        "Individual member attribution is not inferred from team-only or local records.": "stats.lim.attribution",
+        "Offline cache is stale; counts reflect the last local snapshot.": "stats.lim.cache_stale",
+        "Offline cache uses a legacy schema without verified event provenance.": "stats.lim.cache_legacy",
+        "Some cached challenges omit point values; point totals may be incomplete.": "stats.lim.points_incomplete",
+        "Offline cache unavailable; statistics are derived solely from local .challenge.json directories.": "stats.lim.local_only",
+        "Neither an offline cache nor local challenge directories were found.": "stats.lim.unavailable",
+    }
+    key = exact_map.get(text)
+    if key is not None:
+        return t(key)
+    m_cat = re.fullmatch(
+        r"(\d+) cached challenge\(s\) lacked a category and were grouped under Uncategorized\.",
+        text,
+    )
+    if m_cat:
+        return t("stats.lim.missing_category", count=int(m_cat.group(1)))
+    m_dup = re.fullmatch(
+        r"(\d+) duplicate challenge record\(s\) observed in local snapshot\.",
+        text,
+    )
+    if m_dup:
+        return t("stats.lim.duplicate_records", count=int(m_dup.group(1)))
+    return text
 
 
 def _utc_now_iso() -> str:
@@ -151,9 +201,16 @@ def _scan_activity_summary(
         for attempt in result.attempts:
             total_attempts += 1
             if isinstance(attempt, dict):
-                if attempt.get("outcome") in ("correct", "already_solved"):
+                raw_outcome = attempt.get("result")
+                if not isinstance(raw_outcome, str) or not raw_outcome.strip():
+                    raw_outcome = attempt.get("outcome")
+                if isinstance(raw_outcome, str) and raw_outcome.strip().lower() in ("correct", "already_solved"):
                     accepted_attempts += 1
-                raw_ts = attempt.get("timestamp")
+                raw_ts = attempt.get("submitted_at")
+                if not isinstance(raw_ts, str) or not raw_ts.strip():
+                    raw_ts = attempt.get("timestamp")
+                if not isinstance(raw_ts, str) or not raw_ts.strip():
+                    raw_ts = attempt.get("time")
                 ts = raw_ts.strip() if isinstance(raw_ts, str) else ""
             else:
                 ts = ""
@@ -165,14 +222,27 @@ def _scan_activity_summary(
     if challenges_with_history == 0:
         return ActivitySummary(available=False), warnings
 
-    sorted_ts = sorted(timestamps)
+    parsed_ts: List[Tuple[datetime, str]] = []
+    for ts_val in timestamps:
+        inst = _parse_iso_instant(ts_val)
+        if inst is not None:
+            parsed_ts.append((inst, ts_val))
+    if parsed_ts and len(parsed_ts) == len(timestamps):
+        parsed_ts.sort(key=lambda pair: pair[0])
+        earliest_ts = parsed_ts[0][1]
+        latest_ts = parsed_ts[-1][1]
+    else:
+        sorted_ts = sorted(timestamps)
+        earliest_ts = sorted_ts[0] if sorted_ts else None
+        latest_ts = sorted_ts[-1] if sorted_ts else None
+
     return (
         ActivitySummary(
             available=True,
             total_attempts=total_attempts,
             accepted_attempts=accepted_attempts,
-            last_activity_at=sorted_ts[-1] if sorted_ts else None,
-            earliest_activity_at=sorted_ts[0] if sorted_ts else None,
+            last_activity_at=latest_ts,
+            earliest_activity_at=earliest_ts,
             challenges_with_history=challenges_with_history,
             missing_timestamp_count=missing_ts,
         ),
@@ -249,6 +319,7 @@ def collect_workspace_stats(
     points_incomplete = False
     cache_cat_map: Dict[str, Dict[str, int]] = {}
     offline_ok = False
+    snapshot_meta = None
 
     if status.cache_available and status.workspace_root is not None:
         offline_res = (
@@ -265,6 +336,7 @@ def collect_workspace_stats(
 
         if offline_res.status in ("ok", "empty_snapshot"):
             offline_ok = True
+            snapshot_meta = offline_res.cache_meta
             (
                 cache_cat_map,
                 duplicate_records,
@@ -273,9 +345,22 @@ def collect_workspace_stats(
                 points_incomplete,
             ) = aggregate_challenge_records(offline_res.challenges)
 
-    if status.cache_is_stale:
+    eff_is_stale = snapshot_meta.is_stale if snapshot_meta is not None else status.cache_is_stale
+    eff_is_legacy = snapshot_meta.is_legacy if snapshot_meta is not None else status.cache_is_legacy
+    eff_last_sync = snapshot_meta.last_sync_at if snapshot_meta is not None else status.cache_last_sync_at
+    eff_origin = (
+        (snapshot_meta.event_origin if snapshot_meta is not None else status.cache_event_origin)
+        or status.event_origin
+    )
+    eff_name = (
+        (snapshot_meta.event_name if snapshot_meta is not None else status.cache_event_name)
+        or status.event_name
+    )
+    eff_team_state = snapshot_meta.team_state if snapshot_meta is not None else status.cache_team_state
+
+    if eff_is_stale:
         limitations.append("Offline cache is stale; counts reflect the last local snapshot.")
-    if status.cache_is_legacy:
+    if eff_is_legacy:
         limitations.append("Offline cache uses a legacy schema without verified event provenance.")
     if points_incomplete:
         limitations.append("Some cached challenges omit point values; point totals may be incomplete.")
@@ -389,13 +474,14 @@ def collect_workspace_stats(
         data_source = "unavailable"
         limitations.append("Neither an offline cache nor local challenge directories were found.")
 
+    coverage_denom = total_ch if (status.cache_available and offline_ok) else status.cache_challenges_total
     coverage_pct: Optional[float] = None
     if (
         status.local_challenges_total is not None
         and status.cache_available
-        and status.cache_challenges_total is not None
+        and coverage_denom is not None
     ):
-        coverage_pct = compute_percentage(status.local_challenges_total, status.cache_challenges_total)
+        coverage_pct = compute_percentage(status.local_challenges_total, coverage_denom)
 
     if status.workspace_root is not None:
         activity, act_warnings = _scan_activity_summary(status.workspace_root)
@@ -407,15 +493,15 @@ def collect_workspace_stats(
         generated_at=_utc_now_iso(),
         workspace_root=status.workspace_root,
         workspace_available=status.workspace_found,
-        event_name=status.cache_event_name or status.event_name,
-        event_origin=status.cache_event_origin or status.event_origin,
+        event_name=eff_name,
+        event_origin=eff_origin,
         data_source=data_source,
         cache_status=status.cache_status,
         cache_available=status.cache_available,
-        cache_is_stale=status.cache_is_stale,
-        cache_is_legacy=status.cache_is_legacy,
-        cache_last_sync_at=status.cache_last_sync_at,
-        team_state=status.cache_team_state,
+        cache_is_stale=eff_is_stale,
+        cache_is_legacy=eff_is_legacy,
+        cache_last_sync_at=eff_last_sync,
+        team_state=eff_team_state,
         individual_attribution_available=False,
         total_challenges=total_ch,
         completed_challenges=completed_ch,
