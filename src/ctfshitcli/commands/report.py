@@ -129,14 +129,21 @@ def cmd_report(
     )
 
     if output_path is not None:
+        input_paths = list(dayi_reports)
+        if env_path is not None:
+            input_paths.append(Path(env_path))
+        if profile_name is not None:
+            from ctfshitcli.services.profiles import get_default_profiles_path
+
+            input_paths.append(get_default_profiles_path())
         try:
-            _write_report_file(output_path, rendered, forbidden_paths=dayi_reports)
+            _write_report_file(output_path, rendered, forbidden_paths=input_paths)
         except (OSError, ValueError) as exc:
             render_error(t("report.error_title"), str(exc))
             sys.exit(1)
 
     for warn in stats.warnings:
-        click.echo(f"Warning: {warn}", err=True)
+        click.echo(f"{t('alert.warning')}: {warn}", err=True)
 
     if output_path is not None:
         return

@@ -52,24 +52,24 @@ def cmd_export_workspace(
     overwrite: bool = False,
     json_output: bool = False,
 ) -> None:
-    """Export non-secret workspace metadata and documentation to a .tar.gz bundle."""
+    """Export selected workspace metadata and documentation to a .tar.gz bundle."""
     from ctfshitcli.i18n import t
     from ctfshitcli.output_json import emit_json_document, serialize_export_result
-    from ctfshitcli.services.portability import export_workspace_bundle
+    from ctfshitcli.services.portability import DOCUMENT_REDACTION_WARNING, export_workspace_bundle
     from ctfshitcli.ui_renderer import _safe_markup_text
 
     root = find_workspace_root() or Path.cwd()
     result = export_workspace_bundle(root, output_path, dry_run=dry_run, overwrite=overwrite)
     if json_output:
         emit_json_document(serialize_export_result(result))
-    elif result.errors:
-        for warn in result.warnings:
-            render_warning(t("portability.export_title"), warn)
-        for err in result.errors:
-            render_error(t("portability.export_error_title"), err)
     else:
         for warn in result.warnings:
-            render_warning(t("portability.export_title"), warn)
+            message = t("portability.documentation_warning") if warn == DOCUMENT_REDACTION_WARNING else warn
+            render_warning(t("portability.export_title"), message)
+    if not json_output and result.errors:
+        for err in result.errors:
+            render_error(t("portability.export_error_title"), err)
+    elif not json_output:
         key = "portability.export_dry_run_ok" if result.dry_run else "portability.export_ok"
         render_info(
             t("portability.export_title"),

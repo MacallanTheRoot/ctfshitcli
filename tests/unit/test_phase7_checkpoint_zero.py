@@ -354,3 +354,45 @@ def test_readonly_open_wal_db_in_writable_dir_creates_no_sidecars(tmp_path: Path
             assert not Path(f"{db_path}{suffix}").exists()
     assert cache_ro._temp_snapshot_dir is None
 
+
+
+@pytest.mark.parametrize("orphan", [None, "-wal", "-shm"])
+def test_readonly_wal_does_not_fall_back_to_source_sidecar_creation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, orphan: str | None
+) -> None:
+    from ctfshitcli import offline_cache
+
+    with OfflineCache(tmp_path):
+        pass
+    db = get_cache_path(tmp_path)
+    if orphan:
+        Path(f"{db}{orphan}").touch()
+
+    def no_temp(*args: object, **kwargs: object) -> None:
+        raise OSError("Temporary storage unavailable")
+
+    monkeypatch.setattr(offline_cache.tempfile, "TemporaryDirectory", no_temp)
+    before = _snapshot_tree(tmp_path)
+    assert inspect_cache(tmp_path).status == ("locked" if orphan else "unsafe_path")
+    assert _snapshot_tree(tmp_path) == before
+
+
+def test_readonly_filtered_rows_and_metadata_survive_snapshot_refresh(tmp_path: Path) -> None:
+    origin = "https://ctf.example.com"
+    with OfflineCache(tmp_path) as writer:
+        writer.replace_snapshot(
+            [{"id": 1, "name": "Old", "category": "Web", "value": 100}], event_origin=origin
+        )
+
+    with OfflineCache(tmp_path, read_only=True) as reader:
+        conn = reader._require_open()
+        with reader._read_transaction(conn):
+            rows = reader._get_challenges_in_snapshot(conn, reader._read_meta_dict(conn), "Web")
+            with OfflineCache(tmp_path) as writer:
+                writer.replace_snapshot(
+                    [{"id": 2, "name": "New", "category": "Web", "value": 200}], event_origin=origin
+                )
+            meta = reader._build_metadata(conn, reader._read_meta_dict(conn))
+            assert rows[0]["name"] == "Old"
+            assert meta.row_count == 1
+        assert reader.get_challenges("Web")[0]["name"] == "New"

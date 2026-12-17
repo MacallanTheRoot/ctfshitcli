@@ -197,12 +197,13 @@ def _render_header(console: Console, state: TUIState, data: LocalTUISnapshotData
     heading = THEME_TOKENS["heading"]
     tab_label = t(f"tui.tab.{state.tab}") if state.tab in VALID_TABS else t("tui.tab.challenges")
     ws_disp = _safe_markup_text(redact_text(str(data.workspace_root)))
+    nav_key = "tui.challenges.nav_bar" if state.tab == "challenges" else "tui.nav_bar"
     console.print(
         Panel(
             f"[{brand}]{glyphs.flag} {t('tui.app_title')}[/{brand}]  "
             f"[{accent}][{tab_label}][/{accent}]  [dim]({state.lang.upper()})[/dim]\n"
             f"[dim]{ws_disp}[/dim]\n"
-            f"[{heading}]{_safe_markup_text(t('tui.nav_bar'))}[/{heading}]",
+            f"[{heading}]{_safe_markup_text(t(nav_key))}[/{heading}]",
             border_style=str(THEME_TOKENS["border"]),
             expand=True,
             padding=(0, 1),
@@ -699,25 +700,24 @@ def run_local_tui(
                             active_console.print(f"[{THEME_TOKENS['info']}]{t('tui.eof')}[/{THEME_TOKENS['info']}]")
                         return 0
                     cleaned_q = _validate_tui_input(raw_q, active_limits.max_input_chars)
-                    if cleaned_q is None:
+                    try:
+                        if cleaned_q is None:
+                            with language_context(state.lang):
+                                raise ValueError(t("tui.challenges.input_rejected"))
+                        state.search_query = validate_offline_search_query(cleaned_q) if cleaned_q else None
+                    except ValueError as exc:
                         invalid_attempts += 1
-                        if invalid_attempts >= active_limits.max_invalid_attempts:
-                            with language_context(state.lang):
-                                active_console.print(f"[{THEME_TOKENS['error']}]{t('tui.too_many_invalid')}[/{THEME_TOKENS['error']}]")
-                            return 1
-                        continue
-                    if cleaned_q == "":
-                        state.search_query = None
-                        state.page = 0
-                    else:
-                        try:
-                            state.search_query = validate_offline_search_query(cleaned_q)
-                            state.page = 0
-                        except ValueError as exc:
-                            with language_context(state.lang):
+                        with language_context(state.lang):
+                            active_console.print(
+                                f"[{THEME_TOKENS['warning']}]{t('tui.challenges.invalid_search', error=_safe_markup_text(str(exc)))}[/{THEME_TOKENS['warning']}]"
+                            )
+                            if invalid_attempts >= active_limits.max_invalid_attempts:
                                 active_console.print(
-                                    f"[{THEME_TOKENS['warning']}]{t('tui.challenges.invalid_search', error=_safe_markup_text(str(exc)))}[/{THEME_TOKENS['warning']}]"
+                                    f"[{THEME_TOKENS['warning']}]{t('tui.limit_title')}: {t('tui.limit_detail')}[/{THEME_TOKENS['warning']}]"
                                 )
+                                return 1
+                        continue
+                    state.page = 0
                     invalid_attempts = 0
                     continue
                 if cmd == "f":
@@ -748,8 +748,7 @@ def run_local_tui(
                 invalid_attempts = 0
                 continue
 
-            # Tab numbers 1-5 also work from challenges tab when out of item range or if >=6? No, 1-5 on challenges
-            # prioritize item selection when in 1..len(page_items), else fall through to tab switch if 1..5:
+            # A numeric shortcut switches tabs only when it did not match a challenge row.
             if cleaned in ("1", "2", "3", "4", "5", "6"):
                 state.tab = VALID_TABS[int(cleaned) - 1]
                 invalid_attempts = 0

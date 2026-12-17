@@ -305,13 +305,14 @@ def test_local_tui_defers_stats_until_stats_tab_and_reuses_in_session(tmp_path: 
     assert run_local_tui(empty_ws, initial_tab="stats", snapshot=True, console=con_empty) == 0
 
 
-def test_tui_search_invalid_attempts_enforces_limit(tmp_path: Path) -> None:
+@pytest.mark.parametrize("bad_query", ["x" * 300, "é" * 129])
+def test_tui_search_invalid_attempts_enforces_limit(tmp_path: Path, bad_query: str) -> None:
     ws = tmp_path / "ws_search_limit"
     _setup_tui_workspace(ws)
     buf = io.StringIO()
     con = Console(file=buf, width=100, force_terminal=False, color_system=None)
     # Trigger search ('/') then feed oversized invalid search strings until limit=2
-    inputs = iter(["/", "x" * 300, "/", "y" * 300])
+    inputs = iter(["/", bad_query, "/", bad_query])
     rc = run_local_tui(
         ws,
         initial_tab="challenges",
@@ -321,6 +322,10 @@ def test_tui_search_invalid_attempts_enforces_limit(tmp_path: Path) -> None:
         is_tty=True,
     )
     assert rc == 1
+    output = buf.getvalue()
+    assert "row detail takes priority" in output
+    assert "profiles" in output
+    assert "tui.too_many_invalid" not in output
 
 
 def test_tui_discovers_workspace_root_from_challenge_subdir(tmp_path: Path) -> None:

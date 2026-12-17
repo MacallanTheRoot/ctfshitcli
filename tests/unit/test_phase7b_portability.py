@@ -433,7 +433,7 @@ def test_portability_ctf_name_doc_secret_redaction_and_truncated_gzip(tmp_path: 
     (ws / WORKSPACE_CONFIG_FILENAME).write_text(
         json.dumps({"ctf_name": "MyEvent2026", "ctf_token": "tok_cfg_9999"}), encoding="utf-8"
     )
-    (ws / ".env").write_text("API_SECRET=env_secret_8888\n", encoding="utf-8")
+    (ws / ".env").write_text("API_SECRET=env_secret_8888 # local fixture\n", encoding="utf-8")
     (cdir / CHALLENGE_META_FILENAME).write_text(
         json.dumps({"id": 1, "name": "C1", "flag": "CTF{known_chal_flag_777}"}), encoding="utf-8"
     )
@@ -462,6 +462,8 @@ def test_portability_ctf_name_doc_secret_redaction_and_truncated_gzip(tmp_path: 
     trunc.write_bytes(raw_gz[: max(10, len(raw_gz) // 2)])
     res_trunc = import_workspace_bundle(trunc, tmp_path / "d_trunc")
     assert res_trunc.errors
+    trunc.write_bytes(raw_gz[:-8])
+    assert import_workspace_bundle(trunc, tmp_path / "d_trunc", dry_run=True).errors
 
 
 def test_portability_tar_metadata_budget_manifest_budget_and_relative_dest(
@@ -500,16 +502,16 @@ def test_portability_tar_metadata_budget_manifest_budget_and_relative_dest(
     m_col = {
         "format_version": PORTABILITY_FORMAT_VERSION,
         "files": [
-            {"arcname": "workspace/real_dir/a.md", "size_bytes": len(f1), "sha256": hashlib.sha256(f1).hexdigest(), "kind": "documentation"},
-            {"arcname": "workspace/alias_dir/a.md", "size_bytes": len(f2), "sha256": hashlib.sha256(f2).hexdigest(), "kind": "documentation"},
+            {"arcname": "workspace/real_dir/README.md", "size_bytes": len(f1), "sha256": hashlib.sha256(f1).hexdigest(), "kind": "documentation"},
+            {"arcname": "workspace/alias_dir/README.md", "size_bytes": len(f2), "sha256": hashlib.sha256(f2).hexdigest(), "kind": "documentation"},
         ],
     }
     _build_tar(
         col_tar,
         {
             "manifest.json": json.dumps(m_col).encode("utf-8"),
-            "workspace/real_dir/a.md": f1,
-            "workspace/alias_dir/a.md": f2,
+            "workspace/real_dir/README.md": f1,
+            "workspace/alias_dir/README.md": f2,
         },
     )
     col_res = import_workspace_bundle(col_tar, sym_dest)
@@ -562,3 +564,78 @@ def test_portability_no_replace_and_incomplete_rollback(
     res = import_workspace_bundle(bundle, dest)
     assert res.files_written == 1
     assert any("rollback incomplete" in e for e in res.errors)
+
+
+def test_workspace_import_counts_pax_extension_records(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    doc = ws / ("a" * 120) / "README.md"
+    doc.parent.mkdir(parents=True)
+    doc.write_text("Synthetic notes", encoding="utf-8")
+    bundle = tmp_path / "phase7.tar.gz"
+    assert not export_workspace_bundle(ws, bundle).errors
+
+    dest = tmp_path / "restore"
+    limits = PortabilityLimits(max_tar_entries=2)
+    forecast = export_workspace_bundle(ws, tmp_path / "forecast.tar.gz", dry_run=True, limits=limits)
+    assert "tar entry metadata limit" in forecast.errors[0]
+    limited = import_workspace_bundle(bundle, dest, dry_run=True, limits=limits)
+    assert "tar entry metadata limit" in limited.errors[0]
+    assert not dest.exists()
+    assert not import_workspace_bundle(bundle, dest, dry_run=True).errors
+
+
+@pytest.mark.parametrize("operation", ["allocate_export", "allocate_import", "link", "cleanup"])
+def test_portability_filesystem_failure_results(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    from ctfshitcli.services import portability
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / WORKSPACE_CONFIG_FILENAME).write_text('{"ctf_name": "Synthetic"}', encoding="utf-8")
+    bundle = tmp_path / "archive.tar.gz"
+    dest = tmp_path / "nested" / "restore"
+
+    def deny(*args: object, **kwargs: object) -> None:
+        raise PermissionError("Injected filesystem failure")
+
+    if operation == "allocate_export":
+        monkeypatch.setattr(portability.tempfile, "mkstemp", deny)
+        assert export_workspace_bundle(ws, bundle).errors
+        assert not bundle.exists()
+        return
+
+    assert not export_workspace_bundle(ws, bundle).errors
+    if operation == "allocate_import":
+        monkeypatch.setattr(portability.tempfile, "mkdtemp", deny)
+    else:
+        monkeypatch.setattr(os, "link", deny)
+        if operation == "cleanup":
+            monkeypatch.setattr(portability.shutil, "rmtree", deny)
+    result = import_workspace_bundle(bundle, dest)
+    assert result.errors
+    assert result.files_written == 0
+    assert not (dest / WORKSPACE_CONFIG_FILENAME).exists()
+    if operation == "cleanup":
+        assert "rollback incomplete" in result.errors[0]
+        assert list(dest.glob(".ctf_import_tmp_*"))
+    else:
+        assert not dest.parent.exists()
+
+
+def test_import_refuses_existing_dangling_leaf(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / WORKSPACE_CONFIG_FILENAME).write_text('{"ctf_name": "Synthetic"}', encoding="utf-8")
+    bundle = tmp_path / "archive.tar.gz"
+    assert not export_workspace_bundle(ws, bundle).errors
+
+    dest = tmp_path / "restore"
+    dest.mkdir()
+    absent = dest / "absent"
+    leaf = dest / WORKSPACE_CONFIG_FILENAME
+    leaf.symlink_to(absent)
+
+    result = import_workspace_bundle(bundle, dest, dry_run=True)
+    assert result.conflicts == (WORKSPACE_CONFIG_FILENAME,)
+    assert leaf.is_symlink() and not absent.exists()

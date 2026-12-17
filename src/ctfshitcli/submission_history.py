@@ -433,6 +433,38 @@ def _format_history_timestamp(raw: Any) -> str:
     return cleaned[:22]
 
 
+def history_record_outcome(entry: Dict[str, Any]) -> str:
+    """Resolve canonical and legacy outcome fields without reading flag text."""
+    canon_res = _normalize_status_token(entry.get("result"))
+    legacy_status = _normalize_status_token(entry.get("status"))
+    legacy_correct = entry.get("correct") if isinstance(entry.get("correct"), bool) else None
+
+    if canon_res is not None:
+        resolved = canon_res
+    elif legacy_status is not None:
+        resolved = legacy_status
+    elif legacy_correct is True:
+        resolved = SubmissionOutcome.CORRECT.value
+    elif legacy_correct is False:
+        resolved = SubmissionOutcome.INCORRECT.value
+    else:
+        resolved = SubmissionOutcome.UNKNOWN.value
+
+    claims_correct = (
+        canon_res == SubmissionOutcome.CORRECT.value
+        or legacy_status == SubmissionOutcome.CORRECT.value
+        or legacy_correct is True
+    )
+    claims_non_correct = (
+        (canon_res is not None and canon_res != SubmissionOutcome.CORRECT.value)
+        or (legacy_status is not None and legacy_status != SubmissionOutcome.CORRECT.value)
+        or legacy_correct is False
+    )
+    if claims_correct and claims_non_correct:
+        return SubmissionOutcome.UNKNOWN.value
+    return resolved
+
+
 def normalize_history_record(entry: Any) -> Dict[str, Any]:
     """
     Normalize a canonical or legacy attempt record for rendering.
@@ -452,34 +484,7 @@ def normalize_history_record(entry: Any) -> Dict[str, Any]:
             "malformed": True,
         }
 
-    canon_res = _normalize_status_token(entry.get("result"))
-    legacy_status = _normalize_status_token(entry.get("status"))
-    legacy_correct = entry.get("correct") if isinstance(entry.get("correct"), bool) else None
-
-    if canon_res is not None:
-        resolved = canon_res
-    elif legacy_status is not None:
-        resolved = legacy_status
-    elif legacy_correct is True:
-        resolved = SubmissionOutcome.CORRECT.value
-    elif legacy_correct is False:
-        resolved = SubmissionOutcome.INCORRECT.value
-    else:
-        resolved = SubmissionOutcome.UNKNOWN.value
-
-    # Conflict guard: never allow conflicting fields to produce a false 'correct'
-    claims_correct = (
-        canon_res == SubmissionOutcome.CORRECT.value
-        or legacy_status == SubmissionOutcome.CORRECT.value
-        or legacy_correct is True
-    )
-    claims_non_correct = (
-        (canon_res is not None and canon_res != SubmissionOutcome.CORRECT.value)
-        or (legacy_status is not None and legacy_status != SubmissionOutcome.CORRECT.value)
-        or legacy_correct is False
-    )
-    if claims_correct and claims_non_correct:
-        resolved = SubmissionOutcome.UNKNOWN.value
+    resolved = history_record_outcome(entry)
 
     raw_ts = entry.get("submitted_at")
     if not (isinstance(raw_ts, str) and raw_ts.strip()):

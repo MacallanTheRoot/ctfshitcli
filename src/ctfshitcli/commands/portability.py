@@ -28,15 +28,18 @@ def cmd_import_workspace(
     from ctfshitcli.i18n import t
     from ctfshitcli.output_json import emit_json_document, serialize_import_result
     from ctfshitcli.services.portability import import_workspace_bundle
-    from ctfshitcli.ui_renderer import console, render_error, render_info
+    from ctfshitcli.ui_renderer import console, render_error, render_info, render_warning
 
     result = import_workspace_bundle(bundle_path=bundle_path, destination_root=dest_path, dry_run=dry_run)
     if json_output:
         emit_json_document(serialize_import_result(result))
-    elif result.errors:
+    else:
+        for warning in result.warnings:
+            render_warning(t("portability.import_title"), warning)
+    if not json_output and result.errors:
         for err in result.errors:
             render_error(t("portability.import_error_title"), err)
-    else:
+    elif not json_output:
         key = "portability.import_dry_run_ok" if result.dry_run else "portability.import_ok"
         render_info(
             t("portability.import_title"),

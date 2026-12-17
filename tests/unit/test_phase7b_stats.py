@@ -240,6 +240,8 @@ def test_stats_canonical_submitted_at_result_and_mixed_tz_ordering(tmp_path: Pat
                 {"submitted_at": "2026-12-16T11:30:00+03:00", "result": "incorrect", "flag": "CTF{y}"},
                 {"submitted_at": "2026-12-16T13:30:00+03:00", "result": "correct", "flag": "CTF{z}"},
                 {"timestamp": "2026-12-16T09:00:00+00:00", "outcome": "correct", "flag": "CTF{legacy}"},
+                {"time": "malformed", "status": "correct"},
+                {"timestamp": "0001-01-01T00:00:00+03:00", "correct": True},
             ]
         ),
         encoding="utf-8",
@@ -247,8 +249,36 @@ def test_stats_canonical_submitted_at_result_and_mixed_tz_ordering(tmp_path: Pat
 
     report = collect_workspace_stats(cwd=ws)
     assert report.activity.available is True
-    assert report.activity.total_attempts == 4
-    assert report.activity.accepted_attempts == 2
+    assert report.activity.total_attempts == 6
+    assert report.activity.accepted_attempts == 4
+    assert report.activity.missing_timestamp_count == 2
     assert report.activity.earliest_activity_at == "2026-12-16T11:30:00+03:00"
     assert report.activity.last_activity_at == "2026-12-16T13:30:00+03:00"
 
+
+
+def test_stats_uses_cache_status_and_totals_from_the_same_snapshot(tmp_path: Path) -> None:
+    from ctfshitcli.services.status import collect_workspace_status
+
+    origin = "https://ctf.example.org"
+    (tmp_path / WORKSPACE_CONFIG_FILENAME).write_text(json.dumps({"ctf_url": origin}), encoding="utf-8")
+    _write_challenge_dir(tmp_path, "Web", "first", cid=1, name="First")
+    with OfflineCache(tmp_path):
+        pass
+    old_status = collect_workspace_status(cwd=tmp_path)
+    assert old_status.cache_status == "empty"
+    with OfflineCache(tmp_path) as cache:
+        cache.replace_snapshot(
+            [
+                {"id": 1, "name": "First", "category": "Web", "value": 100},
+                {"id": 2, "name": "Second", "category": "Web", "value": 100},
+            ],
+            event_origin=canonical_event_origin(origin),
+            solved_team_ids=set(),
+        )
+
+    report = collect_workspace_stats(cwd=tmp_path, preloaded_status=old_status)
+    assert report.cache_status == "ok"
+    assert report.total_challenges == 2
+    assert report.workspace_coverage_pct == 50.0
+    assert not any("contains 0 challenges" in warning for warning in report.warnings)

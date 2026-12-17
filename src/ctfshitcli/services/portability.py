@@ -16,7 +16,9 @@ import stat
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, BinaryIO, Callable, Dict, List, Optional, Set, Tuple, cast
+
+from dotenv import dotenv_values
 
 from ctfshitcli import __version__
 from ctfshitcli.models import (
@@ -36,11 +38,16 @@ from ctfshitcli.workspace_manager import CHALLENGE_META_FILENAME, WORKSPACE_CONF
 
 __all__ = [
     "PORTABILITY_FORMAT_VERSION",
+    "DOCUMENT_REDACTION_WARNING",
     "export_workspace_bundle",
     "import_workspace_bundle",
 ]
 
 PORTABILITY_FORMAT_VERSION = "1.0"
+DOCUMENT_REDACTION_WARNING = (
+    "Included documentation files were redacted for known patterns and workspace secrets only; "
+    "inspect included Markdown files before sharing."
+)
 _ALLOWED_DOC_FILENAMES = frozenset({"readme.md", "notes.md", "writeup.md", "solution.md"})
 _ALLOWED_CONFIG_KEYS = frozenset(
     {"ctf_name", "event_name", "ctf_url", "event_origin", "flat", "version", "created_at"}
@@ -150,51 +157,39 @@ def _collect_secret_strings_from_obj(obj: Any, out: Set[str]) -> None:
 
 
 def _collect_env_secrets(env_file: Path, *, max_bytes: int) -> Set[str]:
-    secrets: Set[str] = set()
     if not _is_safe_regular_file(env_file):
-        return secrets
+        return set()
     try:
         raw_bytes, exceeded = _read_bounded_regular_file(env_file, max_bytes=min(max_bytes, 256 * 1024))
         if exceeded:
-            return secrets
+            return set()
         text = raw_bytes.decode("utf-8", errors="ignore")
     except (OSError, ValueError):
-        return secrets
-    for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#") or "=" not in stripped:
-            continue
-        _, raw_val = stripped.split("=", 1)
-        val = raw_val.strip().strip('"').strip("'")
-        if len(val) >= 4:
-            secrets.add(val)
-    return secrets
+        return set()
+    values = dotenv_values(stream=io.StringIO(text), interpolate=False)
+    return {value.strip() for value in values.values() if value and len(value.strip()) >= 4}
 
 
 def _publish_file_no_replace(src: Path, dst: Path) -> None:
-    """Atomically publish ``src`` to ``dst`` without overwriting an existing destination."""
-    try:
-        os.link(src, dst)
-    except OSError as exc:
-        if exc.errno not in (errno.EXDEV, errno.EPERM, errno.ENOTSUP, getattr(errno, "EACCES", -1)):
-            raise
-        o_nofollow = getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(dst, os.O_CREAT | os.O_EXCL | os.O_WRONLY | o_nofollow, 0o644)
-        try:
-            with open(src, "rb") as in_handle, os.fdopen(fd, "wb") as out_handle:
-                while True:
-                    chunk = in_handle.read(65536)
-                    if not chunk:
-                        break
-                    out_handle.write(chunk)
-        except BaseException:
-            try:
-                if os.path.lexists(dst):
-                    dst.unlink()
-            except OSError:
-                pass
-            raise
-    src.unlink()
+    """Make the complete staged file visible only if the destination is absent."""
+    os.link(src, dst)
+
+
+class _BoundedArchiveReader:
+    """Cap bytes delivered to gzip or tarfile, including metadata and padding."""
+
+    def __init__(self, read: Callable[[int], bytes], limit: int, label: str) -> None:
+        self.read_source = read
+        self.remaining = limit
+        self.label = label
+
+    def read(self, size: int) -> bytes:
+        available = self.remaining + 1
+        data = self.read_source(available if size < 0 else min(size, available))
+        self.remaining -= len(data)
+        if self.remaining < 0:
+            raise ValueError(f"Bundle exceeds {self.label} size limit.")
+        return data
 
 
 def _sanitize_config_payload(raw: Any) -> bytes:
@@ -267,7 +262,7 @@ def export_workspace_bundle(
     overwrite: bool = False,
     limits: Optional[PortabilityLimits] = None,
 ) -> WorkspaceExportResult:
-    """Export allowlisted non-secret workspace files to a versioned ``.tar.gz`` bundle."""
+    """Export selected workspace metadata and documentation to a versioned bundle."""
     active_limits = limits or PortabilityLimits()
     root = Path(workspace_root)
     out_file = Path(output_path)
@@ -440,10 +435,9 @@ def export_workspace_bundle(
             )
 
     if has_doc_entries:
-        warnings.append(
-            "Included documentation files were redacted for known patterns and workspace secrets only; "
-            "inspect included Markdown files before sharing."
-        )
+        warnings.append(DOCUMENT_REDACTION_WARNING)
+
+    import tarfile
 
     entries = tuple(entry for entry, _ in staged_items)
     manifest_obj = {
@@ -475,6 +469,25 @@ def export_workspace_bundle(
             errors=(f"Generated manifest exceeds size limit ({len(manifest_bytes)} > {manifest_cap}).",),
         )
 
+    tar_items = [(tarfile.TarInfo("manifest.json"), manifest_bytes)]
+    tar_items.extend((tarfile.TarInfo(entry.arcname), data) for entry, data in staged_items)
+    tar_entry_count = 0
+    for info, data in tar_items:
+        info.size = len(data)
+        info.mode = 0o644
+        # The PAX writer adds one extension record when a pathname needs one.
+        tar_entry_count += 1 + (len(info.tobuf(format=tarfile.PAX_FORMAT)) > tarfile.BLOCKSIZE)
+    if tar_entry_count > active_limits.max_tar_entries:
+        return WorkspaceExportResult(
+            bundle_path=out_file,
+            workspace_root=root,
+            format_version=PORTABILITY_FORMAT_VERSION,
+            dry_run=dry_run,
+            skipped_entries=skipped_entries,
+            warnings=tuple(warnings),
+            errors=(f"Generated archive exceeds tar entry metadata limit ({active_limits.max_tar_entries}).",),
+        )
+
     if dry_run:
         return WorkspaceExportResult(
             bundle_path=out_file,
@@ -487,31 +500,13 @@ def export_workspace_bundle(
             warnings=tuple(warnings),
         )
 
-    import tarfile
-
     tmp_path: Optional[Path] = None
     try:
         tmp_fd, tmp_name = tempfile.mkstemp(prefix=".ctf_bundle_", suffix=".tar.gz", dir=str(out_file.parent))
-        os.close(tmp_fd)
         tmp_path = Path(tmp_name)
-        with tarfile.open(tmp_path, mode="w:gz") as tf:
-            m_info = tarfile.TarInfo(name="manifest.json")
-            m_info.size = len(manifest_bytes)
-            m_info.mode = 0o644
-            m_info.uid = 0
-            m_info.gid = 0
-            m_info.uname = ""
-            m_info.gname = ""
-            tf.addfile(m_info, io.BytesIO(manifest_bytes))
-
-            for entry, data in staged_items:
-                info = tarfile.TarInfo(name=entry.arcname)
-                info.size = len(data)
-                info.mode = 0o644
-                info.uid = 0
-                info.gid = 0
-                info.uname = ""
-                info.gname = ""
+        os.close(tmp_fd)
+        with tarfile.open(tmp_path, mode="w:gz", format=tarfile.PAX_FORMAT) as tf:
+            for info, data in tar_items:
                 tf.addfile(info, io.BytesIO(data))
 
         if tmp_path.stat().st_size > active_limits.max_archive_bytes:
@@ -522,6 +517,10 @@ def export_workspace_bundle(
             os.replace(tmp_path, out_file)
         else:
             _publish_file_no_replace(tmp_path, out_file)
+            try:
+                tmp_path.unlink()
+            except OSError as exc:
+                warnings.append(f"Bundle published; could not remove temporary file {tmp_path}: {exc}")
     except FileExistsError:
         if tmp_path is not None:
             try:
@@ -605,69 +604,121 @@ def import_workspace_bundle(
             errors=(f"Bundle exceeds archive size limit ({st.st_size} > {active_limits.max_archive_bytes}).",),
         )
 
+    import gzip
     import tarfile
+    import zlib
 
     member_bytes: Dict[str, bytes] = {}
     seen_names: Set[str] = set()
     total_payload_uncompressed = 0
     tar_entry_count = 0
+    extension_bytes = 0
+    extension_depth = 0
     payload_file_count = 0
     manifest_budget = min(active_limits.max_manifest_bytes, active_limits.max_file_bytes)
+    extension_budget = 1024 * 1024
+    stream_budget = (
+        active_limits.max_total_bytes + manifest_budget + extension_budget
+        + active_limits.max_tar_entries * 2 * tarfile.BLOCKSIZE + tarfile.RECORDSIZE
+    )
+    extension_types = (
+        tarfile.XHDTYPE, tarfile.XGLTYPE, tarfile.SOLARIS_XHDTYPE,
+        tarfile.GNUTYPE_LONGNAME, tarfile.GNUTYPE_LONGLINK,
+    )
+
+    # This parsing hook is present in the supported CPython versions but absent from the stubs.
+    process_tar_member = cast(
+        Callable[[tarfile.TarInfo, tarfile.TarFile], tarfile.TarInfo],
+        getattr(tarfile.TarInfo, "_proc_member"),
+    )
+
+    class BoundedTarInfo(tarfile.TarInfo):
+        def _proc_member(self, archive: tarfile.TarFile) -> tarfile.TarInfo:
+            # tarfile consumes extension records before returning the logical member.
+            nonlocal tar_entry_count, extension_bytes, extension_depth
+            tar_entry_count += 1
+            if tar_entry_count > active_limits.max_tar_entries:
+                raise ValueError(
+                    f"Archive exceeds maximum tar entry metadata limit ({active_limits.max_tar_entries})."
+                )
+            if self.size < 0 or self.type == tarfile.GNUTYPE_SPARSE:
+                raise ValueError("Unsupported tar size or sparse entry.")
+            if self.type not in extension_types:
+                return process_tar_member(self, archive)
+            extension_bytes += self.size
+            if self.size > 65536 or extension_bytes > extension_budget or extension_depth >= 8:
+                raise ValueError("Archive exceeds tar extension metadata limit.")
+            extension_depth += 1
+            try:
+                return process_tar_member(self, archive)
+            finally:
+                extension_depth -= 1
 
     try:
-        with tarfile.open(bundle, mode="r:gz") as tf:
-            while True:
-                member = tf.next()
-                if member is None:
-                    break
-                members_cache = getattr(tf, "members", None)
-                if isinstance(members_cache, list):
-                    members_cache.clear()
-                tar_entry_count += 1
-                if tar_entry_count > active_limits.max_tar_entries:
-                    raise ValueError(
-                        f"Archive exceeds maximum tar entry metadata limit ({active_limits.max_tar_entries})."
-                    )
-                if member.pax_headers:
-                    if len(member.pax_headers) > 64 or sum(
-                        len(str(k)) + len(str(v)) for k, v in member.pax_headers.items()
-                    ) > 65536:
-                        raise ValueError(f"Archive member PAX header metadata exceeds limit: {member.name!r}")
-                if member.issym() or member.islnk() or member.isfifo() or member.ischr() or member.isblk():
-                    raise ValueError(f"Unsupported or unsafe tar member type: {member.name!r}")
-                parts = _validate_archive_member_path(member.name, max_path_len=active_limits.max_path_len)
-                norm_name = "/".join(parts)
-                if norm_name in seen_names:
-                    raise ValueError(f"Duplicate archive entry detected: {norm_name!r}")
-                seen_names.add(norm_name)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(bundle, flags), "rb") as source:
+            opened = os.fstat(source.fileno())
+            if not stat.S_ISREG(opened.st_mode) or opened.st_nlink > 1:
+                raise ValueError("Refusing unsafe opened bundle file.")
+            compressed = _BoundedArchiveReader(source.read, active_limits.max_archive_bytes, "archive")
+            with gzip.GzipFile(fileobj=cast(BinaryIO, compressed), mode="rb") as archive:
+                decoded = _BoundedArchiveReader(archive.read, stream_budget, "decoded TAR")
+                with tarfile.open(fileobj=cast(BinaryIO, decoded), mode="r|", tarinfo=BoundedTarInfo) as tf:
+                    while True:
+                        member = tf.next()
+                        if member is None:
+                            break
+                        members_cache = getattr(tf, "members", None)
+                        if isinstance(members_cache, list):
+                            members_cache.clear()
+                        if member.pax_headers:
+                            if len(member.pax_headers) > 64 or sum(
+                                len(str(k)) + len(str(v)) for k, v in member.pax_headers.items()
+                            ) > 65536:
+                                raise ValueError(f"Archive member PAX header metadata exceeds limit: {member.name!r}")
+                        if member.issym() or member.islnk() or member.isfifo() or member.ischr() or member.isblk():
+                            raise ValueError(f"Unsupported or unsafe tar member type: {member.name!r}")
+                        parts = _validate_archive_member_path(member.name, max_path_len=active_limits.max_path_len)
+                        norm_name = "/".join(parts)
+                        if norm_name in seen_names:
+                            raise ValueError(f"Duplicate archive entry detected: {norm_name!r}")
+                        seen_names.add(norm_name)
 
-                if member.isdir():
-                    continue
-                if not member.isreg():
-                    raise ValueError(f"Unsupported tar member kind: {member.name!r}")
-                is_manifest = norm_name == "manifest.json"
-                per_member_cap = manifest_budget if is_manifest else active_limits.max_file_bytes
-                if member.size < 0 or member.size > per_member_cap:
-                    raise ValueError(
-                        f"Archive member exceeds file size limit ({member.size} > {per_member_cap}): {norm_name}"
-                    )
-                if not is_manifest:
-                    payload_file_count += 1
-                    if payload_file_count > active_limits.max_files:
-                        raise ValueError(f"Archive exceeds maximum file count ({active_limits.max_files}).")
-                    total_payload_uncompressed += member.size
-                    if total_payload_uncompressed > active_limits.max_total_bytes:
-                        raise ValueError(
-                            f"Archive exceeds total uncompressed limit ({total_payload_uncompressed} > {active_limits.max_total_bytes})."
-                        )
-                extracted = tf.extractfile(member)
-                if extracted is None:
-                    raise ValueError(f"Could not read archive member: {norm_name}")
-                payload = extracted.read(per_member_cap + 1)
-                if len(payload) != member.size:
-                    raise ValueError(f"Archive member byte length mismatch: {norm_name}")
-                member_bytes[norm_name] = payload
-    except (OSError, EOFError, tarfile.TarError, ValueError) as exc:
+                        if member.sparse is not None:
+                            raise ValueError(f"Unsupported sparse tar member: {member.name!r}")
+                        if member.isdir():
+                            if member.size:
+                                raise ValueError(f"Tar directory has unexpected payload: {member.name!r}")
+                            continue
+                        if not member.isreg():
+                            raise ValueError(f"Unsupported tar member kind: {member.name!r}")
+                        is_manifest = norm_name == "manifest.json"
+                        per_member_cap = manifest_budget if is_manifest else active_limits.max_file_bytes
+                        if member.size < 0 or member.size > per_member_cap:
+                            raise ValueError(
+                                f"Archive member exceeds file size limit ({member.size} > {per_member_cap}): {norm_name}"
+                            )
+                        if not is_manifest:
+                            payload_file_count += 1
+                            if payload_file_count > active_limits.max_files:
+                                raise ValueError(f"Archive exceeds maximum file count ({active_limits.max_files}).")
+                            total_payload_uncompressed += member.size
+                            if total_payload_uncompressed > active_limits.max_total_bytes:
+                                raise ValueError(
+                                    f"Archive exceeds total uncompressed limit ({total_payload_uncompressed} > {active_limits.max_total_bytes})."
+                                )
+                        extracted = tf.extractfile(member)
+                        if extracted is None:
+                            raise ValueError(f"Could not read archive member: {norm_name}")
+                        payload = extracted.read(per_member_cap + 1)
+                        if len(payload) != member.size:
+                            raise ValueError(f"Archive member byte length mismatch: {norm_name}")
+                        member_bytes[norm_name] = payload
+                # tarfile stops at the TAR terminator. Consume through the gzip
+                # trailer so truncation and CRC failures still reach the caller.
+                while decoded.read(65536):
+                    pass
+    except (OSError, EOFError, tarfile.TarError, ValueError, zlib.error) as exc:
         return WorkspaceImportResult(
             bundle_path=bundle,
             destination_root=dest,
@@ -687,7 +738,7 @@ def import_workspace_bundle(
 
     try:
         manifest = json.loads(member_bytes["manifest.json"].decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
         return WorkspaceImportResult(
             bundle_path=bundle,
             destination_root=dest,
@@ -718,13 +769,13 @@ def import_workspace_bundle(
         )
 
     raw_files = manifest.get("files")
-    if not isinstance(raw_files, list):
+    if not isinstance(raw_files, list) or len(raw_files) > active_limits.max_files:
         return WorkspaceImportResult(
             bundle_path=bundle,
             destination_root=dest,
             format_version=PORTABILITY_FORMAT_VERSION,
             dry_run=dry_run,
-            errors=("Invalid manifest.json: 'files' must be a list.",),
+            errors=("Invalid manifest.json: 'files' must be a list within the file count limit.",),
         )
 
     planned: List[BundleFileEntry] = []
@@ -783,6 +834,24 @@ def import_workspace_bundle(
                 dry_run=dry_run,
                 errors=(f"Checksum or size mismatch for {arcname}.",),
             )
+        relative_parts = arcname.split("/")[1:]
+        filename = relative_parts[-1]
+        allowed = (
+            not any(part.startswith(".") for part in relative_parts[:-1])
+            and (
+                (kind == "config" and relative_parts == [WORKSPACE_CONFIG_FILENAME])
+                or (kind == "challenge_meta" and filename == CHALLENGE_META_FILENAME)
+                or (kind == "documentation" and filename.lower() in _ALLOWED_DOC_FILENAMES)
+            )
+        )
+        if not allowed:
+            return WorkspaceImportResult(
+                bundle_path=bundle,
+                destination_root=dest,
+                format_version=PORTABILITY_FORMAT_VERSION,
+                dry_run=dry_run,
+                errors=(f"Manifest entry is outside the workspace bundle allowlist: {arcname}",),
+            )
         planned.append(
             BundleFileEntry(
                 arcname=arcname,
@@ -829,9 +898,13 @@ def import_workspace_bundle(
                     dry_run=dry_run,
                     errors=(f"Refusing symlink directory inside destination: {cur_check}",),
                 )
+        lexical_target = dest / rel_sub
+        if os.path.lexists(lexical_target):
+            conflicts.append(rel_sub)
+            continue
         try:
-            target = ensure_contained_path(dest, dest / rel_sub)
-        except ValueError as exc:
+            target = ensure_contained_path(dest, lexical_target)
+        except (OSError, RuntimeError, ValueError) as exc:
             return WorkspaceImportResult(
                 bundle_path=bundle,
                 destination_root=dest,
@@ -849,8 +922,6 @@ def import_workspace_bundle(
                 errors=(f"Multiple archive entries resolve to the same destination path: {rel_sub}",),
             )
         seen_target_keys.add(target_key)
-        if os.path.lexists(target):
-            conflicts.append(rel_sub)
         target_pairs.append((target, rel_sub, member_bytes[entry.arcname]))
 
     if conflicts:
@@ -874,35 +945,34 @@ def import_workspace_bundle(
             files_written=0,
         )
 
-    dest_created = False
-    if dest.exists():
-        if not dest.is_dir() or not os.access(dest, os.W_OK | os.X_OK):
-            return WorkspaceImportResult(
-                bundle_path=bundle,
-                destination_root=dest,
-                format_version=PORTABILITY_FORMAT_VERSION,
-                dry_run=False,
-                files_planned=tuple(planned),
-                errors=(f"Destination directory is not writable: {dest}",),
-            )
-    else:
-        try:
-            dest.mkdir(parents=True, exist_ok=True)
-            dest_created = True
-        except OSError as exc:
-            return WorkspaceImportResult(
-                bundle_path=bundle,
-                destination_root=dest,
-                format_version=PORTABILITY_FORMAT_VERSION,
-                dry_run=False,
-                files_planned=tuple(planned),
-                errors=(f"Could not create destination directory {dest}: {exc}",),
-            )
+    if dest.exists() and (not dest.is_dir() or not os.access(dest, os.W_OK | os.X_OK)):
+        return WorkspaceImportResult(
+            bundle_path=bundle,
+            destination_root=dest,
+            format_version=PORTABILITY_FORMAT_VERSION,
+            dry_run=False,
+            files_planned=tuple(planned),
+            errors=(f"Destination directory is not writable: {dest}",),
+        )
 
     staging_dir: Optional[Path] = None
-    created_files: List[Path] = []
-    created_dirs: List[Path] = []
+    created_files: List[Tuple[Path, os.stat_result]] = []
+    created_dirs: List[Tuple[Path, os.stat_result]] = []
+    warnings: List[str] = []
+
+    def make_directory(path: Path) -> None:
+        if not os.path.lexists(path.parent):
+            make_directory(path.parent)
+        try:
+            path.mkdir()
+        except FileExistsError:
+            if not stat.S_ISDIR(path.lstat().st_mode):
+                raise
+        else:
+            created_dirs.append((path, path.lstat()))
+
     try:
+        make_directory(dest)
         staging_dir = Path(tempfile.mkdtemp(prefix=".ctf_import_tmp_", dir=str(dest)))
         staged_sources: List[Tuple[Path, Path]] = []
         for target, rel_sub, payload in target_pairs:
@@ -912,66 +982,62 @@ def import_workspace_bundle(
             staged_sources.append((staged_file, target))
 
         for staged_file, target in staged_sources:
-            for parent in reversed(target.parent.relative_to(dest).parents):
-                cand = dest / parent
-                if cand != dest and not cand.exists():
-                    cand.mkdir(exist_ok=True)
-                    created_dirs.append(cand)
-            if not target.parent.exists():
-                target.parent.mkdir(parents=True, exist_ok=True)
-                created_dirs.append(target.parent)
+            parent = dest
+            for segment in target.parent.relative_to(dest).parts:
+                parent /= segment
+                make_directory(parent)
+            staged_stat = staged_file.stat()
             _publish_file_no_replace(staged_file, target)
-            created_files.append(target)
+            created_files.append((target, staged_stat))
     except BaseException as exc:
         leftover_files: List[Path] = []
-        for fpath in reversed(created_files):
+        leftover_dirs: List[Path] = []
+        for path, original in reversed(created_files):
             try:
-                if os.path.lexists(fpath):
-                    fpath.unlink()
-            except OSError:
-                leftover_files.append(fpath)
-        for dpath in reversed(created_dirs):
-            try:
-                if dpath.exists() and not any(dpath.iterdir()):
-                    dpath.rmdir()
-            except OSError:
+                if os.path.samestat(path.lstat(), original):
+                    path.unlink()
+            except FileNotFoundError:
                 pass
-        if dest_created and not leftover_files:
-            try:
-                if dest.exists() and not any(p for p in dest.iterdir() if p != staging_dir):
-                    if staging_dir is not None:
-                        shutil.rmtree(staging_dir, ignore_errors=True)
-                    dest.rmdir()
             except OSError:
-                pass
+                leftover_files.append(path)
         if staging_dir is not None:
-            shutil.rmtree(staging_dir, ignore_errors=True)
-        if isinstance(exc, KeyboardInterrupt):
+            try:
+                shutil.rmtree(staging_dir)
+            except OSError:
+                leftover_dirs.append(staging_dir)
+        for path, original in reversed(created_dirs):
+            try:
+                if os.path.samestat(path.lstat(), original):
+                    path.rmdir()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                leftover_dirs.append(path)
+        if not isinstance(exc, Exception):
             raise
-        if leftover_files:
-            return WorkspaceImportResult(
-                bundle_path=bundle,
-                destination_root=dest,
-                format_version=PORTABILITY_FORMAT_VERSION,
-                dry_run=False,
-                files_planned=tuple(planned),
-                files_written=len(leftover_files),
-                errors=(
-                    f"Import failed; rollback incomplete ({len(leftover_files)} file(s) remain): {exc}",
-                ),
+        if leftover_files or leftover_dirs:
+            remaining = ", ".join(str(path) for path in (leftover_files + leftover_dirs)[:5])
+            error = (
+                f"Import failed; rollback incomplete ({len(leftover_files)} file(s) remain, "
+                f"{len(leftover_dirs)} remaining directories) at {remaining}: {exc}"
             )
+        else:
+            error = f"Import failed and rolled back cleanly: {exc}"
         return WorkspaceImportResult(
             bundle_path=bundle,
             destination_root=dest,
             format_version=PORTABILITY_FORMAT_VERSION,
             dry_run=False,
             files_planned=tuple(planned),
-            errors=(f"Import failed and rolled back cleanly: {exc}",),
+            files_written=len(leftover_files),
+            errors=(error,),
         )
-    finally:
-        if staging_dir is not None:
-            shutil.rmtree(staging_dir, ignore_errors=True)
 
+    if staging_dir is not None:
+        try:
+            shutil.rmtree(staging_dir)
+        except OSError as exc:
+            warnings.append(f"Import published; could not remove staging directory {staging_dir}: {exc}")
     return WorkspaceImportResult(
         bundle_path=bundle,
         destination_root=dest,
@@ -979,4 +1045,5 @@ def import_workspace_bundle(
         dry_run=False,
         files_planned=tuple(planned),
         files_written=len(created_files),
+        warnings=tuple(warnings),
     )

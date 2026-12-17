@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import stat
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,11 +16,14 @@ from ctfshitcli.models import (
     WorkspaceStatusLimits,
     WorkspaceStatusReport,
 )
-from ctfshitcli.services.challenges import list_challenges_offline
+from ctfshitcli.services.challenges import (
+    CACHE_EMPTY_WARNING,
+    CACHE_SNAPSHOT_WARNINGS,
+    list_challenges_offline,
+)
 from ctfshitcli.services.profiles import resolve_profile_workspace
 from ctfshitcli.services.status import collect_workspace_status
-from ctfshitcli.submission_history import ATTEMPTS_FILENAME, load_attempts_result
-from ctfshitcli.workspace_manager import CHALLENGE_META_FILENAME
+from ctfshitcli.submission_history import ATTEMPTS_FILENAME, history_record_outcome, load_attempts_result
 
 __all__ = [
     "aggregate_challenge_records",
@@ -98,11 +100,11 @@ def _parse_iso_instant(raw_ts: str) -> Optional[datetime]:
         text = text[:-1] + "+00:00"
     try:
         dt = datetime.fromisoformat(text)
-    except ValueError:
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
         return None
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
 
 
 def localize_limitation(text: str) -> str:
@@ -152,7 +154,7 @@ def _resolve_profile_workspace(profile_name: str) -> Tuple[Optional[Path], Optio
 def _scan_activity_summary(
     workspace_root: Path,
     *,
-    max_dirs: int = 2000,
+    limits: WorkspaceStatusLimits,
 ) -> Tuple[ActivitySummary, List[str]]:
     warnings: List[str] = []
     if not workspace_root.exists() or not workspace_root.is_dir():
@@ -162,34 +164,38 @@ def _scan_activity_summary(
     accepted_attempts = 0
     challenges_with_history = 0
     missing_ts = 0
-    timestamps: List[str] = []
+    earliest: Optional[Tuple[datetime, str]] = None
+    latest: Optional[Tuple[datetime, str]] = None
     visited = 0
+    truncated = False
+    pending = [(workspace_root, 0)]
 
-    for root, dirs, files in os.walk(workspace_root, topdown=True, followlinks=False):
-        dirs[:] = sorted(
-            d
-            for d in dirs
-            if d not in _SKIP_DIRS and not d.startswith(".") and not os.path.islink(os.path.join(root, d))
-        )
-        visited += 1
-        if visited > max_dirs:
-            warnings.append(f"Activity scan truncated after {max_dirs} directories.")
-            break
-
-        if ATTEMPTS_FILENAME not in files and CHALLENGE_META_FILENAME not in files:
-            continue
-
-        hist_path = Path(root) / ATTEMPTS_FILENAME
-        if not os.path.lexists(hist_path):
-            continue
+    while pending and visited < limits.max_visited_entries:
+        root, depth = pending.pop()
+        children = []
+        has_history = False
         try:
-            st = os.lstat(hist_path)
-            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-                continue
+            with os.scandir(root) as entries:
+                for entry in entries:
+                    if visited >= limits.max_visited_entries:
+                        truncated = True
+                        break
+                    visited += 1
+                    if entry.name == ATTEMPTS_FILENAME and entry.is_file(follow_symlinks=False):
+                        has_history = True
+                    elif not entry.name.startswith(".") and entry.name not in _SKIP_DIRS:
+                        if entry.is_dir(follow_symlinks=False):
+                            if depth < limits.max_traversal_depth:
+                                children.append(Path(entry.path))
+                            else:
+                                truncated = True
         except OSError:
+            warnings.append(f"Could not scan activity directory: {root.name}")
+        pending.extend((child, depth + 1) for child in sorted(children, reverse=True))
+        if not has_history:
             continue
 
-        result = load_attempts_result(Path(root))
+        result = load_attempts_result(root)
         if result.status == "error":
             if result.error:
                 warnings.append(result.error)
@@ -201,10 +207,10 @@ def _scan_activity_summary(
         for attempt in result.attempts:
             total_attempts += 1
             if isinstance(attempt, dict):
-                raw_outcome = attempt.get("result")
-                if not isinstance(raw_outcome, str) or not raw_outcome.strip():
-                    raw_outcome = attempt.get("outcome")
-                if isinstance(raw_outcome, str) and raw_outcome.strip().lower() in ("correct", "already_solved"):
+                raw_result = attempt.get("result")
+                if (not isinstance(raw_result, str) or not raw_result.strip()) and attempt.get("outcome"):
+                    attempt = {**attempt, "result": attempt["outcome"]}
+                if history_record_outcome(attempt) in ("correct", "already_solved"):
                     accepted_attempts += 1
                 raw_ts = attempt.get("submitted_at")
                 if not isinstance(raw_ts, str) or not raw_ts.strip():
@@ -214,35 +220,28 @@ def _scan_activity_summary(
                 ts = raw_ts.strip() if isinstance(raw_ts, str) else ""
             else:
                 ts = ""
-            if ts:
-                timestamps.append(ts)
-            else:
+            instant = _parse_iso_instant(ts)
+            if instant is None:
                 missing_ts += 1
+                continue
+            if earliest is None or instant < earliest[0]:
+                earliest = (instant, ts)
+            if latest is None or instant >= latest[0]:
+                latest = (instant, ts)
+
+    if pending or truncated:
+        warnings.append("Activity scan reached traversal or entry limit; counts are partial.")
 
     if challenges_with_history == 0:
         return ActivitySummary(available=False), warnings
-
-    parsed_ts: List[Tuple[datetime, str]] = []
-    for ts_val in timestamps:
-        inst = _parse_iso_instant(ts_val)
-        if inst is not None:
-            parsed_ts.append((inst, ts_val))
-    if parsed_ts and len(parsed_ts) == len(timestamps):
-        parsed_ts.sort(key=lambda pair: pair[0])
-        earliest_ts = parsed_ts[0][1]
-        latest_ts = parsed_ts[-1][1]
-    else:
-        sorted_ts = sorted(timestamps)
-        earliest_ts = sorted_ts[0] if sorted_ts else None
-        latest_ts = sorted_ts[-1] if sorted_ts else None
 
     return (
         ActivitySummary(
             available=True,
             total_attempts=total_attempts,
             accepted_attempts=accepted_attempts,
-            last_activity_at=latest_ts,
-            earliest_activity_at=earliest_ts,
+            last_activity_at=latest[1] if latest is not None else None,
+            earliest_activity_at=earliest[1] if earliest is not None else None,
             challenges_with_history=challenges_with_history,
             missing_timestamp_count=missing_ts,
         ),
@@ -293,10 +292,6 @@ def collect_workspace_stats(
                 errors=(prof_err or "Profile not found.",),
             )
         target_cwd = prof_path
-        if env_path is None:
-            candidate_env = prof_path / ".env"
-            if candidate_env.exists():
-                env_path = candidate_env
 
     status = (
         preloaded_status
@@ -320,6 +315,7 @@ def collect_workspace_stats(
     cache_cat_map: Dict[str, Dict[str, int]] = {}
     offline_ok = False
     snapshot_meta = None
+    cache_status = status.cache_status
 
     if status.cache_available and status.workspace_root is not None:
         offline_res = (
@@ -330,13 +326,16 @@ def collect_workspace_stats(
                 expected_origin=status.event_origin,
             )
         )
-        warnings.extend(w for w in offline_res.warnings if w not in warnings)
         if offline_res.error and offline_res.error not in errors:
             errors.append(offline_res.error)
 
         if offline_res.status in ("ok", "empty_snapshot"):
             offline_ok = True
             snapshot_meta = offline_res.cache_meta
+            cache_status = offline_res.cache_status
+            warnings = [w for w in warnings if w not in CACHE_SNAPSHOT_WARNINGS]
+            if cache_status == "empty":
+                warnings.append(CACHE_EMPTY_WARNING)
             (
                 cache_cat_map,
                 duplicate_records,
@@ -344,6 +343,8 @@ def collect_workspace_stats(
                 partial_records,
                 points_incomplete,
             ) = aggregate_challenge_records(offline_res.challenges)
+
+        warnings.extend(w for w in offline_res.warnings if w not in warnings)
 
     eff_is_stale = snapshot_meta.is_stale if snapshot_meta is not None else status.cache_is_stale
     eff_is_legacy = snapshot_meta.is_legacy if snapshot_meta is not None else status.cache_is_legacy
@@ -484,7 +485,7 @@ def collect_workspace_stats(
         coverage_pct = compute_percentage(status.local_challenges_total, coverage_denom)
 
     if status.workspace_root is not None:
-        activity, act_warnings = _scan_activity_summary(status.workspace_root)
+        activity, act_warnings = _scan_activity_summary(status.workspace_root, limits=limits or WorkspaceStatusLimits())
         warnings.extend(w for w in act_warnings if w not in warnings)
     else:
         activity = ActivitySummary(available=False)
@@ -496,7 +497,7 @@ def collect_workspace_stats(
         event_name=eff_name,
         event_origin=eff_origin,
         data_source=data_source,
-        cache_status=status.cache_status,
+        cache_status=cache_status,
         cache_available=status.cache_available,
         cache_is_stale=eff_is_stale,
         cache_is_legacy=eff_is_legacy,

@@ -164,19 +164,31 @@ def filter_offline_challenges(
     return out
 
 
-def _build_cache_warnings(cache_meta: CacheMetadata) -> Tuple[str, ...]:
-    """Build structured warning messages from CacheMetadata."""
+CACHE_EMPTY_WARNING = "Offline cache exists but contains 0 challenges."
+_CACHE_STALE_WARNING = "Offline cache is stale; run 'ctf sync --offline' to refresh."
+_CACHE_LEGACY_WARNING = "Legacy offline cache detected without verified event provenance."
+_CACHE_ORIGIN_WARNING = "Offline cache has v1 metadata without a recorded event origin (unverified provenance)."
+_CACHE_TEAM_UNAVAILABLE_WARNING = "Cached team solves are unavailable (personal solves only)."
+_CACHE_TEAM_STALE_WARNING = "Cached team solves are retained from an older sync."
+CACHE_SNAPSHOT_WARNINGS = frozenset({
+    CACHE_EMPTY_WARNING, _CACHE_STALE_WARNING, _CACHE_LEGACY_WARNING, _CACHE_ORIGIN_WARNING,
+    _CACHE_TEAM_UNAVAILABLE_WARNING, _CACHE_TEAM_STALE_WARNING,
+})
+
+
+def build_cache_warnings(cache_meta: CacheMetadata) -> Tuple[str, ...]:
+    """Build warnings shared by the cache listing and workspace status."""
     warnings: List[str] = []
     if cache_meta.is_stale:
-        warnings.append("Offline cache is stale; run 'ctf sync --offline' to refresh.")
+        warnings.append(_CACHE_STALE_WARNING)
     if cache_meta.is_legacy:
-        warnings.append("Legacy offline cache detected without verified event provenance.")
+        warnings.append(_CACHE_LEGACY_WARNING)
     elif not cache_meta.event_origin:
-        warnings.append("Offline cache has v1 metadata without a recorded event origin (unverified provenance).")
+        warnings.append(_CACHE_ORIGIN_WARNING)
     if cache_meta.team_state == "unavailable":
-        warnings.append("Cached team solves are unavailable (personal solves only).")
+        warnings.append(_CACHE_TEAM_UNAVAILABLE_WARNING)
     elif cache_meta.team_state == "retained_stale":
-        warnings.append("Cached team solves are retained from an older sync.")
+        warnings.append(_CACHE_TEAM_STALE_WARNING)
     return tuple(warnings)
 
 
@@ -298,7 +310,7 @@ def list_challenges_offline(
             ),
         )
 
-    warnings = _build_cache_warnings(cache_meta)
+    warnings = build_cache_warnings(cache_meta)
     notes = build_cache_notes(cache_meta)
 
     if cache_meta.row_count == 0:

@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional, Sequence
 from ctfshitcli import __version__
 from ctfshitcli.i18n import get_language, language_context, t
 from ctfshitcli.models import WorkspaceStatsReport
-from ctfshitcli.output_json import SCHEMA_VERSION, serialize_stats_report
+from ctfshitcli.output_json import SCHEMA_VERSION, serialize_stats_report, utf8_safe_display
 from ctfshitcli.security import redact_text, sanitize_url, strip_control_chars
 from ctfshitcli.services.dayi_interop import DayiReportSummary
 from ctfshitcli.services.stats import localize_limitation
@@ -42,7 +42,7 @@ def csv_safe_cell(value: Any) -> str:
     """Sanitize a CSV cell and guard against spreadsheet formula injection."""
     if value is None:
         return ""
-    text = strip_control_chars(redact_text(str(value)))
+    text = utf8_safe_display(strip_control_chars(redact_text(str(value))))
     if text and text[0] in _FORMULA_PREFIXES:
         return "'" + text
     return text
@@ -51,7 +51,7 @@ def csv_safe_cell(value: Any) -> str:
 def _safe_text(value: Optional[str], fallback: str = "-") -> str:
     if not value:
         return fallback
-    cleaned = strip_control_chars(redact_text(value)).strip()
+    cleaned = utf8_safe_display(strip_control_chars(redact_text(value))).strip()
     return cleaned or fallback
 
 
@@ -238,7 +238,7 @@ def _render_html_report(
     import html
 
     def esc(val: Any) -> str:
-        return html.escape(strip_control_chars(redact_text(str(val))), quote=True)
+        return html.escape(utf8_safe_display(strip_control_chars(redact_text(str(val)))), quote=True)
 
     event_name = esc(_safe_text(stats.event_name, t("report.val.unavailable")))
     origin = esc(sanitize_url(stats.event_origin) if stats.event_origin else t("report.val.unavailable"))

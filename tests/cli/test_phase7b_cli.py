@@ -187,6 +187,12 @@ def test_cli_stats_report_env_validation_protected_targets_and_csv_warnings(tmp_
     assert runner.invoke(cli, ["--env", str(missing_env), "stats"]).exit_code == 1
     assert runner.invoke(cli, ["--env", str(missing_env), "report"]).exit_code == 1
 
+    named_env = ws / "settings.env"
+    named_env.write_bytes(b"CTF_URL=https://ctf.example.org\nCTF_TOKEN=dummy_named_env\n")
+    blocked = runner.invoke(cli, ["--env", str(named_env), "report", "-o", str(named_env)])
+    assert blocked.exit_code == 1 and "selected input file" in blocked.output
+    assert named_env.read_bytes() == b"CTF_URL=https://ctf.example.org\nCTF_TOKEN=dummy_named_env\n"
+
     # M2: refuse overwriting protected workspace files or --dayi-report inputs
     cfg_before = (ws / WORKSPACE_CONFIG_FILENAME).read_text(encoding="utf-8")
     rep_prot = runner.invoke(cli, ["report", "--output", str(ws / WORKSPACE_CONFIG_FILENAME)])
@@ -225,4 +231,23 @@ def test_cli_stats_report_env_validation_protected_targets_and_csv_warnings(tmp_
     rep_csv = runner.invoke(cli, ["report", "--format", "csv"])
     assert rep_csv.exit_code == 0
     assert "Warning:" in rep_csv.output
+    rep_csv_tr = runner.invoke(cli, ["--lang", "tr", "report", "--format", "csv"])
+    assert rep_csv_tr.stdout == rep_csv.stdout
+    assert "Uyarı:" in rep_csv_tr.stderr
 
+
+
+def test_report_preserves_selected_profile_registry(tmp_path: Path, monkeypatch) -> None:
+    from ctfshitcli.services.profiles import add_profile, get_default_profiles_path
+
+    ws = _make_workspace(tmp_path)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "profiles"))
+    monkeypatch.chdir(ws)
+    add_profile("fixture", ws)
+    registry = get_default_profiles_path()
+    before = registry.read_bytes()
+
+    result = CliRunner().invoke(cli, ["report", "--profile", "fixture", "-o", str(registry)])
+
+    assert result.exit_code == 1 and "selected input file" in result.output
+    assert registry.read_bytes() == before
