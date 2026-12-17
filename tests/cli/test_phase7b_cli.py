@@ -86,3 +86,80 @@ def test_cli_export_and_import_workspace_round_trip(tmp_path: Path, monkeypatch)
     assert imp_data["command"] == "import workspace"
     assert imp_data["data"]["files_written"] == 3
     assert (dest / "Web" / "xss" / "README.md").exists()
+
+
+def test_cli_stats_human_report_output_dayi_and_portability_human_flows(tmp_path: Path, monkeypatch) -> None:
+    ws = _make_workspace(tmp_path)
+    monkeypatch.chdir(ws)
+    runner = CliRunner()
+
+    # Human stats EN & TR (exercises render_stats_report)
+    st_en = runner.invoke(cli, ["stats"])
+    assert st_en.exit_code == 0
+    assert "Local Workspace & Team Statistics" in st_en.output
+    st_tr = runner.invoke(cli, ["--lang", "tr", "stats"])
+    assert st_tr.exit_code == 0
+    assert "Yerel Çalışma Alanı ve Takım İstatistikleri" in st_tr.output
+
+    # Missing profile error exit 1
+    st_err = runner.invoke(cli, ["stats", "--profile", "no-such-profile"])
+    assert st_err.exit_code == 1
+
+    # Valid & invalid --dayi-report, --output atomic write, and symlink rejection
+    dayi_json = tmp_path / "dayi-v1.json"
+    dayi_json.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "full_scan": True,
+                "meta": {
+                    "tool": "dayi-stego-solver",
+                    "target_file": "img.png",
+                    "flag_pattern": "CTF\\{.*\\}",
+                    "flag_pattern_source": "default",
+                    "wordlist": "",
+                    "started_at": "2026-12-17T00:00:00+00:00",
+                    "finished_at": "2026-12-17T00:00:01+00:00",
+                },
+                "all_flags_found": ["CTF{secret}"],
+                "flag_attribution": {},
+                "artifacts_found": [],
+                "retained_workspace": None,
+                "scan_status": "completed",
+                "plugins_not_run": [],
+                "analysis_limits": [],
+                "tool_results": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_html = tmp_path / "report.html"
+    rep_html = runner.invoke(
+        cli,
+        ["report", "--format", "html", "--dayi-report", str(dayi_json), "--output", str(out_html)],
+    )
+    assert rep_html.exit_code == 0
+    assert "<!DOCTYPE html>" in out_html.read_text(encoding="utf-8")
+
+    sym_out = tmp_path / "sym_report.md"
+    sym_out.symlink_to(out_html)
+    rep_sym = runner.invoke(cli, ["report", "--output", str(sym_out)])
+    assert rep_sym.exit_code == 1
+
+    rep_bad_dayi = runner.invoke(cli, ["report", "--dayi-report", str(tmp_path / "missing.json")])
+    assert rep_bad_dayi.exit_code == 1
+
+    rep_bad_prof = runner.invoke(cli, ["report", "--profile", "no-such-profile"])
+    assert rep_bad_prof.exit_code == 1
+
+    # Human export/import workspace + overwrite refusal + --overwrite + conflict error
+    bundle = tmp_path / "human.tar.gz"
+    assert runner.invoke(cli, ["export", "workspace", "--output", str(bundle), "--dry-run"]).exit_code == 0
+    assert runner.invoke(cli, ["export", "workspace", "--output", str(bundle)]).exit_code == 0
+    assert runner.invoke(cli, ["export", "workspace", "--output", str(bundle)]).exit_code == 1
+    assert runner.invoke(cli, ["export", "workspace", "--output", str(bundle), "--overwrite"]).exit_code == 0
+
+    dest = tmp_path / "human_dest"
+    assert runner.invoke(cli, ["import", "workspace", "--input", str(bundle), "--dest", str(dest), "--dry-run"]).exit_code == 0
+    assert runner.invoke(cli, ["import", "workspace", "--input", str(bundle), "--dest", str(dest)]).exit_code == 0
+    assert runner.invoke(cli, ["import", "workspace", "--input", str(bundle), "--dest", str(dest)]).exit_code == 1

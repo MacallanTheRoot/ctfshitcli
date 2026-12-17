@@ -200,3 +200,25 @@ def test_stats_local_only_category_in_cache_mode_preserves_summary_sum(tmp_path:
     assert by_cat["LocalOnly"].local_dirs_solved == 1
     assert sum(r.total for r in report.categories if r.total is not None) == report.total_challenges
     assert sum(r.completed for r in report.categories if r.completed is not None) == report.completed_challenges
+
+
+def test_stats_empty_initialized_workspace_and_corrupt_attempts_warning(tmp_path: Path) -> None:
+    ws = tmp_path / "ws_empty_init"
+    ws.mkdir()
+    (ws / WORKSPACE_CONFIG_FILENAME).write_text(json.dumps({"event_name": "Empty Init"}), encoding="utf-8")
+    cdir = ws / "Misc" / "bad_hist"
+    cdir.mkdir(parents=True)
+    (cdir / "attempts.json").write_text("{corrupt json", encoding="utf-8")
+
+    report = collect_workspace_stats(cwd=ws)
+    assert report.data_source == "unavailable"
+    assert report.total_challenges is None
+    assert report.warnings
+
+    # Empty initialized workspace with zero challenges at all
+    ws2 = tmp_path / "ws_zero"
+    ws2.mkdir()
+    (ws2 / WORKSPACE_CONFIG_FILENAME).write_text(json.dumps({"event_name": "Zero"}), encoding="utf-8")
+    rep2 = collect_workspace_stats(cwd=ws2)
+    assert rep2.data_source == "unavailable"
+    assert any("Neither an offline cache" in lim for lim in rep2.limitations)

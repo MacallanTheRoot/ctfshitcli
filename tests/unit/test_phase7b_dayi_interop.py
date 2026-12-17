@@ -175,3 +175,41 @@ def test_sanitizes_control_characters_in_report_fields(tmp_path: Path) -> None:
     assert "\x07" not in summary.tool_name
     assert "\x1b" not in summary.target_name
     assert "\x00" not in summary.target_name
+
+
+def test_dayi_rejects_malformed_root_meta_and_field_types(tmp_path: Path) -> None:
+    # Non-dict root
+    p1 = tmp_path / "arr.json"
+    p1.write_text("[]", encoding="utf-8")
+    with pytest.raises(ValueError, match="JSON object"):
+        load_dayi_report_summary(p1)
+
+    # Missing meta keys
+    p2 = tmp_path / "bad_meta.json"
+    d2 = _valid_report_v1()
+    del d2["meta"]["finished_at"]
+    p2.write_text(json.dumps(d2), encoding="utf-8")
+    with pytest.raises(ValueError, match="meta"):
+        load_dayi_report_summary(p2)
+
+    # Invalid full_scan type
+    p3 = tmp_path / "bad_scan.json"
+    d3 = _valid_report_v1()
+    d3["full_scan"] = "yes"
+    p3.write_text(json.dumps(d3), encoding="utf-8")
+    with pytest.raises(ValueError, match="full_scan"):
+        load_dayi_report_summary(p3)
+
+    # Invalid plugins_not_run / retained_workspace / flag_attribution types
+    for field, bad_val in [
+        ("plugins_not_run", "not-a-list"),
+        ("retained_workspace", 123),
+        ("flag_attribution", []),
+        ("tool_results", "not-a-list"),
+    ]:
+        p4 = tmp_path / f"bad_{field}.json"
+        d4 = _valid_report_v1()
+        d4[field] = bad_val
+        p4.write_text(json.dumps(d4), encoding="utf-8")
+        with pytest.raises(ValueError):
+            load_dayi_report_summary(p4)

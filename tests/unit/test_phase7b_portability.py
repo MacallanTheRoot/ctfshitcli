@@ -358,3 +358,51 @@ def test_bounded_documentation_reads_and_memory_safety(
         limits=PortabilityLimits(max_file_bytes=1024, max_total_bytes=800),
     )
     assert any("total bundle byte limit" in e for e in agg_res.errors)
+
+
+def test_portability_corrupt_inputs_overwrite_and_manifest_edge_cases(tmp_path: Path) -> None:
+    # Corrupt .ctf_config.json -> export error
+    ws_bad_cfg = tmp_path / "ws_bad_cfg"
+    ws_bad_cfg.mkdir()
+    (ws_bad_cfg / WORKSPACE_CONFIG_FILENAME).write_text("{bad json", encoding="utf-8")
+    res_cfg = export_workspace_bundle(ws_bad_cfg, tmp_path / "bad_cfg.tar.gz")
+    assert any("Failed to read" in e for e in res_cfg.errors)
+
+    # Invalid .challenge.json skipped with warning; existing output refused without overwrite
+    ws = tmp_path / "ws_warn"
+    cdir = ws / "Web" / "broken"
+    cdir.mkdir(parents=True)
+    (ws / WORKSPACE_CONFIG_FILENAME).write_text('{"event_name": "Warn"}', encoding="utf-8")
+    (cdir / CHALLENGE_META_FILENAME).write_text("{broken", encoding="utf-8")
+    bundle = tmp_path / "warn.tar.gz"
+    res_warn = export_workspace_bundle(ws, bundle)
+    assert not res_warn.errors
+    assert any("Skipped invalid" in w for w in res_warn.warnings)
+
+    refused = export_workspace_bundle(ws, bundle, overwrite=False)
+    assert any("already exists" in e for e in refused.errors)
+    overwritten = export_workspace_bundle(ws, bundle, overwrite=True)
+    assert not overwritten.errors
+
+    # Corrupted manifest JSON, non-dict manifest, missing archive member
+    corrupt_m = tmp_path / "corrupt_m.tar.gz"
+    _build_tar(corrupt_m, {"manifest.json": b"{not json"})
+    assert any("Corrupted manifest.json" in e for e in import_workspace_bundle(corrupt_m, tmp_path / "c1").errors)
+
+    arr_m = tmp_path / "arr_m.tar.gz"
+    _build_tar(arr_m, {"manifest.json": b"[]"})
+    assert any("expected JSON object" in e for e in import_workspace_bundle(arr_m, tmp_path / "c2").errors)
+
+    miss_m = tmp_path / "miss_m.tar.gz"
+    _build_tar(
+        miss_m,
+        {
+            "manifest.json": json.dumps(
+                {
+                    "format_version": PORTABILITY_FORMAT_VERSION,
+                    "files": [{"arcname": "workspace/missing.md", "size_bytes": 1, "sha256": "a" * 64, "kind": "documentation"}],
+                }
+            ).encode("utf-8")
+        },
+    )
+    assert any("missing from archive" in e for e in import_workspace_bundle(miss_m, tmp_path / "c3").errors)
