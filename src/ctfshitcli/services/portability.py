@@ -202,6 +202,13 @@ def _publish_file_no_replace(
         )
 
 
+def _same_directory(path: Path, identity: os.stat_result) -> bool:
+    try:
+        return os.path.samestat(identity, path.stat())
+    except OSError:
+        return False
+
+
 class _BoundedArchiveReader:
     """Cap bytes delivered to gzip or tarfile, including metadata and padding."""
 
@@ -605,7 +612,7 @@ def export_workspace_bundle(
                     )
                 os.fsync(handle.fileno())
 
-            if not os.path.samestat(parent_identity, out_file.parent.stat()):
+            if not _same_directory(out_file.parent, parent_identity):
                 raise ValueError(f"Output parent directory changed: {out_file.parent}")
             stage = os.stat(tmp_target, dir_fd=parent_fd, follow_symlinks=False)
             if not os.path.samestat(identity, stage) or stage.st_nlink != 1:
@@ -616,6 +623,11 @@ def export_workspace_bundle(
             else:
                 _publish_file_no_replace(tmp_target, destination, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
                 linked = True
+            if not _same_directory(out_file.parent, parent_identity):
+                errors.append(
+                    "Bundle was published, but its output directory moved. "
+                    f"The bundle is no longer accessible at {out_file}."
+                )
         except FileExistsError:
             errors.append(f"Output bundle already exists (use --overwrite): {out_file}")
         except Exception as exc:

@@ -788,6 +788,44 @@ def test_export_aborts_if_destination_directory_moves_after_staging(
         assert list(original.iterdir()) == []
 
 
+@requires_live_import
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_export_reports_if_destination_moves_during_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, overwrite: bool
+) -> None:
+    from ctfshitcli.services import portability
+
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    original = tmp_path / "original"
+    output = parent / "bundle.tar.gz"
+    if overwrite:
+        assert not export_workspace_bundle(ws, output).errors
+    (ws / WORKSPACE_CONFIG_FILENAME).write_text('{"event_name":"Updated event"}', encoding="utf-8")
+    publish = os.replace if overwrite else portability._publish_file_no_replace
+
+    def move_destination(src: Path, dst: Path, **kwargs: int | None) -> None:
+        parent.rename(original)
+        parent.mkdir()
+        publish(src, dst, **kwargs)
+
+    owner, method = (os, "replace") if overwrite else (portability, "_publish_file_no_replace")
+    monkeypatch.setattr(owner, method, move_destination)
+    result = export_workspace_bundle(ws, output, overwrite=overwrite)
+
+    assert "Bundle was published, but its output directory moved" in result.errors[0]
+    assert not list(parent.iterdir())
+    published = original / output.name
+    assert published.stat().st_mode & 0o777 == 0o600
+    assert list(original.iterdir()) == [published]
+    with tarfile.open(published) as bundle:
+        member = bundle.extractfile(f"workspace/{WORKSPACE_CONFIG_FILENAME}")
+        assert member is not None
+        assert json.load(member) == {"event_name": "Updated event"}
+
+
 @pytest.mark.parametrize("name", [WORKSPACE_CONFIG_FILENAME, ".env.local", "README.md", "ctf_cache.db"])
 def test_export_does_not_overwrite_workspace_data(tmp_path: Path, name: str) -> None:
     output = tmp_path / name
