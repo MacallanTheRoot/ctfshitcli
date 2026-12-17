@@ -814,6 +814,8 @@ def test_import_rolls_back_if_interrupted_right_after_link(
     [
         (WORKSPACE_CONFIG_FILENAME, "config", {"ctf_name": "Synthetic", "poll_interval": 15}),
         (WORKSPACE_CONFIG_FILENAME, "config", {"ctf_name": "Synthetic", "discord_include_flag": True}),
+        (WORKSPACE_CONFIG_FILENAME, "config", {"ctf_url": 123}),
+        (WORKSPACE_CONFIG_FILENAME, "config", {"ctf_url": "not-an-event-url"}),
         (f"Web/test/{CHALLENGE_META_FILENAME}", "challenge_meta", {"id": 1, "secret": "fixture"}),
     ],
 )
@@ -832,7 +834,8 @@ def test_import_rejects_metadata_outside_the_portable_format(
     dest = tmp_path / "restored"
     for dry_run in (True, False):
         result = import_workspace_bundle(bundle, dest, dry_run=dry_run)
-        assert any("outside the portable format" in error for error in result.errors)
+        expected = "CTF URL" if "ctf_url" in payload else "outside the portable format"
+        assert any(expected in error for error in result.errors)
         assert not dest.exists()
 
 
@@ -1043,3 +1046,83 @@ def test_import_verifies_publication_and_rolls_back_in_the_original_directory(
     assert not (archived / "notes.md").exists()
     assert not (parent / "notes.md").exists()
     assert not (dest / WORKSPACE_CONFIG_FILENAME).exists()
+
+
+def test_export_stops_at_nested_workspace_boundaries(tmp_path: Path) -> None:
+    parent = tmp_path / "workspace"
+    parent.mkdir()
+    (parent / WORKSPACE_CONFIG_FILENAME).write_text('{"ctf_name": "Parent"}', encoding="utf-8")
+    outer = parent / "Web" / "outer"
+    outer.mkdir(parents=True)
+    (outer / "notes.md").write_text("Shared fixture", encoding="utf-8")
+    nested = parent / "other-event"
+    inner = nested / "Web" / "inner"
+    inner.mkdir(parents=True)
+    (nested / WORKSPACE_CONFIG_FILENAME).write_text('{"ctf_name": "Another event"}', encoding="utf-8")
+    (inner / CHALLENGE_META_FILENAME).write_text('{"id": 2, "name": "Private challenge"}', encoding="utf-8")
+    (inner / "notes.md").write_text("Private fixture", encoding="utf-8")
+
+    bundle = tmp_path / "bundle.tar.gz"
+    for dry_run in (True, False):
+        result = export_workspace_bundle(parent, bundle, dry_run=dry_run)
+        assert not result.errors
+        assert {entry.arcname for entry in result.files_included} == {
+            f"workspace/{WORKSPACE_CONFIG_FILENAME}", "workspace/Web/outer/notes.md"
+        }
+    with tarfile.open(bundle, "r:gz") as archive:
+        assert not any("other-event" in name for name in archive.getnames())
+
+
+def test_import_recovers_a_legacy_redacted_event_url(tmp_path: Path) -> None:
+    path = f"workspace/{WORKSPACE_CONFIG_FILENAME}"
+    body = b'{"ctf_url":"https://[REDACTED]@example.org","event_name":"Legacy"}'
+    manifest = {
+        "format_version": PORTABILITY_FORMAT_VERSION,
+        "files": [{"arcname": path, "size_bytes": len(body), "sha256": hashlib.sha256(body).hexdigest(),
+                   "kind": "config"}],
+    }
+    bundle = tmp_path / "bundle.tar.gz"
+    _build_tar(bundle, {"manifest.json": json.dumps(manifest).encode("utf-8"), path: body})
+
+    dest = tmp_path / "restored"
+    assert not import_workspace_bundle(bundle, dest, dry_run=True).errors
+    if _IMPORT_SUPPORTS_DIR_FD:
+        result = import_workspace_bundle(bundle, dest)
+        assert not result.errors
+        config = json.loads((dest / WORKSPACE_CONFIG_FILENAME).read_text(encoding="utf-8"))
+        assert config["ctf_url"] == "https://example.org"
+
+
+@requires_live_import
+def test_import_aborts_before_publication_when_descriptor_budget_is_too_low(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    for index in range(40):
+        category = ws / f"category-{index}"
+        category.mkdir(parents=True)
+        (category / "notes.md").write_text("fixture", encoding="utf-8")
+    bundle = tmp_path / "bundle.tar.gz"
+    assert not export_workspace_bundle(ws, bundle).errors
+
+    script = """
+import resource
+import sys
+from pathlib import Path
+from ctfshitcli.services import portability
+resource.setrlimit(resource.RLIMIT_NOFILE, (24, 24))
+def unexpected_publish(*args, **kwargs):
+    raise AssertionError("Descriptor preflight did not prevent publication")
+portability._publish_file_no_replace = unexpected_publish
+result = portability.import_workspace_bundle(Path(sys.argv[1]), Path(sys.argv[2]))
+assert any("Insufficient file descriptors" in error for error in result.errors), result
+assert result.files_written == 0
+assert not Path(sys.argv[2]).exists()
+"""
+    subprocess_env = dict(os.environ, PYTHONPATH=os.fspath(Path(__file__).resolve().parents[2] / "src"))
+    proc = subprocess.run(
+        [sys.executable, "-c", script, str(bundle), str(tmp_path / "dest")],
+        env=subprocess_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr

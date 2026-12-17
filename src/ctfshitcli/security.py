@@ -81,9 +81,10 @@ _DISCORD_WEBHOOK_PATH_RE = re.compile(r"^/api(?:/v\d+)?/webhooks/\d+/.+")
 _DISCORD_WEBHOOK_URL_RE = re.compile(
     r"https?://(?:(?:canary|ptb)\.)?discord(?:app)?\.com/api(?:/v\d+)?/webhooks/\d+/[^\s'\"<>()\[\]{}]+"
 )
+# Authorization values end at a line break or a structured log-field delimiter.
 _AUTH_HEADER_RE = re.compile(
-    r"(?i)(['\"]?authorization['\"]?\s*[:=]\s*['\"]?(?:token|bearer|basic)\s+)"
-    rf"(?:{re.escape(REDACTED_PLACEHOLDER)}[^\s'\",;}}\]]*|[^\s'\",;}}\]]+)"
+    r"(?i)(['\"]?authorization['\"]?[^\S\r\n]*[:=][^\S\r\n]*['\"]?(?:token|bearer|basic)[^\S\r\n]+)"
+    rf"(?:{re.escape(REDACTED_PLACEHOLDER)}[^\r\n'\",;}}\]]*|[^\r\n'\",;}}\]]+)"
 )
 _AUTH_SCHEME_TOKEN_RE = re.compile(
     r"(?i)\b(token|bearer)\s+((?:ctfd_|aiza)[^\s'\",;}\]]+)"

@@ -17,10 +17,12 @@ from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Dict, Iterator, List, Optional, Set, Tuple, cast
+from urllib.parse import urlsplit, urlunsplit
 
 from dotenv import dotenv_values
 
 from ctfshitcli import __version__
+from ctfshitcli.config_validators import validate_ctf_url_value
 from ctfshitcli.models import (
     BundleFileEntry,
     PortabilityLimits,
@@ -28,6 +30,7 @@ from ctfshitcli.models import (
     WorkspaceImportResult,
 )
 from ctfshitcli.security import (
+    REDACTED_PLACEHOLDER,
     ensure_contained_path,
     read_safe_json_file,
     redact_text,
@@ -210,6 +213,22 @@ class _BoundedArchiveReader:
         return data
 
 
+def _without_legacy_url_placeholder(value: str) -> str:
+    scheme, delimiter, authority = value.partition("://")
+    placeholder = f"{REDACTED_PLACEHOLDER}@"
+    if delimiter and authority.startswith(placeholder):
+        return f"{scheme}{delimiter}{authority[len(placeholder):]}"
+    return value
+
+
+def _portable_ctf_url(value: Any) -> str:
+    """Validate an event URL and remove credentials from the portable copy."""
+    validate_ctf_url_value(value)
+    parsed = urlsplit(value.strip())
+    host = parsed.netloc.rsplit("@", 1)[-1]
+    return sanitize_url(urlunsplit((parsed.scheme, host, parsed.path, parsed.query, parsed.fragment)))
+
+
 def _sanitize_config_payload(raw: Any) -> bytes:
     if not isinstance(raw, dict):
         raise ValueError(f"Invalid {WORKSPACE_CONFIG_FILENAME}: expected JSON object.")
@@ -218,7 +237,9 @@ def _sanitize_config_payload(raw: Any) -> bytes:
         if key not in raw or raw[key] is None:
             continue
         val = raw[key]
-        if key in ("ctf_url", "event_origin") and isinstance(val, str):
+        if key == "ctf_url":
+            cleaned[key] = _portable_ctf_url(val)
+        elif key == "event_origin" and isinstance(val, str):
             cleaned[key] = sanitize_url(val)
         elif isinstance(val, str):
             cleaned[key] = strip_control_chars(redact_text(val))
@@ -381,6 +402,11 @@ def export_workspace_bundle(
 
     for cur_root, dirs, files in os.walk(root, topdown=True, followlinks=False):
         cur_path = Path(cur_root)
+        is_root = cur_path == root
+        if not is_root and os.path.lexists(cur_path / WORKSPACE_CONFIG_FILENAME):
+            dirs.clear()
+            skipped_entries += 1
+            continue
         kept_dirs: List[str] = []
         for d in sorted(dirs):
             d_path = cur_path / d
@@ -390,7 +416,6 @@ def export_workspace_bundle(
             kept_dirs.append(d)
         dirs[:] = kept_dirs
 
-        is_root = cur_path == root
         for fname in sorted(files):
             fpath = cur_path / fname
             if is_root and fname == WORKSPACE_CONFIG_FILENAME:
@@ -947,9 +972,19 @@ def import_workspace_bundle(
         if kind in ("config", "challenge_meta"):
             try:
                 metadata = json.loads(actual.decode("utf-8"))
+                restored_legacy_url = False
+                if kind == "config" and isinstance(metadata, dict):
+                    ctf_url = metadata.get("ctf_url")
+                    if isinstance(ctf_url, str):
+                        portable_url = _without_legacy_url_placeholder(ctf_url)
+                        restored_legacy_url = portable_url != ctf_url
+                        metadata["ctf_url"] = portable_url
                 sanitize = _sanitize_config_payload if kind == "config" else _sanitize_challenge_meta_payload
-                if metadata != json.loads(sanitize(metadata)):
+                sanitized = sanitize(metadata)
+                if metadata != json.loads(sanitized):
                     raise ValueError("Metadata includes fields or values outside the portable format.")
+                if restored_legacy_url:
+                    member_bytes[arcname] = sanitized
             except (ValueError, RecursionError) as exc:
                 return WorkspaceImportResult(
                     bundle_path=bundle,
@@ -1191,7 +1226,7 @@ def import_workspace_bundle(
                 "bundle_manifest_sha256": _sha256_bytes(member_bytes["manifest.json"]),
                 "files": [
                     {"path": rel_sub, "staged_name": name, "device": identity.st_dev, "inode": identity.st_ino,
-                     "sha256": entry.sha256}
+                     "sha256": _sha256_bytes(member_bytes[entry.arcname])}
                     for (_, rel_sub, name, identity), entry in zip(staged, planned)
                 ],
             }
@@ -1199,15 +1234,29 @@ def import_workspace_bundle(
             os.fsync(staging_fd)
             _sync_import_directory(dest_fd)
 
+        # Reserve the original parents and traversal headroom before publishing any files.
+        try:
+            for target, _, _, _ in staged:
+                parent = target.parent
+                if parent not in rollback_directories:
+                    rollback_directories[parent] = rollback_handles.enter_context(
+                        _open_import_directory(parent, expected_directories, created_dirs)
+                    )
+            if staged:
+                with ExitStack() as reserve:
+                    for _ in range(2):
+                        reserve.callback(os.close, os.dup(staging_fd))
+        except OSError as exc:
+            if exc.errno in (errno.EMFILE, errno.ENFILE):
+                raise OSError("Insufficient file descriptors to publish workspace safely.") from exc
+            raise
+
         # A newly restored config only becomes discoverable after the other files are in place.
         for target, rel_sub, name, identity in sorted(staged, key=lambda item: item[1] == WORKSPACE_CONFIG_FILENAME):
             if rel_sub == WORKSPACE_CONFIG_FILENAME:
                 verify_published_files()
-            with _open_import_directory(target.parent, expected_directories, created_dirs) as parent_fd:
-                if target.parent not in rollback_directories:
-                    saved_parent = os.dup(parent_fd)
-                    rollback_handles.callback(os.close, saved_parent)
-                    rollback_directories[target.parent] = saved_parent
+            with _open_import_directory(target.parent, expected_directories):
+                parent_fd = rollback_directories[target.parent]
                 created_files.append((target, identity))
                 _publish_file_no_replace(
                     Path(name), target, src_dir_fd=staging_fd, dst_dir_fd=parent_fd
@@ -1236,6 +1285,7 @@ def import_workspace_bundle(
                 pass
             except OSError:
                 leftover_files.append(path)
+        rollback_handles.close()
         if staging_allocated:
             try:
                 if leftover_files or staging_identity is None:
