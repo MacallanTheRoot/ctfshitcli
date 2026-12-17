@@ -223,6 +223,8 @@ def _without_legacy_url_placeholder(value: str) -> str:
 
 def _portable_ctf_url(value: Any) -> str:
     """Validate an event URL and remove credentials from the portable copy."""
+    if not isinstance(value, str):
+        raise ValueError("CTF URL must be a string")
     validate_ctf_url_value(value)
     parsed = urlsplit(value.strip())
     host = parsed.netloc.rsplit("@", 1)[-1]
