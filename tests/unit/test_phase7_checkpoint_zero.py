@@ -419,3 +419,34 @@ def test_readonly_legacy_persist_database_accepts_cold_journal(tmp_path: Path) -
     with OfflineCache(tmp_path, read_only=True) as cache:
         assert cache.get_challenges()[0]["value"] == 200
     assert _snapshot_tree(tmp_path) == before
+
+
+def test_legacy_to_wal_transition_never_opens_source_for_sqlite_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    origin = "https://ctf.example.com"
+    with OfflineCache(tmp_path) as writer:
+        writer.replace_snapshot(
+            [{"id": 1, "name": "Old", "category": "Web", "value": 100}], event_origin=origin
+        )
+    db = get_cache_path(tmp_path)
+    conn = sqlite3.connect(db, isolation_level=None)
+    try:
+        assert conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
+    finally:
+        conn.close()
+
+    copy_file = OfflineCache._copy_snapshot_file
+
+    def switch_to_wal(cache: OfflineCache, source: Path, target: Path, expected: tuple[int, int, int, int, int]) -> bytes:
+        header = copy_file(cache, source, target, expected)
+        with OfflineCache(tmp_path):
+            pass
+        return header
+
+    with monkeypatch.context() as patch:
+        patch.setattr(OfflineCache, "_copy_snapshot_file", switch_to_wal)
+        assert inspect_cache(tmp_path).status == "locked"
+
+    assert inspect_cache(tmp_path).status == "ok"
+    assert sorted(path.name for path in tmp_path.glob(f"{db.name}*")) == [db.name]

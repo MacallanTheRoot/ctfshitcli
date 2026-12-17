@@ -317,7 +317,7 @@ def test_tui_search_invalid_attempts_enforces_limit(tmp_path: Path, bad_query: s
         ws,
         initial_tab="challenges",
         console=con,
-        limits=TUILimits(max_invalid_attempts=2),
+        limits=TUILimits(max_invalid_attempts=2, max_input_chars=200),
         input_fn=lambda _p: next(inputs),
         is_tty=True,
     )

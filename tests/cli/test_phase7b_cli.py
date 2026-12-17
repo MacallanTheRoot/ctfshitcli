@@ -6,6 +6,7 @@ import inspect
 import json
 import os
 from pathlib import Path
+from typing import Any
 
 from click.testing import CliRunner
 
@@ -181,7 +182,7 @@ def test_cli_stats_human_report_output_dayi_and_portability_human_flows(tmp_path
 def test_cli_stats_report_env_validation_protected_targets_and_csv_warnings(tmp_path: Path, monkeypatch) -> None:
     ws = _make_workspace(tmp_path)
     monkeypatch.chdir(ws)
-    runner_options = {"mix_stderr": False} if "mix_stderr" in inspect.signature(CliRunner).parameters else {}
+    runner_options: dict[str, Any] = {"mix_stderr": False} if "mix_stderr" in inspect.signature(CliRunner).parameters else {}
     runner = CliRunner(**runner_options)
 
     # M3: missing --env must fail with exit 1 on both stats and report

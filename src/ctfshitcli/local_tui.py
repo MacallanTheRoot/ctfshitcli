@@ -702,14 +702,13 @@ def run_local_tui(
                     cleaned_q = _validate_tui_input(raw_q, active_limits.max_input_chars)
                     try:
                         if cleaned_q is None:
-                            with language_context(state.lang):
-                                raise ValueError(t("tui.challenges.input_rejected"))
+                            raise ValueError("Rejected terminal input")
                         state.search_query = validate_offline_search_query(cleaned_q) if cleaned_q else None
-                    except ValueError as exc:
+                    except ValueError:
                         invalid_attempts += 1
                         with language_context(state.lang):
                             active_console.print(
-                                f"[{THEME_TOKENS['warning']}]{t('tui.challenges.invalid_search', error=_safe_markup_text(str(exc)))}[/{THEME_TOKENS['warning']}]"
+                                f"[{THEME_TOKENS['warning']}]{t('tui.challenges.invalid_search', error=t('tui.challenges.input_rejected'))}[/{THEME_TOKENS['warning']}]"
                             )
                             if invalid_attempts >= active_limits.max_invalid_attempts:
                                 active_console.print(
