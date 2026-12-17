@@ -356,24 +356,24 @@ def test_readonly_open_wal_db_in_writable_dir_creates_no_sidecars(tmp_path: Path
 
 
 
-@pytest.mark.parametrize("orphan", [None, "-wal", "-shm"])
+@pytest.mark.parametrize("sidecars", [(), ("-wal",), ("-shm",), ("-wal", "-shm")])
 def test_readonly_wal_does_not_fall_back_to_source_sidecar_creation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, orphan: str | None
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sidecars: tuple[str, ...]
 ) -> None:
     from ctfshitcli import offline_cache
 
     with OfflineCache(tmp_path):
         pass
     db = get_cache_path(tmp_path)
-    if orphan:
-        Path(f"{db}{orphan}").touch()
+    for suffix in sidecars:
+        Path(f"{db}{suffix}").touch()
 
     def no_temp(*args: object, **kwargs: object) -> None:
         raise OSError("Temporary storage unavailable")
 
     monkeypatch.setattr(offline_cache.tempfile, "TemporaryDirectory", no_temp)
     before = _snapshot_tree(tmp_path)
-    assert inspect_cache(tmp_path).status == ("locked" if orphan else "unsafe_path")
+    assert inspect_cache(tmp_path).status == ("locked" if sidecars else "unsafe_path")
     assert _snapshot_tree(tmp_path) == before
 
 
@@ -396,3 +396,26 @@ def test_readonly_filtered_rows_and_metadata_survive_snapshot_refresh(tmp_path: 
             assert rows[0]["name"] == "Old"
             assert meta.row_count == 1
         assert reader.get_challenges("Web")[0]["name"] == "New"
+
+
+def test_readonly_legacy_persist_database_accepts_cold_journal(tmp_path: Path) -> None:
+    origin = "https://ctf.example.com"
+    with OfflineCache(tmp_path) as cache:
+        cache.replace_snapshot(
+            [{"id": 1, "name": "Fixture", "category": "Web", "value": 100}], event_origin=origin
+        )
+
+    db = get_cache_path(tmp_path)
+    conn = sqlite3.connect(db, isolation_level=None)
+    try:
+        assert conn.execute("PRAGMA journal_mode=PERSIST").fetchone()[0] == "persist"
+        conn.execute("UPDATE challenges SET value = 200 WHERE id = 1")
+    finally:
+        conn.close()
+
+    journal = Path(f"{db}-journal")
+    assert journal.is_file() and journal.stat().st_size > 0
+    before = _snapshot_tree(tmp_path)
+    with OfflineCache(tmp_path, read_only=True) as cache:
+        assert cache.get_challenges()[0]["value"] == 200
+    assert _snapshot_tree(tmp_path) == before

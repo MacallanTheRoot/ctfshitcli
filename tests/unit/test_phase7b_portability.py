@@ -639,3 +639,17 @@ def test_import_refuses_existing_dangling_leaf(tmp_path: Path) -> None:
     result = import_workspace_bundle(bundle, dest, dry_run=True)
     assert result.conflicts == (WORKSPACE_CONFIG_FILENAME,)
     assert leaf.is_symlink() and not absent.exists()
+
+
+def test_import_preview_rejects_existing_non_directory(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    bundle = tmp_path / "archive.tar.gz"
+    assert not export_workspace_bundle(ws, bundle).errors
+    dest = tmp_path / "ordinary-file"
+    dest.write_bytes(b"preserve this fixture")
+
+    for dry_run in (True, False):
+        result = import_workspace_bundle(bundle, dest, dry_run=dry_run)
+        assert "not a directory" in result.errors[0]
+        assert dest.read_bytes() == b"preserve this fixture"

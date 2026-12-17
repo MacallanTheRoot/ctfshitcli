@@ -935,6 +935,16 @@ def import_workspace_bundle(
             errors=(f"Import aborted: {len(conflicts)} destination conflict(s) exist (no files overwritten).",),
         )
 
+    if dest.exists() and not dest.is_dir():
+        return WorkspaceImportResult(
+            bundle_path=bundle,
+            destination_root=dest,
+            format_version=PORTABILITY_FORMAT_VERSION,
+            dry_run=dry_run,
+            files_planned=tuple(planned),
+            errors=(f"Import destination is not a directory: {dest}",),
+        )
+
     if dry_run:
         return WorkspaceImportResult(
             bundle_path=bundle,
@@ -945,7 +955,7 @@ def import_workspace_bundle(
             files_written=0,
         )
 
-    if dest.exists() and (not dest.is_dir() or not os.access(dest, os.W_OK | os.X_OK)):
+    if dest.exists() and not os.access(dest, os.W_OK | os.X_OK):
         return WorkspaceImportResult(
             bundle_path=bundle,
             destination_root=dest,

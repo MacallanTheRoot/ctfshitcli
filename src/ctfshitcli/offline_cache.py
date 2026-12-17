@@ -387,7 +387,13 @@ class OfflineCache:
                 conn.row_factory = sqlite3.Row
                 conn.execute(f"PRAGMA busy_timeout = {self.limits.busy_timeout_ms};")
                 conn.execute("PRAGMA query_only = ON;")
-                self._validate_existing_schema(conn)
+                try:
+                    self._validate_existing_schema(conn)
+                except sqlite3.OperationalError as exc:
+                    journal = Path(f"{self.db_path}-journal")
+                    if "readonly" in str(exc).lower() and os.path.lexists(journal):
+                        raise CacheLockedError("Offline cache requires rollback journal recovery.") from exc
+                    raise
             else:
                 if not existed_before:
                     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
@@ -475,9 +481,6 @@ class OfflineCache:
     def _try_open_wal_snapshot_ro(self) -> Optional[sqlite3.Connection]:
         """Use a private, bounded snapshot for a checkpointed WAL database."""
         _, wal, shm, journal = _sidecar_paths(self.db_path)
-        if os.path.lexists(journal) and os.lstat(journal).st_size:
-            raise CacheLockedError("Offline cache has a rollback journal and may require recovery.")
-
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         fd = os.open(self.db_path, flags)
         temp_dir: Optional[Any] = None
@@ -491,11 +494,12 @@ class OfflineCache:
             if len(header) < 20 or header[18:20] != b"\x02\x02":
                 return None
 
-            has_wal, has_shm = os.path.lexists(wal), os.path.lexists(shm)
-            if has_wal and has_shm:
-                return None
-            if has_wal or has_shm:
-                raise CacheLockedError("Offline cache has uncheckpointed WAL data or incomplete WAL sidecars.")
+            if os.path.lexists(journal):
+                raise CacheLockedError("Offline cache has a rollback journal and may require recovery.")
+            if os.path.lexists(wal) or os.path.lexists(shm):
+                raise CacheLockedError(
+                    "Offline cache has active or uncheckpointed WAL sidecars; retry after the writer closes."
+                )
 
             os.lseek(fd, 0, os.SEEK_SET)
             temp_dir = tempfile.TemporaryDirectory(prefix="ctf_cache_ro_")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 from pathlib import Path
@@ -180,7 +181,8 @@ def test_cli_stats_human_report_output_dayi_and_portability_human_flows(tmp_path
 def test_cli_stats_report_env_validation_protected_targets_and_csv_warnings(tmp_path: Path, monkeypatch) -> None:
     ws = _make_workspace(tmp_path)
     monkeypatch.chdir(ws)
-    runner = CliRunner()
+    runner_options = {"mix_stderr": False} if "mix_stderr" in inspect.signature(CliRunner).parameters else {}
+    runner = CliRunner(**runner_options)
 
     # M3: missing --env must fail with exit 1 on both stats and report
     missing_env = tmp_path / "missing.env"
@@ -230,7 +232,7 @@ def test_cli_stats_report_env_validation_protected_targets_and_csv_warnings(tmp_
     (ws / "Web" / "xss" / "attempts.json").write_text("{corrupt", encoding="utf-8")
     rep_csv = runner.invoke(cli, ["report", "--format", "csv"])
     assert rep_csv.exit_code == 0
-    assert "Warning:" in rep_csv.output
+    assert "Warning:" in rep_csv.stderr
     rep_csv_tr = runner.invoke(cli, ["--lang", "tr", "report", "--format", "csv"])
     assert rep_csv_tr.stdout == rep_csv.stdout
     assert "Uyarı:" in rep_csv_tr.stderr
