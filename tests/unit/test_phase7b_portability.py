@@ -248,3 +248,113 @@ def test_import_rejects_symlink_traversal_and_undeclared_members(tmp_path: Path)
         },
     )
     assert any("undeclared" in e for e in import_workspace_bundle(extra_tar, tmp_path / "s3").errors)
+
+
+def test_bounded_documentation_reads_and_memory_safety(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tracemalloc
+
+    from ctfshitcli.services.portability import _read_bounded_regular_file
+
+    ws = tmp_path / "ws_docs"
+    cdir = ws / "Misc" / "doc_cases"
+    cdir.mkdir(parents=True)
+    (ws / WORKSPACE_CONFIG_FILENAME).write_text('{"event_name": "Docs"}', encoding="utf-8")
+
+    # Empty, exact-at-limit, one-byte-above-limit, invalid UTF-8, and 8 MiB oversized
+    (cdir / "notes.md").write_bytes(b"")
+    (cdir / "writeup.md").write_bytes(b"A" * 1024)
+    (cdir / "solution.md").write_bytes(b"B" * 1025)
+    (cdir / "README.md").write_bytes(b"\xff\xfe\xfd")
+
+    limits = PortabilityLimits(max_file_bytes=1024, max_total_bytes=4096)
+    dry = export_workspace_bundle(ws, tmp_path / "out.tar.gz", dry_run=True, limits=limits)
+    assert not dry.errors
+    assert not (tmp_path / "out.tar.gz").exists()
+    included_names = {e.arcname for e in dry.files_included}
+    assert "workspace/Misc/doc_cases/notes.md" in included_names
+    assert "workspace/Misc/doc_cases/writeup.md" in included_names
+    assert "workspace/Misc/doc_cases/solution.md" not in included_names
+    assert "workspace/Misc/doc_cases/README.md" not in included_names
+    assert any("oversized documentation" in w for w in dry.warnings)
+    assert any("non-UTF-8" in w for w in dry.warnings)
+
+    # Large 8 MiB doc rejected without full allocation
+    big_ws = tmp_path / "ws_big"
+    big_cdir = big_ws / "Web" / "big"
+    big_cdir.mkdir(parents=True)
+    big_doc = big_cdir / "README.md"
+    big_doc.write_bytes(b"X" * (8 * 1024 * 1024))
+
+    tracemalloc.start()
+    try:
+        big_res = export_workspace_bundle(
+            big_ws,
+            tmp_path / "big.tar.gz",
+            dry_run=True,
+            limits=PortabilityLimits(max_file_bytes=65536),
+        )
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert not big_res.errors
+    assert big_res.files_included == ()
+    assert peak_bytes < 1024 * 1024
+
+    # File growing during read (initial fstat <= max_bytes, stream yields > max_bytes)
+    grow_file = tmp_path / "grow.md"
+    grow_file.write_bytes(b"small")
+
+    class _GrowingHandle:
+        def __init__(self) -> None:
+            self._calls = 0
+
+        def __enter__(self) -> "_GrowingHandle":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def read(self, n: int) -> bytes:
+            self._calls += 1
+            if self._calls == 1:
+                return b"A" * 64
+            return b"B" * 64
+
+    real_fdopen = os.fdopen
+    monkeypatch.setattr(os, "fdopen", lambda fd, mode="r": (os.close(fd), _GrowingHandle())[1])
+    data_grow, exceeded_grow = _read_bounded_regular_file(grow_file, max_bytes=100)
+    monkeypatch.setattr(os, "fdopen", real_fdopen)
+    assert exceeded_grow is True
+    assert data_grow == b""
+
+    # Interrupted OSError mid-stream -> skipped with warning
+    class _BrokenHandle:
+        def __enter__(self) -> "_BrokenHandle":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def read(self, n: int) -> bytes:
+            raise OSError("Simulated read interruption")
+
+    monkeypatch.setattr(os, "fdopen", lambda fd, mode="r": (os.close(fd), _BrokenHandle())[1])
+    with pytest.raises(OSError, match="Simulated read interruption"):
+        _read_bounded_regular_file(grow_file, max_bytes=100)
+    monkeypatch.setattr(os, "fdopen", real_fdopen)
+
+    # Aggregate max_total_bytes limit
+    agg_ws = tmp_path / "ws_agg"
+    agg_cdir = agg_ws / "Pwn" / "agg"
+    agg_cdir.mkdir(parents=True)
+    (agg_cdir / "README.md").write_bytes(b"A" * 600)
+    (agg_cdir / "notes.md").write_bytes(b"B" * 600)
+    agg_res = export_workspace_bundle(
+        agg_ws,
+        tmp_path / "agg.tar.gz",
+        dry_run=True,
+        limits=PortabilityLimits(max_file_bytes=1024, max_total_bytes=800),
+    )
+    assert any("total bundle byte limit" in e for e in agg_res.errors)

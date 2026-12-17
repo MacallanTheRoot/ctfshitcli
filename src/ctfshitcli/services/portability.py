@@ -6,6 +6,7 @@ the CLI startup import-isolation contract.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import io
 import json
@@ -72,6 +73,56 @@ def _is_safe_regular_file(path: Path) -> bool:
     if st.st_nlink > 1:
         return False
     return True
+
+
+def _read_bounded_regular_file(path: Path, *, max_bytes: int) -> Tuple[bytes, bool]:
+    """Read a regular non-symlink/non-hardlink file up to ``max_bytes`` without full allocation.
+
+    Returns ``(data, exceeded_limit)``. Raises ``ValueError`` for symlinks,
+    hardlinks, or non-regular files, and ``OSError`` on I/O errors.
+    """
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_nonblock = getattr(os, "O_NONBLOCK", 0)
+    if o_nofollow:
+        try:
+            fd = os.open(path, os.O_RDONLY | o_nofollow | o_nonblock)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ValueError(f"Refusing symlink target: {path}") from exc
+            if exc.errno in (errno.EISDIR, errno.ENXIO):
+                raise ValueError(f"Refusing non-regular file: {path}") from exc
+            raise
+    else:
+        if not _is_safe_regular_file(path):
+            raise ValueError(f"Refusing unsafe file: {path}")
+        fd = os.open(path, os.O_RDONLY)
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing non-regular file: {path}")
+        if st.st_nlink > 1:
+            raise ValueError(f"Refusing hardlinked file: {path}")
+        if st.st_size > max_bytes:
+            return b"", True
+    except BaseException:
+        os.close(fd)
+        raise
+
+    chunks: List[bytes] = []
+    total_read = 0
+    budget = max_bytes + 1
+    with os.fdopen(fd, "rb") as handle:
+        while total_read < budget:
+            to_read = min(65536, budget - total_read)
+            chunk = handle.read(to_read)
+            if not chunk:
+                break
+            total_read += len(chunk)
+            if total_read > max_bytes:
+                return b"", True
+            chunks.append(chunk)
+    return b"".join(chunks), False
 
 
 def _sanitize_config_payload(raw: Any) -> bytes:
@@ -278,13 +329,15 @@ def export_workspace_bundle(
                     )
             elif not is_root and fname.lower() in _ALLOWED_DOC_FILENAMES:
                 try:
-                    raw_bytes = fpath.read_bytes()
-                    if len(raw_bytes) > active_limits.max_file_bytes:
+                    raw_bytes, exceeded = _read_bounded_regular_file(
+                        fpath, max_bytes=active_limits.max_file_bytes
+                    )
+                    if exceeded:
                         warnings.append(f"Skipped oversized documentation file: {rel_posix}")
                         skipped_entries += 1
                         continue
                     text = raw_bytes.decode("utf-8")
-                except (OSError, UnicodeDecodeError):
+                except (OSError, ValueError, UnicodeDecodeError):
                     warnings.append(f"Skipped unreadable or non-UTF-8 documentation file: {rel_posix}")
                     skipped_entries += 1
                     continue
