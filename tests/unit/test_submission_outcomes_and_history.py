@@ -291,3 +291,21 @@ def test_unrecognized_status_and_sensitive_value_redaction() -> None:
     assert echoed_flag not in norm_incorrect.message
     assert echoed_token not in norm_incorrect.message
     assert "[REDACTED]" in norm_incorrect.message
+
+
+@pytest.mark.parametrize("invalid_history", ['{"status": "invalid"}', "{malformed"])
+def test_history_diagnostics_strip_control_characters(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, invalid_history: str
+) -> None:
+    if os.name != "posix":
+        pytest.skip("POSIX filename fixture")
+    challenge = tmp_path / "history\ttest"
+    challenge.mkdir()
+    (challenge / submission_history.ATTEMPTS_FILENAME).write_text(invalid_history, encoding="utf-8")
+
+    result = submission_history.load_attempts_result(challenge)
+
+    assert result.status == "error" and result.error
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("historytest" in message for message in messages)
+    assert all("\t" not in message for message in messages)

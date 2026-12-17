@@ -1,4 +1,4 @@
-"""Positive-inclusion local workspace export and validated atomic import (``T7.6``).
+"""Positive-inclusion local workspace export and validated staged import (``T7.6``).
 
 Note: ``tarfile`` is imported lazily inside export/import functions to preserve
 the CLI startup import-isolation contract.
@@ -11,12 +11,12 @@ import hashlib
 import io
 import json
 import os
-import shutil
 import stat
 import tempfile
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, BinaryIO, Callable, Dict, List, Optional, Set, Tuple, cast
+from typing import Any, BinaryIO, Callable, Dict, Iterator, List, Optional, Set, Tuple, cast
 
 from dotenv import dotenv_values
 
@@ -33,6 +33,7 @@ from ctfshitcli.security import (
     redact_text,
     sanitize_url,
     strip_control_chars,
+    supports_dir_fd,
 )
 from ctfshitcli.workspace_manager import CHALLENGE_META_FILENAME, WORKSPACE_CONFIG_FILENAME
 
@@ -44,6 +45,12 @@ __all__ = [
 ]
 
 PORTABILITY_FORMAT_VERSION = "1.0"
+_IMPORT_SUPPORTS_DIR_FD = (
+    supports_dir_fd()
+    and os.link in os.supports_dir_fd
+    and os.rmdir in os.supports_dir_fd
+    and os.listdir in os.supports_fd
+)
 DOCUMENT_REDACTION_WARNING = (
     "Included documentation files were redacted for known patterns and workspace secrets only; "
     "inspect included Markdown files before sharing."
@@ -170,9 +177,20 @@ def _collect_env_secrets(env_file: Path, *, max_bytes: int) -> Set[str]:
     return {value.strip() for value in values.values() if value and len(value.strip()) >= 4}
 
 
-def _publish_file_no_replace(src: Path, dst: Path) -> None:
+def _publish_file_no_replace(
+    src: Path,
+    dst: Path,
+    *,
+    src_dir_fd: Optional[int] = None,
+    dst_dir_fd: Optional[int] = None,
+) -> None:
     """Make the complete staged file visible only if the destination is absent."""
-    os.link(src, dst)
+    if src_dir_fd is None and dst_dir_fd is None:
+        os.link(src, dst)
+    else:
+        os.link(
+            src.name, dst.name, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd, follow_symlinks=False
+        )
 
 
 class _BoundedArchiveReader:
@@ -576,6 +594,60 @@ def export_workspace_bundle(
     )
 
 
+
+@contextmanager
+def _open_import_directory(
+    path: Path,
+    expected: Dict[Path, os.stat_result],
+    created: Optional[Dict[Path, os.stat_result]] = None,
+) -> Iterator[int]:
+    """Walk a resolved absolute path without reopening its members by name."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    current = Path(path.anchor)
+    fd = os.open(current, flags)
+    try:
+        for part in path.parts[1:]:
+            current /= part
+            if created is not None and current not in expected:
+                try:
+                    os.mkdir(part, dir_fd=fd)
+                except FileExistsError:
+                    pass
+                else:
+                    created[current] = os.stat(part, dir_fd=fd, follow_symlinks=False)
+                    expected[current] = created[current]
+            next_fd = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+            actual = os.fstat(fd)
+            if current in expected and not os.path.samestat(expected[current], actual):
+                raise ValueError(f"Import directory changed since planning: {current}")
+            expected[current] = actual
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _write_import_file(directory: int, name: str, data: bytes, *, mode: int = 0o600) -> os.stat_result:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    with os.fdopen(os.open(name, flags, mode, dir_fd=directory), "wb") as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+        return os.fstat(handle.fileno())
+
+
+def _remove_import_staging_directory(destination_fd: int, staging_fd: int, name: str) -> None:
+    if not os.path.samestat(
+        os.stat(name, dir_fd=destination_fd, follow_symlinks=False), os.fstat(staging_fd)
+    ):
+        raise ValueError("Import staging directory changed during cleanup.")
+    for item in os.listdir(staging_fd):
+        os.unlink(item, dir_fd=staging_fd)
+    os.rmdir(name, dir_fd=destination_fd)
+    os.fsync(destination_fd)
+
+
 def import_workspace_bundle(
     bundle_path: Path,
     destination_root: Path,
@@ -583,7 +655,7 @@ def import_workspace_bundle(
     dry_run: bool = False,
     limits: Optional[PortabilityLimits] = None,
 ) -> WorkspaceImportResult:
-    """Validate and atomically import a versioned workspace bundle without overwriting."""
+    """Validate and publish a versioned workspace bundle file by file without overwriting."""
     active_limits = limits or PortabilityLimits()
     bundle = Path(bundle_path)
     dest = Path(destination_root)
@@ -862,6 +934,20 @@ def import_workspace_bundle(
                 dry_run=dry_run,
                 errors=(f"Manifest entry is outside the workspace bundle allowlist: {arcname}",),
             )
+        if kind in ("config", "challenge_meta"):
+            try:
+                metadata = json.loads(actual.decode("utf-8"))
+                sanitize = _sanitize_config_payload if kind == "config" else _sanitize_challenge_meta_payload
+                if metadata != json.loads(sanitize(metadata)):
+                    raise ValueError("Metadata includes fields or values outside the portable format.")
+            except (ValueError, RecursionError) as exc:
+                return WorkspaceImportResult(
+                    bundle_path=bundle,
+                    destination_root=dest,
+                    format_version=PORTABILITY_FORMAT_VERSION,
+                    dry_run=dry_run,
+                    errors=(f"Invalid portable metadata for {arcname}: {exc}",),
+                )
         planned.append(
             BundleFileEntry(
                 arcname=arcname,
@@ -903,6 +989,27 @@ def import_workspace_bundle(
             errors=(f"Could not resolve import destination {dest}: {exc}",),
         )
 
+    staging_name = f".ctf_import_tmp_{_sha256_bytes(member_bytes['manifest.json'])[:24]}"
+    staging_dir = dest / staging_name
+    if os.path.lexists(staging_dir):
+        return WorkspaceImportResult(
+            bundle_path=bundle,
+            destination_root=dest,
+            format_version=PORTABILITY_FORMAT_VERSION,
+            dry_run=dry_run,
+            files_planned=tuple(planned),
+            errors=(f"An import for this bundle is active or left staging data at {staging_dir}.",),
+        )
+
+    expected_directories: Dict[Path, os.stat_result] = {}
+    for parent in (*reversed(dest.parents), dest):
+        try:
+            expected_directories[parent] = parent.lstat()
+        except FileNotFoundError:
+            break
+        except OSError:
+            break
+
     conflicts: List[str] = []
     seen_target_keys: Set[str] = set()
     target_pairs: List[Tuple[Path, str, bytes]] = []
@@ -912,24 +1019,23 @@ def import_workspace_bundle(
         for seg in Path(rel_sub).parts[:-1]:
             cur_check /= seg
             try:
-                mode = cur_check.lstat().st_mode
+                directory_stat = cur_check.lstat()
+                if stat.S_ISLNK(directory_stat.st_mode):
+                    raise ValueError(f"Refusing symlink directory inside destination: {cur_check}")
+                if not stat.S_ISDIR(directory_stat.st_mode):
+                    raise ValueError(f"Import parent is not a directory: {cur_check}")
+                original = expected_directories.setdefault(cur_check, directory_stat)
+                if not os.path.samestat(original, directory_stat):
+                    raise ValueError(f"Import directory changed while planning: {cur_check}")
             except FileNotFoundError:
                 break
-            except OSError as exc:
-                mode = None
-                problem = f"Could not inspect import parent {cur_check}: {exc}"
-            else:
-                problem = (
-                    f"Refusing symlink directory inside destination: {cur_check}"
-                    if stat.S_ISLNK(mode) else f"Import parent is not a directory: {cur_check}"
-                )
-            if mode is None or not stat.S_ISDIR(mode):
+            except (OSError, ValueError) as exc:
                 return WorkspaceImportResult(
                     bundle_path=bundle,
                     destination_root=dest,
                     format_version=PORTABILITY_FORMAT_VERSION,
                     dry_run=dry_run,
-                    errors=(problem,),
+                    errors=(str(exc),),
                 )
         lexical_target = dest / rel_sub
         if os.path.lexists(lexical_target):
@@ -937,6 +1043,8 @@ def import_workspace_bundle(
             continue
         try:
             target = ensure_contained_path(dest, lexical_target)
+            if target != lexical_target:
+                raise ValueError(f"Import path changed while planning: {lexical_target}")
         except (OSError, RuntimeError, ValueError) as exc:
             return WorkspaceImportResult(
                 bundle_path=bundle,
@@ -1008,66 +1116,107 @@ def import_workspace_bundle(
             errors=(f"Destination directory is not writable: {dest}",),
         )
 
-    staging_dir: Optional[Path] = None
-    created_files: List[Tuple[Path, os.stat_result]] = []
-    created_dirs: List[Tuple[Path, os.stat_result]] = []
-    warnings: List[str] = []
+    if not _IMPORT_SUPPORTS_DIR_FD:
+        return WorkspaceImportResult(
+            bundle_path=bundle,
+            destination_root=dest,
+            format_version=PORTABILITY_FORMAT_VERSION,
+            dry_run=False,
+            files_planned=tuple(planned),
+            errors=("Live import requires descriptor-relative directory and hardlink support.",),
+        )
 
-    def make_directory(path: Path) -> None:
-        if not os.path.lexists(path.parent):
-            make_directory(path.parent)
-        try:
-            path.mkdir()
-        except FileExistsError:
-            if not stat.S_ISDIR(path.lstat().st_mode):
-                raise
-        else:
-            created_dirs.append((path, path.lstat()))
+    created_files: List[Tuple[Path, os.stat_result]] = []
+    created_dirs: Dict[Path, os.stat_result] = {}
+    warnings: List[str] = []
+    staging_fd: Optional[int] = None
+    staging_identity: Optional[os.stat_result] = None
+
+    def clean_staging() -> None:
+        if staging_identity is None:
+            return
+        with _open_import_directory(dest, expected_directories) as dest_fd:
+            if staging_fd is not None:
+                _remove_import_staging_directory(dest_fd, staging_fd, staging_name)
+            elif os.path.samestat(
+                staging_identity, os.stat(staging_name, dir_fd=dest_fd, follow_symlinks=False)
+            ):
+                os.rmdir(staging_name, dir_fd=dest_fd)
+            else:
+                raise ValueError("Import staging directory changed during cleanup.")
 
     try:
-        make_directory(dest)
-        staging_dir = Path(tempfile.mkdtemp(prefix=".ctf_import_tmp_", dir=str(dest)))
-        staged_sources: List[Tuple[Path, Path]] = []
-        for target, rel_sub, payload in target_pairs:
-            staged_file = staging_dir / rel_sub
-            staged_file.parent.mkdir(parents=True, exist_ok=True)
-            staged_file.write_bytes(payload)
-            if rel_sub == WORKSPACE_CONFIG_FILENAME and os.name == "posix":
-                staged_file.chmod(0o600)
-            staged_sources.append((staged_file, target))
+        with _open_import_directory(dest, expected_directories, created_dirs) as dest_fd:
+            os.mkdir(staging_name, 0o700, dir_fd=dest_fd)
+            staging_identity = os.stat(staging_name, dir_fd=dest_fd, follow_symlinks=False)
+            staging_fd = os.open(staging_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dest_fd)
+            if not os.path.samestat(staging_identity, os.fstat(staging_fd)):
+                os.close(staging_fd)
+                staging_fd = None
+                raise ValueError("Import staging directory changed after allocation.")
+            staged = []
+            for index, (target, rel_sub, payload) in enumerate(target_pairs):
+                name = f"{index}.payload"
+                mode = 0o600 if rel_sub == WORKSPACE_CONFIG_FILENAME else 0o644
+                identity = _write_import_file(staging_fd, name, payload, mode=mode)
+                staged.append((target, rel_sub, name, identity))
 
-        for staged_file, target in staged_sources:
-            parent = dest
-            for segment in target.parent.relative_to(dest).parts:
-                parent /= segment
-                make_directory(parent)
-            created_files.append((target, staged_file.stat()))
-            _publish_file_no_replace(staged_file, target)
-            staged_file.unlink()
+            recovery = {
+                "format_version": PORTABILITY_FORMAT_VERSION,
+                "bundle_manifest_sha256": _sha256_bytes(member_bytes["manifest.json"]),
+                "files": [
+                    {"path": rel_sub, "staged_name": name, "device": identity.st_dev, "inode": identity.st_ino,
+                     "sha256": entry.sha256}
+                    for (_, rel_sub, name, identity), entry in zip(staged, planned)
+                ],
+            }
+            _write_import_file(staging_fd, "recovery.json", json.dumps(recovery).encode("utf-8"))
+            os.fsync(staging_fd)
+            os.fsync(dest_fd)
+
+        # A newly restored config only becomes discoverable after the other files are in place.
+        for target, _, name, identity in sorted(staged, key=lambda item: item[1] == WORKSPACE_CONFIG_FILENAME):
+            with _open_import_directory(target.parent, expected_directories, created_dirs) as parent_fd:
+                created_files.append((target, identity))
+                _publish_file_no_replace(
+                    Path(name), target, src_dir_fd=staging_fd, dst_dir_fd=parent_fd
+                )
+                os.unlink(name, dir_fd=staging_fd)
+                os.fsync(parent_fd)
+
     except BaseException as exc:
         leftover_files: List[Path] = []
         leftover_dirs: List[Path] = []
         for path, original in reversed(created_files):
             try:
-                if os.path.samestat(path.lstat(), original):
-                    path.unlink()
-            except FileNotFoundError:
-                pass
-            except OSError:
+                with _open_import_directory(path.parent, expected_directories) as parent_fd:
+                    try:
+                        actual = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    if os.path.samestat(actual, original):
+                        os.unlink(path.name, dir_fd=parent_fd)
+            except (OSError, ValueError):
                 leftover_files.append(path)
-        if staging_dir is not None:
+        if staging_identity is not None:
             try:
-                shutil.rmtree(staging_dir)
-            except OSError:
+                if leftover_files:
+                    leftover_dirs.append(staging_dir)
+                else:
+                    clean_staging()
+            except (OSError, ValueError):
                 leftover_dirs.append(staging_dir)
-        for path, original in reversed(created_dirs):
+        for path, original in reversed(list(created_dirs.items())):
             try:
-                if os.path.samestat(path.lstat(), original):
-                    path.rmdir()
+                with _open_import_directory(path.parent, expected_directories) as parent_fd:
+                    if os.path.samestat(os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False), original):
+                        os.rmdir(path.name, dir_fd=parent_fd)
             except FileNotFoundError:
                 pass
-            except OSError:
+            except (OSError, ValueError):
                 leftover_dirs.append(path)
+        if staging_fd is not None:
+            os.close(staging_fd)
         if not isinstance(exc, Exception):
             raise
         if leftover_files or leftover_dirs:
@@ -1088,11 +1237,13 @@ def import_workspace_bundle(
             errors=(error,),
         )
 
-    if staging_dir is not None:
-        try:
-            shutil.rmtree(staging_dir)
-        except OSError as exc:
-            warnings.append(f"Import published; could not remove staging directory {staging_dir}: {exc}")
+    try:
+        clean_staging()
+    except (OSError, ValueError) as exc:
+        warnings.append(f"Import published. Could not confirm staging cleanup at {staging_dir}: {exc}")
+    finally:
+        if staging_fd is not None:
+            os.close(staging_fd)
     return WorkspaceImportResult(
         bundle_path=bundle,
         destination_root=dest,
