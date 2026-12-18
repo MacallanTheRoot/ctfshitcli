@@ -32,6 +32,8 @@ _EN: Dict[str, str] = {
     # Config load errors
     "config.not_found_title": "Configuration Not Found",
     "config.invalid_title": "Configuration Invalid",
+    "submit.explicit_id_title": "Explicit Challenge ID Required",
+    "submit.explicit_id_event_mismatch": "The workspace event could not be matched to the selected --env. Verify the event and pass --id.",
     # Challenge tables & offline list
     "table.available_challenges": "Available Challenges",
     "table.ctf_challenges": "CTF Challenges",
@@ -350,6 +352,8 @@ _TR: Dict[str, str] = {
     # Config load errors
     "config.not_found_title": "Yapılandırma Bulunamadı",
     "config.invalid_title": "Geçersiz Yapılandırma",
+    "submit.explicit_id_title": "Soru Kimliği Açıkça Belirtilmeli",
+    "submit.explicit_id_event_mismatch": "Çalışma alanı etkinliği seçilen --env ile eşleştirilemedi. Etkinliği doğrulayın ve --id kullanın.",
     # Challenge tables & offline list
     "table.available_challenges": "Mevcut Sorular",
     "table.ctf_challenges": "CTF Soruları",

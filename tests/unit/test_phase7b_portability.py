@@ -1632,3 +1632,30 @@ def test_import_detects_environment_created_in_new_challenge_parent(
     assert list(restored.iterdir()) == [env_file]
     assert env_file.read_text(encoding="utf-8") == "Synthetic configuration"
     assert not list(restore.glob(".ctf_import_tmp_*"))
+
+
+@requires_live_import
+@pytest.mark.parametrize("include_setting", ["", "DISCORD_INCLUDE_FLAG=\n", "DISCORD_INCLUDE_FLAG=true\n"])
+def test_config_only_import_keeps_discord_opt_out_through_default_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, include_setting: str
+) -> None:
+    from ctfshitcli.config_manager import resolve_config
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / WORKSPACE_CONFIG_FILENAME).write_text('{"discord_include_flag":false}', encoding="utf-8")
+    bundle = tmp_path / "share.tar.gz"
+    assert not export_workspace_bundle(source, bundle).errors
+
+    destination = tmp_path / "destination"
+    destination.mkdir()
+    env_file = destination / ".env"
+    original = f"CTF_URL=https://fixture.example.invalid\nCTF_TOKEN=ctfd_fixture_only\n{include_setting}"
+    env_file.write_text(original, encoding="utf-8")
+    assert not import_workspace_bundle(bundle, destination).errors
+
+    monkeypatch.delenv("DISCORD_INCLUDE_FLAG", raising=False)
+    monkeypatch.chdir(destination)
+    assert resolve_config().discord_include_flag is False
+    assert resolve_config(env_file).discord_include_flag is True
+    assert env_file.read_text(encoding="utf-8") == original

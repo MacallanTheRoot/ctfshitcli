@@ -46,11 +46,14 @@ def cmd_submit(ctx, flag, challenge_id):
     import asyncio
 
     from ctfshitcli.flag_submitter import FlagSubmitter
+    from ctfshitcli.i18n import t
+    from ctfshitcli.security import parse_http_origin
     from ctfshitcli.services.submissions import (
         format_flag,
         resolve_submission_target,
         submit_manual_flag,
     )
+    from ctfshitcli.workspace_manager import load_workspace_config
 
     config = cli_context.load_config(ctx.obj)
 
@@ -62,6 +65,19 @@ def cmd_submit(ctx, flag, challenge_id):
         sys.exit(1)
 
     if target.auto_detected:
+        workspace = find_workspace_root() if (ctx.obj or {}).get("env") else None
+        if workspace is not None:
+            try:
+                settings = load_workspace_config(workspace)
+                event_matches = "ctf_url" not in settings or (
+                    parse_http_origin(settings["ctf_url"], allow_userinfo=True)
+                    == parse_http_origin(config.ctf_url, allow_userinfo=True)
+                )
+            except (OSError, ValueError):
+                event_matches = False
+            if not event_matches:
+                render_error(t("submit.explicit_id_title"), t("submit.explicit_id_event_mismatch"))
+                sys.exit(EXIT_NOT_ACCEPTED)
         console.print(
             f"[dim]Auto-detected [cyan]#{target.challenge_id}[/cyan] "
             f"({_safe_markup_text(target.detected_name or '?')}) from .challenge.json[/dim]"

@@ -488,6 +488,10 @@ def resolve_config(env_path: Optional[Path] = None) -> ConfigManager:
             "Workspace config %s omits 'ctf_url'; falling back to .env.",
             workspace_config,
         )
+        env_mgr = load_from_env(None)
+        if ws_include_flag is False:
+            env_mgr.config.discord_include_flag = False
+        return env_mgr
 
     return load_from_env(None)
 

@@ -208,3 +208,42 @@ def test_ai_dry_run_stops_on_invalid_workspace_config(
     assert res.exit_code == 1
     assert "Configuration Invalid" in out
     assert secret not in out
+
+
+@pytest.mark.parametrize(("event_url", "explicit_id", "expect_client"), [
+    ("https://other-event.example.invalid", False, False),
+    ("https://workspace.example.invalid:443", False, True),
+    ("https://other-event.example.invalid", True, True),
+])
+def test_submit_auto_id_requires_matching_explicit_environment(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    event_url: str,
+    explicit_id: bool,
+    expect_client: bool,
+) -> None:
+    from ctfshitcli import cli_context
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    init_workspace(workspace, "https://workspace.example.invalid", "ctfd_synthetic_token", "Fixture")
+    challenge = add_challenge("web/fixture", challenge_id=12, workspace_root=workspace)["root"]
+    env_file = tmp_path / "event.env"
+    env_file.write_text(f"CTF_URL={event_url}\nCTF_TOKEN=ctfd_fixture_only\n", encoding="utf-8")
+    monkeypatch.chdir(challenge)
+
+    class ClientBoundaryReached(Exception):
+        pass
+
+    def stop_before_client(config: object) -> None:
+        raise ClientBoundaryReached
+
+    monkeypatch.setattr(cli_context, "make_client", stop_before_client)
+    options = ["--id", "12"] if explicit_id else []
+    result = CliRunner().invoke(cli, ["--env", str(env_file), "submit", "fixture", *options])
+    if expect_client:
+        assert isinstance(result.exception, ClientBoundaryReached)
+    else:
+        assert result.exit_code == EXIT_NOT_ACCEPTED
+        assert "Explicit Challenge ID Required" in result.output
+        assert "selected --env" in result.output
