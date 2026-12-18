@@ -461,7 +461,7 @@ def test_portability_ctf_name_doc_secret_redaction_and_truncated_gzip(tmp_path: 
     bundle = tmp_path / "priv.tar.gz"
     exp = export_workspace_bundle(ws, bundle)
     assert not exp.errors
-    assert any("inspect included Markdown files before sharing" in w for w in exp.warnings)
+    assert any("Inspect included metadata and Markdown before sharing" in w for w in exp.warnings)
 
     dest = tmp_path / "dest_rel"
     if _IMPORT_SUPPORTS_DIR_FD:
@@ -826,7 +826,10 @@ def test_export_reports_if_destination_moves_during_publication(
         assert json.load(member) == {"event_name": "Updated event"}
 
 
-@pytest.mark.parametrize("name", [WORKSPACE_CONFIG_FILENAME, ".env.local", "README.md", "ctf_cache.db"])
+@pytest.mark.parametrize("name", [
+    WORKSPACE_CONFIG_FILENAME, ".env.local", "README.md", "ctf_cache.db",
+    "README.md.", ".env .", ".ctf_config.json. ",
+])
 def test_export_does_not_overwrite_workspace_data(tmp_path: Path, name: str) -> None:
     output = tmp_path / name
     original = b'{"event_name":"Synthetic"}\n'
@@ -1241,3 +1244,221 @@ assert not Path(sys.argv[2]).exists()
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_export_redacts_known_secrets_in_all_metadata(tmp_path: Path) -> None:
+    workspace = tmp_path / "source"
+    first = workspace / "Web" / "First"
+    second = workspace / "Web" / "Second"
+    first.mkdir(parents=True)
+    second.mkdir()
+    known_flag = "synthetic-flag-value"
+    env_pass = "synthetic-env-value"
+    opaque = "synthetic-opaque-value"
+    (workspace / ".env").write_text(f"PASSWORD={env_pass}\n", encoding="utf-8")
+    (workspace / WORKSPACE_CONFIG_FILENAME).write_text(
+        json.dumps({"event_name": f"Title {known_flag}"}), encoding="utf-8"
+    )
+    (first / CHALLENGE_META_FILENAME).write_text(
+        json.dumps({"description": f"Borrowed {known_flag}", "tags": [f"Env {env_pass}", 1]}),
+        encoding="utf-8",
+    )
+    (second / CHALLENGE_META_FILENAME).write_text(
+        json.dumps({"flag": known_flag, "description": f"Saved {known_flag}. Authorization: Bearer\n{opaque}"}),
+        encoding="utf-8",
+    )
+    bundle = tmp_path / "share.tar.gz"
+    result = export_workspace_bundle(workspace, bundle)
+    assert not result.errors
+    assert any("Inspect included metadata and Markdown" in warning for warning in result.warnings)
+
+    with tarfile.open(bundle) as archive:
+        for entry in result.files_included:
+            member = archive.extractfile(entry.arcname)
+            assert member is not None
+            data = member.read()
+            assert all(secret.encode() not in data for secret in (known_flag, env_pass, opaque))
+            assert b"[REDACTED]" in data
+    assert not import_workspace_bundle(bundle, tmp_path / "restore", dry_run=True).errors
+
+
+@pytest.mark.parametrize("filename", [WORKSPACE_CONFIG_FILENAME, f"Web/{CHALLENGE_META_FILENAME}"])
+def test_export_checks_metadata_link_count_during_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, filename: str
+) -> None:
+    from ctfshitcli.services import portability
+
+    workspace = tmp_path / "source"
+    metadata = workspace / filename
+    metadata.parent.mkdir(parents=True)
+    metadata.write_text('{"event_name":"Synthetic"}', encoding="utf-8")
+    read_json = portability.read_safe_json_file
+
+    def add_link_before_read(target: Path, **kwargs: Any) -> Any:
+        assert target == metadata
+        os.link(target, tmp_path / "other-link")
+        return read_json(target, **kwargs)
+
+    monkeypatch.setattr(portability, "read_safe_json_file", add_link_before_read)
+    result = export_workspace_bundle(workspace, tmp_path / "share.tar.gz")
+
+    assert any("hardlinked file" in message for message in result.errors + result.warnings)
+    assert result.files_included == ()
+
+
+def test_export_uses_validated_event_origin_and_preserves_privacy_opt_out(tmp_path: Path) -> None:
+    workspace = tmp_path / "source"
+    workspace.mkdir()
+    (workspace / WORKSPACE_CONFIG_FILENAME).write_text(
+        json.dumps({
+            "ctf_url": "https://user:fixture@discord.com/api/webhooks/1234/fixture",
+            "event_name": "Synthetic",
+            "discord_include_flag": False,
+            "discord_webhook_url": "https://discord.com/api/webhooks/1234/fixture",
+        }),
+        encoding="utf-8",
+    )
+    bundle = tmp_path / "share.tar.gz"
+    result = export_workspace_bundle(workspace, bundle)
+    assert not result.errors
+    with tarfile.open(bundle) as archive:
+        member = archive.extractfile(f"workspace/{WORKSPACE_CONFIG_FILENAME}")
+        assert member is not None
+        expected = {"ctf_url": "https://discord.com", "discord_include_flag": False, "event_name": "Synthetic"}
+        assert json.load(member) == expected
+
+    restore = tmp_path / "restore"
+    assert not import_workspace_bundle(bundle, restore, dry_run=True).errors
+    if _IMPORT_SUPPORTS_DIR_FD:
+        assert not import_workspace_bundle(bundle, restore).errors
+        assert json.loads((restore / WORKSPACE_CONFIG_FILENAME).read_text(encoding="utf-8")) == expected
+
+
+@pytest.mark.parametrize("filename,kind", [
+    (WORKSPACE_CONFIG_FILENAME, "config"), (f"Web/{CHALLENGE_META_FILENAME}", "challenge_meta"),
+])
+def test_import_rejects_metadata_above_runtime_file_limit(tmp_path: Path, filename: str, kind: str) -> None:
+    name = f"workspace/{filename}"
+    body = b'{"event_name":"Synthetic"}' + b" " * (1024 * 1024)
+    manifest = {
+        "format_version": PORTABILITY_FORMAT_VERSION,
+        "files": [{"arcname": name, "size_bytes": len(body), "sha256": hashlib.sha256(body).hexdigest(), "kind": kind}],
+    }
+    bundle = tmp_path / "share.tar.gz"
+    _build_tar(bundle, {"manifest.json": json.dumps(manifest).encode("utf-8"), name: body})
+    restore = tmp_path / "restore"
+
+    for dry_run in (True, False):
+        result = import_workspace_bundle(bundle, restore, dry_run=dry_run)
+        assert any("installed size limit" in error for error in result.errors)
+        assert not restore.exists()
+
+
+def test_import_rejects_paths_under_nested_destination_workspace(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    category = source / "Web"
+    category.mkdir(parents=True)
+    (category / CHALLENGE_META_FILENAME).write_text('{"id":7}', encoding="utf-8")
+    bundle = tmp_path / "share.tar.gz"
+    assert not export_workspace_bundle(source, bundle).errors
+    restore = tmp_path / "restore"
+    nested = restore / "Web"
+    nested.mkdir(parents=True)
+    marker = nested / WORKSPACE_CONFIG_FILENAME
+    marker.write_text('{"event_name":"Nested"}', encoding="utf-8")
+
+    for dry_run in (True, False):
+        result = import_workspace_bundle(bundle, restore, dry_run=dry_run)
+        assert any("nested workspace boundary" in error for error in result.errors)
+        assert list(nested.iterdir()) == [marker]
+        assert marker.read_text(encoding="utf-8") == '{"event_name":"Nested"}'
+
+
+@requires_live_import
+def test_import_rolls_back_when_nested_destination_appears_during_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ctfshitcli.services import portability
+
+    source = tmp_path / "source"
+    category = source / "Web"
+    category.mkdir(parents=True)
+    (category / "notes.md").write_text("Synthetic notes", encoding="utf-8")
+    bundle = tmp_path / "share.tar.gz"
+    assert not export_workspace_bundle(source, bundle).errors
+    restore = tmp_path / "restore"
+    nested = restore / "Web"
+    nested.mkdir(parents=True)
+    marker = nested / WORKSPACE_CONFIG_FILENAME
+    publish = portability._publish_file_no_replace
+
+    def register_workspace(src: Path, dst: Path, **kwargs: Any) -> None:
+        publish(src, dst, **kwargs)
+        marker.write_text('{"event_name":"Nested"}', encoding="utf-8")
+
+    monkeypatch.setattr(portability, "_publish_file_no_replace", register_workspace)
+    result = import_workspace_bundle(bundle, restore)
+    assert any("nested workspace boundary" in error for error in result.errors)
+    assert result.files_written == 0
+    assert list(nested.iterdir()) == [marker]
+    assert not list(restore.glob(".ctf_import_tmp_*"))
+
+
+@requires_live_import
+def test_export_reports_directory_move_after_staging_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ctfshitcli.services import portability
+
+    source = tmp_path / "source"
+    source.mkdir()
+    parent = tmp_path / "output"
+    parent.mkdir()
+    original = tmp_path / "original"
+    unlink = os.unlink
+    supports_descriptors = portability.supports_dir_fd()
+
+    def move_after_cleanup(path: Path, *, dir_fd: int | None = None) -> None:
+        unlink(path, dir_fd=dir_fd)
+        if Path(path).name.startswith(".ctf_bundle_"):
+            parent.rename(original)
+            parent.mkdir()
+
+    monkeypatch.setattr(portability, "supports_dir_fd", lambda: supports_descriptors)
+    monkeypatch.setattr(os, "unlink", move_after_cleanup)
+    result = export_workspace_bundle(source, parent / "share.tar.gz")
+    assert any("Bundle was published, but its output directory moved" in error for error in result.errors)
+    assert list(parent.iterdir()) == []
+    assert list(original.iterdir()) == [original / "share.tar.gz"]
+
+
+@requires_live_import
+def test_export_reports_staging_file_if_identity_cannot_be_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ctfshitcli.services import portability
+
+    source = tmp_path / "source"
+    source.mkdir()
+    allocate = portability.open_private_temp_file_at_fd
+    file_stat = os.fstat
+    staged_fd = None
+
+    def track_stage(directory_fd: int, **kwargs: str) -> tuple[int, str]:
+        nonlocal staged_fd
+        fd, name = allocate(directory_fd, **kwargs)
+        staged_fd = fd
+        return fd, name
+
+    def unavailable_identity(fd: int) -> os.stat_result:
+        if fd == staged_fd:
+            raise OSError("Synthetic identity read failure")
+        return file_stat(fd)
+
+    monkeypatch.setattr(portability, "open_private_temp_file_at_fd", track_stage)
+    monkeypatch.setattr(os, "fstat", unavailable_identity)
+    result = export_workspace_bundle(source, tmp_path / "share.tar.gz")
+    stage, = tmp_path.glob(".ctf_bundle_*")
+    assert any("A temporary file may remain" in error and str(stage) in error for error in result.errors)
+    assert not (tmp_path / "share.tar.gz").exists()
+    assert stage.stat().st_size == 0

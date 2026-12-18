@@ -16,13 +16,14 @@ import tempfile
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, BinaryIO, Callable, Dict, Iterator, List, Optional, Set, Tuple, cast
+from typing import Any, BinaryIO, Callable, Dict, Iterable, Iterator, List, Optional, Set, Tuple, cast
 from urllib.parse import urlsplit, urlunsplit
 
 from dotenv import dotenv_values
 
 from ctfshitcli import __version__
-from ctfshitcli.config_validators import validate_ctf_url_value
+from ctfshitcli.config_manager import MAX_WORKSPACE_CONFIG_BYTES
+from ctfshitcli.config_validators import validate_ctf_url_value, validate_discord_include_flag_value
 from ctfshitcli.models import (
     BundleFileEntry,
     PortabilityLimits,
@@ -39,7 +40,7 @@ from ctfshitcli.security import (
     strip_control_chars,
     supports_dir_fd,
 )
-from ctfshitcli.workspace_manager import CHALLENGE_META_FILENAME, WORKSPACE_CONFIG_FILENAME
+from ctfshitcli.workspace_manager import CHALLENGE_META_FILENAME, MAX_META_JSON_BYTES, WORKSPACE_CONFIG_FILENAME
 
 __all__ = [
     "PORTABILITY_FORMAT_VERSION",
@@ -56,8 +57,8 @@ _IMPORT_SUPPORTS_DIR_FD = (
     and os.listdir in os.supports_fd
 )
 DOCUMENT_REDACTION_WARNING = (
-    "Included documentation files were redacted for known patterns and workspace secrets only; "
-    "inspect included Markdown files before sharing."
+    "Known patterns and workspace secrets were masked. "
+    "Inspect included metadata and Markdown before sharing the bundle."
 )
 _ALLOWED_DOC_FILENAMES = frozenset({"readme.md", "notes.md", "writeup.md", "solution.md"})
 _PROTECTED_EXPORT_FILENAMES = _ALLOWED_DOC_FILENAMES | {
@@ -66,7 +67,7 @@ _PROTECTED_EXPORT_FILENAMES = _ALLOWED_DOC_FILENAMES | {
     "ctf_client.log",
 }
 _ALLOWED_CONFIG_KEYS = frozenset(
-    {"ctf_name", "event_name", "ctf_url", "event_origin", "flat", "version", "created_at"}
+    {"ctf_name", "event_name", "ctf_url", "event_origin", "flat", "version", "created_at", "discord_include_flag"}
 )
 _SECRET_KEY_TOKENS = ("flag", "token", "password", "secret", "session", "cookie", "api_key", "credential")
 _EXCLUDED_SECRET_CATEGORIES = [
@@ -234,17 +235,19 @@ def _without_legacy_url_placeholder(value: str) -> str:
     return value
 
 
-def _portable_ctf_url(value: Any) -> str:
+def _portable_ctf_url(value: Any, *, keep_legacy_path: bool = False) -> str:
     """Validate an event URL and remove credentials from the portable copy."""
     if not isinstance(value, str):
         raise ValueError("CTF URL must be a string")
-    validate_ctf_url_value(value)
-    parsed = urlsplit(value.strip())
+    origin = validate_ctf_url_value(value)
+    parsed = urlsplit(value.strip() if keep_legacy_path else origin)
     host = parsed.netloc.rsplit("@", 1)[-1]
     return sanitize_url(urlunsplit((parsed.scheme, host, parsed.path, parsed.query, parsed.fragment)))
 
 
-def _sanitize_config_payload(raw: Any) -> bytes:
+def _sanitize_config_payload(
+    raw: Any, *, extra_secrets: Iterable[str] = (), keep_legacy_path: bool = False
+) -> bytes:
     if not isinstance(raw, dict):
         raise ValueError(f"Invalid {WORKSPACE_CONFIG_FILENAME}: expected JSON object.")
     cleaned: Dict[str, Any] = {}
@@ -253,17 +256,20 @@ def _sanitize_config_payload(raw: Any) -> bytes:
             continue
         val = raw[key]
         if key == "ctf_url":
-            cleaned[key] = _portable_ctf_url(val)
+            cleaned[key] = _portable_ctf_url(val, keep_legacy_path=keep_legacy_path)
+        elif key == "discord_include_flag":
+            if not validate_discord_include_flag_value(val):
+                cleaned[key] = False
         elif key == "event_origin" and isinstance(val, str):
-            cleaned[key] = sanitize_url(val)
+            cleaned[key] = redact_text(sanitize_url(val), extra_secrets=extra_secrets)
         elif isinstance(val, str):
-            cleaned[key] = strip_control_chars(redact_text(val))
+            cleaned[key] = strip_control_chars(redact_text(val, extra_secrets=extra_secrets))
         elif isinstance(val, (bool, int)):
             cleaned[key] = val
     return (json.dumps(cleaned, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
 
-def _sanitize_challenge_meta_payload(raw: Any) -> bytes:
+def _sanitize_challenge_meta_payload(raw: Any, *, extra_secrets: Iterable[str] = ()) -> bytes:
     if not isinstance(raw, dict):
         raise ValueError(f"Invalid {CHALLENGE_META_FILENAME}: expected JSON object.")
     cleaned: Dict[str, Any] = {}
@@ -274,14 +280,14 @@ def _sanitize_challenge_meta_payload(raw: Any) -> bytes:
         if any(tok in low for tok in _SECRET_KEY_TOKENS):
             continue
         if isinstance(val, str):
-            cleaned[key] = strip_control_chars(redact_text(val))
+            cleaned[key] = strip_control_chars(redact_text(val, extra_secrets=extra_secrets))
         elif isinstance(val, (bool, int, float)) or val is None:
             cleaned[key] = val
         elif isinstance(val, list):
             safe_list: List[Any] = []
             for item in val:
                 if isinstance(item, str):
-                    safe_list.append(strip_control_chars(redact_text(item)))
+                    safe_list.append(strip_control_chars(redact_text(item, extra_secrets=extra_secrets)))
                 elif isinstance(item, (bool, int, float)) or item is None:
                     safe_list.append(item)
             cleaned[key] = safe_list
@@ -332,7 +338,7 @@ def export_workspace_bundle(
 
     parent_identity: Optional[os.stat_result] = None
     if not dry_run:
-        output_name = out_file.name.lower()
+        output_name = out_file.name.lower().rstrip(" .")
         if output_name in _PROTECTED_EXPORT_FILENAMES or output_name == ".env" or output_name.startswith(".env."):
             return WorkspaceExportResult(
                 bundle_path=out_file,
@@ -369,7 +375,6 @@ def export_workspace_bundle(
     total_bytes = 0
     extra_secrets: Set[str] = _collect_env_secrets(root / ".env", max_bytes=active_limits.max_file_bytes)
     pending_docs: List[Tuple[Path, str]] = []
-    has_doc_entries = False
 
     def _add_entry(rel_posix: str, data: bytes, kind: str) -> Optional[str]:
         nonlocal total_bytes
@@ -381,8 +386,13 @@ def export_workspace_bundle(
             return f"Unsupported workspace bundle path: {arcname!r}"
         if len(staged_items) >= active_limits.max_files:
             return f"Export exceeds maximum file count limit ({active_limits.max_files})."
-        if len(data) > active_limits.max_file_bytes:
-            return f"File exceeds size limit ({len(data)} > {active_limits.max_file_bytes}): {rel_posix}"
+        max_bytes = active_limits.max_file_bytes
+        if kind == "config":
+            max_bytes = min(max_bytes, MAX_WORKSPACE_CONFIG_BYTES)
+        elif kind == "challenge_meta":
+            max_bytes = min(max_bytes, MAX_META_JSON_BYTES)
+        if len(data) > max_bytes:
+            return f"File exceeds size limit ({len(data)} > {max_bytes}): {rel_posix}"
         if total_bytes + len(data) > active_limits.max_total_bytes:
             return f"Export exceeds total bundle byte limit ({active_limits.max_total_bytes})."
         total_bytes += len(data)
@@ -403,9 +413,12 @@ def export_workspace_bundle(
     if os.path.lexists(cfg_path):
         if _is_safe_regular_file(cfg_path):
             try:
-                raw_cfg = read_safe_json_file(cfg_path, max_bytes=active_limits.max_file_bytes)
+                raw_cfg = read_safe_json_file(
+                    cfg_path, max_bytes=min(active_limits.max_file_bytes, MAX_WORKSPACE_CONFIG_BYTES),
+                    reject_hardlinks=True,
+                )
                 _collect_secret_strings_from_obj(raw_cfg, extra_secrets)
-                cfg_bytes = _sanitize_config_payload(raw_cfg)
+                cfg_bytes = _sanitize_config_payload(raw_cfg, extra_secrets=extra_secrets)
                 err = _add_entry(WORKSPACE_CONFIG_FILENAME, cfg_bytes, "config")
                 if err:
                     return WorkspaceExportResult(
@@ -417,7 +430,7 @@ def export_workspace_bundle(
                         warnings=tuple(warnings),
                         errors=(err,),
                     )
-            except (OSError, ValueError, json.JSONDecodeError) as exc:
+            except (OSError, ValueError, RecursionError) as exc:
                 return WorkspaceExportResult(
                     bundle_path=out_file,
                     workspace_root=root,
@@ -456,10 +469,15 @@ def export_workspace_bundle(
             rel_posix = fpath.relative_to(root).as_posix()
             if fname == CHALLENGE_META_FILENAME:
                 try:
-                    raw_meta = read_safe_json_file(fpath, max_bytes=active_limits.max_file_bytes)
-                    _collect_secret_strings_from_obj(raw_meta, extra_secrets)
-                    meta_bytes = _sanitize_challenge_meta_payload(raw_meta)
-                except (OSError, ValueError, json.JSONDecodeError) as exc:
+                    raw_meta = read_safe_json_file(
+                        fpath, max_bytes=min(active_limits.max_file_bytes, MAX_META_JSON_BYTES),
+                        reject_hardlinks=True,
+                    )
+                    local_secrets: Set[str] = set()
+                    _collect_secret_strings_from_obj(raw_meta, local_secrets)
+                    extra_secrets.update(local_secrets)
+                    meta_bytes = _sanitize_challenge_meta_payload(raw_meta, extra_secrets=local_secrets)
+                except (OSError, ValueError, RecursionError) as exc:
                     warnings.append(f"Skipped invalid {rel_posix}: {exc}")
                     skipped_entries += 1
                     continue
@@ -479,6 +497,27 @@ def export_workspace_bundle(
             else:
                 skipped_entries += 1
 
+    if extra_secrets and staged_items:
+        # Apply secrets from all discovered metadata to the already bounded JSON entries.
+        pending_metadata, staged_items = staged_items, []
+        total_bytes = 0
+        metadata_secrets = extra_secrets | {strip_control_chars(value) for value in extra_secrets}
+        for entry, content in pending_metadata:
+            sanitize = _sanitize_config_payload if entry.kind == "config" else _sanitize_challenge_meta_payload
+            safe_bytes = sanitize(json.loads(content), extra_secrets=metadata_secrets)
+            err = _add_entry(entry.arcname[len("workspace/") :], safe_bytes, entry.kind)
+            if err:
+                return WorkspaceExportResult(
+                    bundle_path=out_file,
+                    workspace_root=root,
+                    format_version=PORTABILITY_FORMAT_VERSION,
+                    dry_run=dry_run,
+                    skipped_entries=skipped_entries,
+                    warnings=tuple(warnings),
+                    errors=(err,),
+                )
+        pending_metadata.clear()
+
     for fpath, rel_posix in pending_docs:
         try:
             raw_bytes, exceeded = _read_bounded_regular_file(
@@ -496,7 +535,6 @@ def export_workspace_bundle(
         safe_bytes = strip_control_chars(
             redact_text(text, extra_secrets=extra_secrets), preserve_whitespace=True
         ).encode("utf-8")
-        has_doc_entries = True
         err = _add_entry(rel_posix, safe_bytes, "documentation")
         if err:
             return WorkspaceExportResult(
@@ -509,7 +547,7 @@ def export_workspace_bundle(
                 errors=(err,),
             )
 
-    if has_doc_entries:
+    if staged_items:
         warnings.append(DOCUMENT_REDACTION_WARNING)
 
     import tarfile
@@ -581,7 +619,7 @@ def export_workspace_bundle(
     tmp_target: Optional[Path] = None
     identity: Optional[os.stat_result] = None
     parent_fd: Optional[int] = None
-    linked = False
+    published = False
     with ExitStack() as handles:
         try:
             if supports_dir_fd() and (overwrite or os.link in os.supports_dir_fd):
@@ -622,18 +660,15 @@ def export_workspace_bundle(
                 tmp_target = None
             else:
                 _publish_file_no_replace(tmp_target, destination, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
-                linked = True
-            if not _same_directory(out_file.parent, parent_identity):
-                errors.append(
-                    "Bundle was published, but its output directory moved. "
-                    f"The bundle is no longer accessible at {out_file}."
-                )
+            published = True
         except FileExistsError:
             errors.append(f"Output bundle already exists (use --overwrite): {out_file}")
         except Exception as exc:
             errors.append(f"Failed to write bundle: {exc}")
         finally:
-            if tmp_target is not None and identity is not None:
+            if tmp_target is not None and identity is None:
+                errors.append(f"Staging identity could not be verified. A temporary file may remain at {tmp_path}.")
+            elif tmp_target is not None and identity is not None:
                 try:
                     stage = os.stat(tmp_target, dir_fd=parent_fd, follow_symlinks=False)
                     if not os.path.samestat(identity, stage):
@@ -643,11 +678,16 @@ def export_workspace_bundle(
                     if parent_fd is None:
                         errors.append(f"Could not confirm removal of staged bundle at {tmp_path}.")
                 except (OSError, ValueError) as exc:
-                    if linked:
+                    if published:
                         errors.append(f"Export left linked files at {out_file} and {tmp_path}: {exc}")
                     else:
                         errors.append(f"Could not remove staged bundle at {tmp_path}: {exc}")
 
+    if published and not _same_directory(out_file.parent, parent_identity):
+        errors.append(
+            "Bundle was published, but its output directory moved. "
+            f"The bundle is no longer accessible at {out_file}."
+        )
     if errors:
         return WorkspaceExportResult(
             bundle_path=out_file,
@@ -676,6 +716,8 @@ def _open_verified_directory(
     path: Path,
     expected: Dict[Path, os.stat_result],
     created: Optional[Dict[Path, Optional[os.stat_result]]] = None,
+    *,
+    workspace_boundary: Optional[Path] = None,
 ) -> Iterator[int]:
     """Walk a resolved absolute path without reopening its members by name."""
     search = getattr(os, "O_SEARCH", getattr(os, "O_PATH", os.O_RDONLY))
@@ -701,9 +743,20 @@ def _open_verified_directory(
             if current in expected and not os.path.samestat(expected[current], actual):
                 raise ValueError(f"Import directory changed since planning: {current}")
             expected[current] = actual
+            if workspace_boundary is not None and workspace_boundary in current.parents:
+                _require_no_nested_workspace(current, dir_fd=fd)
         yield fd
     finally:
         os.close(fd)
+
+
+def _require_no_nested_workspace(directory: Path, *, dir_fd: Optional[int] = None) -> None:
+    marker = directory / WORKSPACE_CONFIG_FILENAME if dir_fd is None else Path(WORKSPACE_CONFIG_FILENAME)
+    try:
+        os.stat(marker, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    raise ValueError(f"Import path crosses a nested workspace boundary: {directory}")
 
 
 def _write_import_file(directory: int, name: str, data: bytes, *, mode: int = 0o600) -> os.stat_result:
@@ -1030,12 +1083,18 @@ def import_workspace_bundle(
                         portable_url = _without_legacy_url_placeholder(ctf_url)
                         restored_legacy_url = portable_url != ctf_url
                         metadata["ctf_url"] = portable_url
-                sanitize = _sanitize_config_payload if kind == "config" else _sanitize_challenge_meta_payload
-                sanitized = sanitize(metadata)
+                if kind == "config":
+                    sanitized = _sanitize_config_payload(metadata, keep_legacy_path=True)
+                    installed_limit = MAX_WORKSPACE_CONFIG_BYTES
+                else:
+                    sanitized = _sanitize_challenge_meta_payload(metadata)
+                    installed_limit = MAX_META_JSON_BYTES
                 if metadata != json.loads(sanitized):
                     raise ValueError("Metadata includes fields or values outside the portable format.")
                 if restored_legacy_url:
                     member_bytes[arcname] = sanitized
+                if len(member_bytes[arcname]) > installed_limit:
+                    raise ValueError(f"Metadata exceeds installed size limit of {installed_limit} bytes.")
             except (ValueError, RecursionError) as exc:
                 return WorkspaceImportResult(
                     bundle_path=bundle,
@@ -1120,6 +1179,7 @@ def import_workspace_bundle(
                     raise ValueError(f"Refusing symlink directory inside destination: {cur_check}")
                 if not stat.S_ISDIR(directory_stat.st_mode):
                     raise ValueError(f"Import parent is not a directory: {cur_check}")
+                _require_no_nested_workspace(cur_check)
                 original = expected_directories.setdefault(cur_check, directory_stat)
                 if not os.path.samestat(original, directory_stat):
                     raise ValueError(f"Import directory changed while planning: {cur_check}")
@@ -1250,7 +1310,7 @@ def import_workspace_bundle(
 
     def verify_published_files() -> None:
         for path, original in created_files:
-            with _open_verified_directory(path.parent, expected_directories) as parent_fd:
+            with _open_verified_directory(path.parent, expected_directories, workspace_boundary=dest) as parent_fd:
                 actual = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
                 if not os.path.samestat(actual, original):
                     raise ValueError(f"Published file changed during import: {path}")
@@ -1291,7 +1351,7 @@ def import_workspace_bundle(
                 parent = target.parent
                 if parent not in rollback_directories:
                     rollback_directories[parent] = rollback_handles.enter_context(
-                        _open_verified_directory(parent, expected_directories, created_dirs)
+                        _open_verified_directory(parent, expected_directories, created_dirs, workspace_boundary=dest)
                     )
             if staged:
                 with ExitStack() as reserve:
@@ -1306,7 +1366,7 @@ def import_workspace_bundle(
         for target, rel_sub, name, identity in sorted(staged, key=lambda item: item[1] == WORKSPACE_CONFIG_FILENAME):
             if rel_sub == WORKSPACE_CONFIG_FILENAME:
                 verify_published_files()
-            with _open_verified_directory(target.parent, expected_directories):
+            with _open_verified_directory(target.parent, expected_directories, workspace_boundary=dest):
                 parent_fd = rollback_directories[target.parent]
                 created_files.append((target, identity))
                 _publish_file_no_replace(

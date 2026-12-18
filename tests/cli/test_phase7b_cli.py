@@ -167,7 +167,10 @@ def test_cli_stats_human_report_output_dayi_and_portability_human_flows(tmp_path
     dry_human = runner.invoke(cli, ["export", "workspace", "--output", str(bundle), "--dry-run"])
     assert dry_human.exit_code == 0
     assert "workspace/Web/xss/README.md" in dry_human.output
-    assert "Warning" in dry_human.output and "redacted" in dry_human.output
+    assert "Warning" in dry_human.output and "metadata and Markdown" in dry_human.output
+    dry_human_tr = runner.invoke(cli, ["--lang", "tr", "export", "workspace", "--output", str(bundle), "--dry-run"])
+    assert dry_human_tr.exit_code == 0
+    assert "üstverileri ve Markdown" in dry_human_tr.output
     assert runner.invoke(cli, ["export", "workspace", "--output", str(bundle)]).exit_code == 0
     assert runner.invoke(cli, ["export", "workspace", "--output", str(bundle)]).exit_code == 1
     assert runner.invoke(cli, ["export", "workspace", "--output", str(bundle), "--overwrite"]).exit_code == 0

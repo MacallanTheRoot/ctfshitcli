@@ -83,7 +83,7 @@ _DISCORD_WEBHOOK_URL_RE = re.compile(
 )
 # Authorization values end at a line break or a structured log-field delimiter.
 _AUTH_HEADER_RE = re.compile(
-    r"(?i)(['\"]?authorization['\"]?[^\S\r\n]*[:=][^\S\r\n]*['\"]?(?:token|bearer|basic)[^\S\r\n]+)"
+    r"(?i)(['\"]?authorization['\"]?[^\S\r\n]*[:=][^\S\r\n]*['\"]?(?:token|bearer|basic)\b\s+)"
     rf"(?:{re.escape(REDACTED_PLACEHOLDER)}[^\r\n'\",;}}\]]*|[^\r\n'\",;}}\]]+)"
 )
 _AUTH_SCHEME_TOKEN_RE = re.compile(

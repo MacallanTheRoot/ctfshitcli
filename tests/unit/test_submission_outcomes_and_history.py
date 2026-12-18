@@ -315,6 +315,8 @@ def test_history_diagnostics_strip_control_characters(
     ("original", "expected"),
     [
         ("Authorization: Bearer\tdummy-history-value", "Authorization: Bearer[REDACTED]"),
+        ("Authorization: Bearer\ndummy-history-value", "Authorization: Bearer[REDACTED]"),
+        ("Authorization: Basic\r\n dummy fragment, next", "Authorization: Basic [REDACTED], next"),
         ("Authorization: Bearer\tdummy\tfragment; later", "Authorization: Bearer[REDACTED]; later"),
         ("Authorization: Basic dummy fragment, next", "Authorization: Basic [REDACTED], next"),
         ("api_k\tey=dummy-history-value", "api_key=[REDACTED]"),
