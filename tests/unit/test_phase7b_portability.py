@@ -1697,3 +1697,23 @@ def test_restored_ids_require_their_recorded_event_for_automatic_targeting(
     if expected_origin:
         inferred = resolve_submission_target(None, cwd=destination / "Web", event_url=f"{expected_origin}:443")
         assert inferred.auto_detected and inferred.local_dir_matches
+
+
+def test_import_checks_total_size_after_recording_event_binding(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    category = source / "Web"
+    category.mkdir(parents=True)
+    for target in (category, category / "fixture"):
+        target.mkdir(exist_ok=True)
+        (target / CHALLENGE_META_FILENAME).write_text('{"id":12}', encoding="utf-8")
+    bundle = tmp_path / "share.tar.gz"
+    exported = export_workspace_bundle(source, bundle)
+    assert not exported.errors
+    limits = PortabilityLimits(max_total_bytes=exported.total_bytes)
+    destination = tmp_path / "restored"
+
+    for dry_run in (True, False):
+        result = import_workspace_bundle(bundle, destination, dry_run=dry_run, limits=limits)
+        assert any("Installed metadata and files exceed the total size limit" in error for error in result.errors)
+        assert result.files_written == 0
+        assert not destination.exists()

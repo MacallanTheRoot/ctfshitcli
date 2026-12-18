@@ -1321,6 +1321,13 @@ def import_workspace_bundle(
             )
         member_bytes[entry.arcname] = payload
 
+    if sum(len(member_bytes[entry.arcname]) for entry in planned) > active_limits.max_total_bytes:
+        return WorkspaceImportResult(
+            bundle_path=bundle, destination_root=dest, format_version=PORTABILITY_FORMAT_VERSION,
+            dry_run=dry_run, files_planned=tuple(planned),
+            errors=(f"Installed metadata and files exceed the total size limit of {active_limits.max_total_bytes} bytes.",),
+        )
+
     def verify_event_boundary() -> None:
         _verify_import_event_boundary(
             dest, installs_config=installs_config, installs_challenges=installs_challenges,
