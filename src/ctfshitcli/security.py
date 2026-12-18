@@ -82,6 +82,10 @@ _DISCORD_WEBHOOK_URL_RE = re.compile(
     r"https?://(?:(?:canary|ptb)\.)?discord(?:app)?\.com/api(?:/v\d+)?/webhooks/\d+/[^\s'\"<>()\[\]{}]+"
 )
 # Authorization values end at a line break or a structured log-field delimiter.
+_QUOTED_AUTH_HEADER_RE = re.compile(
+    r"""(?i)(['"]?authorization['"]?[^\S\r\n]*[:=][^\S\r\n]*)(?P<quote>['"])("""
+    r"""(?:token|bearer|basic)\b\s+)(?:\\[^\r\n]|(?!(?P=quote))[^\\\r\n])*(?P=quote)"""
+)
 _AUTH_HEADER_RE = re.compile(
     r"(?i)(['\"]?authorization['\"]?[^\S\r\n]*[:=][^\S\r\n]*['\"]?(?:token|bearer|basic)\b\s+)"
     rf"(?:{re.escape(REDACTED_PLACEHOLDER)}[^\r\n'\",;}}\]]*|[^\r\n'\",;}}\]]+)"
@@ -214,6 +218,7 @@ def redact_text(text: str, *, extra_secrets: Iterable[str] = ()) -> str:
             result = result.replace(secret, REDACTED_PLACEHOLDER)
 
     result = _DISCORD_WEBHOOK_URL_RE.sub(REDACTED_PLACEHOLDER, result)
+    result = _QUOTED_AUTH_HEADER_RE.sub(rf"\1\2\3{REDACTED_PLACEHOLDER}\2", result)
     result = _AUTH_HEADER_RE.sub(rf"\1{REDACTED_PLACEHOLDER}", result)
     result = _AUTH_SCHEME_TOKEN_RE.sub(rf"\1 {REDACTED_PLACEHOLDER}", result)
     result = _CTFD_TOKEN_RE.sub(REDACTED_PLACEHOLDER, result)
@@ -703,7 +708,9 @@ def _read_json_from_fd(
                 pass
 
 
-def read_safe_json_at_fd(dir_fd: int, filename: str, *, max_bytes: Optional[int] = None) -> Any:
+def read_safe_json_at_fd(
+    dir_fd: int, filename: str, *, max_bytes: Optional[int] = None, reject_hardlinks: bool = False
+) -> Any:
     """Read and parse a regular JSON file inside `dir_fd`, rejecting symlinks and special files."""
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
     o_nonblock = getattr(os, "O_NONBLOCK", 0)
@@ -715,7 +722,7 @@ def read_safe_json_at_fd(dir_fd: int, filename: str, *, max_bytes: Optional[int]
         if exc.errno in (errno.EISDIR, errno.ENXIO):
             raise ValueError(f"Refusing to read non-regular file '{filename}'") from exc
         raise
-    return _read_json_from_fd(fd, filename, max_bytes)
+    return _read_json_from_fd(fd, filename, max_bytes, reject_hardlinks=reject_hardlinks)
 
 
 def read_safe_json_file(

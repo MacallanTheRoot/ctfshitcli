@@ -7,6 +7,7 @@ tracking, freshness/team-state semantics, and finite resource limits.
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
@@ -524,7 +525,12 @@ class OfflineCache:
         if total > self.limits.max_db_storage_bytes:
             raise CacheResourceLimitError("Cache snapshot exceeds the storage limit.")
 
-        temp_dir = tempfile.TemporaryDirectory(prefix="ctf_cache_ro_")
+        try:
+            temp_dir = tempfile.TemporaryDirectory(prefix="ctf_cache_ro_")
+        except OSError as exc:
+            raise OfflineCacheError(
+                "Read-only cache access requires writable temporary storage for its private snapshot."
+            ) from exc
         try:
             snap_path = Path(temp_dir.name) / CACHE_DB_FILENAME
             header = self._copy_snapshot_file(self.db_path, snap_path, db_stamp)
@@ -540,8 +546,15 @@ class OfflineCache:
             if journal_stamp is None:
                 uri += "&immutable=1"
             conn = sqlite3.connect(uri, uri=True, isolation_level=None)
-        except BaseException:
-            temp_dir.cleanup()
+        except BaseException as exc:
+            try:
+                temp_dir.cleanup()
+            except OSError:
+                pass
+            if isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, errno.EROFS, errno.EDQUOT):
+                raise OfflineCacheError(
+                    "Could not write the private cache snapshot. Check temporary storage space and permissions."
+                ) from exc
             raise
         self._temp_snapshot_dir = temp_dir
         self._snapshot_stat = state

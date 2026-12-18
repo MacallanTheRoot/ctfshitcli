@@ -487,3 +487,26 @@ def test_cache_residual_snapshot_origin_steps_unicode_utf8_and_cursor_cleanup(tm
             ro_cur.get_challenges()
         # Connection remains usable and clean after early cursor termination
         assert ro_cur.count() == 2
+
+
+def test_read_only_cache_reports_unavailable_private_temp_storage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ctfshitcli import offline_cache
+
+    with OfflineCache(tmp_path):
+        pass
+    db = tmp_path / offline_cache.CACHE_DB_FILENAME
+    original = db.read_bytes()
+    initial_paths = set(tmp_path.iterdir())
+
+    def unavailable(**kwargs: object) -> None:
+        raise PermissionError("Synthetic temporary directory unavailable")
+
+    monkeypatch.setattr(offline_cache.tempfile, "TemporaryDirectory", unavailable)
+    with pytest.raises(offline_cache.OfflineCacheError, match="writable temporary storage"):
+        with OfflineCache(tmp_path, read_only=True):
+            pytest.fail("read-only cache opened without private storage")
+
+    assert set(tmp_path.iterdir()) == initial_paths
+    assert db.read_bytes() == original

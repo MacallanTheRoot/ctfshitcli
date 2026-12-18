@@ -189,8 +189,10 @@ def test_cli_stats_human_report_output_dayi_and_portability_human_flows(tmp_path
     monkeypatch.chdir(empty_cwd)
     assert runner.invoke(cli, ["import", "workspace", "--input", str(bundle)]).exit_code == 0
     assert (empty_cwd / "Web" / "xss" / "README.md").exists()
-    assert runner.invoke(cli, ["import", "workspace", "--input", str(bundle), "--dest", "restored"]).exit_code == 0
-    assert (empty_cwd / "restored" / "Web" / "xss" / "README.md").exists()
+    assert runner.invoke(cli, ["import", "workspace", "--input", str(bundle), "--dest", "restored"]).exit_code == 1
+    assert not (empty_cwd / "restored").exists()
+    assert runner.invoke(cli, ["import", "workspace", "--input", str(bundle), "--dest", "../restored"]).exit_code == 0
+    assert (tmp_path / "restored" / "Web" / "xss" / "README.md").exists()
 
 
 def test_cli_stats_report_env_validation_protected_targets_and_csv_warnings(tmp_path: Path, monkeypatch) -> None:

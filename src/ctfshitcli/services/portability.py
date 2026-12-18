@@ -38,6 +38,7 @@ from ctfshitcli.security import (
     REDACTED_PLACEHOLDER,
     ensure_contained_path,
     open_private_temp_file_at_fd,
+    read_safe_json_at_fd,
     read_safe_json_file,
     redact_text,
     sanitize_url,
@@ -74,6 +75,7 @@ _ALLOWED_CONFIG_KEYS = frozenset(
     {"ctf_name", "event_name", "ctf_url", "event_origin", "flat", "version", "created_at", "discord_include_flag"}
 )
 _SECRET_KEY_TOKENS = ("flag", "token", "password", "secret", "session", "cookie", "api_key", "credential")
+_SHORT_ANSWER_START_RE = re.compile(r"\[REDACTED\]|(?<!\w)\S")
 _EXCLUDED_SECRET_CATEGORIES = [
     "env_files",
     "tokens",
@@ -105,7 +107,9 @@ def _is_safe_regular_file(path: Path) -> bool:
     return True
 
 
-def _read_bounded_regular_file(path: Path, *, max_bytes: int) -> Tuple[bytes, bool]:
+def _read_bounded_regular_file(
+    path: Path, *, max_bytes: int, dir_fd: Optional[int] = None
+) -> Tuple[bytes, bool]:
     """Read a regular non-symlink/non-hardlink file up to ``max_bytes`` without full allocation.
 
     Returns ``(data, exceeded_limit)``. Raises ``ValueError`` for symlinks,
@@ -115,7 +119,7 @@ def _read_bounded_regular_file(path: Path, *, max_bytes: int) -> Tuple[bytes, bo
     o_nonblock = getattr(os, "O_NONBLOCK", 0)
     if o_nofollow:
         try:
-            fd = os.open(path, os.O_RDONLY | o_nofollow | o_nonblock)
+            fd = os.open(path if dir_fd is None else path.name, os.O_RDONLY | o_nofollow | o_nonblock, dir_fd=dir_fd)
         except OSError as exc:
             if exc.errno == errno.ELOOP:
                 raise ValueError(f"Refusing symlink target: {path}") from exc
@@ -177,11 +181,13 @@ def _collect_secret_strings_from_obj(obj: Any, out: Set[str]) -> None:
             _collect_secret_strings_from_obj(item, out)
 
 
-def _collect_env_secrets(env_file: Path, *, max_bytes: int) -> Set[str]:
+def _collect_env_secrets(env_file: Path, *, max_bytes: int, dir_fd: Optional[int] = None) -> Set[str]:
     if not _is_safe_regular_file(env_file):
         return set()
     try:
-        raw_bytes, exceeded = _read_bounded_regular_file(env_file, max_bytes=min(max_bytes, 256 * 1024))
+        raw_bytes, exceeded = _read_bounded_regular_file(
+            env_file, max_bytes=min(max_bytes, 256 * 1024), dir_fd=dir_fd
+        )
         if exceeded:
             return set()
         text = raw_bytes.decode("utf-8", errors="ignore")
@@ -199,16 +205,40 @@ def _collect_env_secrets(env_file: Path, *, max_bytes: int) -> Set[str]:
 def _redact_portable_text(
     text: str, *, extra_secrets: Collection[str], preserve_whitespace: bool = False
 ) -> str:
-    raw = redact_text(text, extra_secrets=(value for value in extra_secrets if len(value) >= 4))
-    # Short answers are common. Match them as individual tokens to keep unrelated text intact.
-    short = sorted((value for value in extra_secrets if 0 < len(value) < 4), key=lambda value: (-len(value), value))
-    if not short:
-        return strip_control_chars(raw, preserve_whitespace=preserve_whitespace)
-    answers = "|".join(re.escape(value) for value in short)
-    mask = re.compile(rf"{re.escape(REDACTED_PLACEHOLDER)}|(?<!\w)(?:{answers})(?!\w)")
-    masked = mask.sub(REDACTED_PLACEHOLDER, raw)
-    cleaned = strip_control_chars(masked, preserve_whitespace=preserve_whitespace)
-    return mask.sub(REDACTED_PLACEHOLDER, cleaned)
+    long_secrets = {value for value in extra_secrets if len(value) >= 4}
+    short = {value for value in extra_secrets if 0 < len(value) < 4}
+    raw = _mask_short_answers(redact_text(text, extra_secrets=long_secrets), short)
+    cleaned = strip_control_chars(raw, preserve_whitespace=preserve_whitespace)
+    if cleaned == raw:
+        return raw
+    normalized = {strip_control_chars(value, preserve_whitespace=preserve_whitespace) for value in extra_secrets}
+    long_secrets.update(value for value in normalized if len(value) >= 4)
+    short.update(value for value in normalized if 0 < len(value) < 4)
+    return _mask_short_answers(redact_text(cleaned, extra_secrets=long_secrets), short)
+
+
+def _mask_short_answers(text: str, answers: Set[str]) -> str:
+    """Mask whole answers using at most three literal lookups per candidate."""
+    if not answers:
+        return text
+    starters = {value[0] for value in answers}
+    segments: List[str] = []
+    cursor = 0
+    for match in _SHORT_ANSWER_START_RE.finditer(text):
+        start = match.start()
+        if start < cursor or match.group() not in starters:
+            continue
+        for size in (3, 2, 1):
+            end = start + size
+            if end > len(text) or text[start:end] not in answers:
+                continue
+            if end < len(text) and (text[end].isalnum() or text[end] == "_"):
+                continue
+            segments.extend((text[cursor:start], REDACTED_PLACEHOLDER))
+            cursor = end
+            break
+    segments.append(text[cursor:])
+    return "".join(segments)
 
 
 def _publish_file_no_replace(
@@ -338,6 +368,38 @@ def _validate_archive_member_path(raw_name: str, *, max_path_len: int) -> Tuple[
     return tuple(parts)
 
 
+@contextmanager
+def _export_source_parent(
+    parent: Path, root: Path, expected: Dict[Path, os.stat_result]
+) -> Iterator[Optional[int]]:
+    if supports_dir_fd():
+        with _open_verified_directory(parent, expected, workspace_boundary=root) as fd:
+            yield fd
+        return
+
+    def verify() -> None:
+        current = parent
+        while True:
+            actual = current.lstat()
+            if not stat.S_ISDIR(actual.st_mode) or not os.path.samestat(expected[current], actual):
+                raise ValueError(f"Export source directory changed: {current}")
+            if current == root:
+                return
+            _require_no_nested_workspace(current)
+            current = current.parent
+
+    verify()
+    yield None
+    verify()
+
+
+def _read_export_json(path: Path, root: Path, expected: Dict[Path, os.stat_result], max_bytes: int) -> Any:
+    with _export_source_parent(path.parent, root, expected) as fd:
+        if fd is None:
+            return read_safe_json_file(path, max_bytes=max_bytes, reject_hardlinks=True)
+        return read_safe_json_at_fd(fd, path.name, max_bytes=max_bytes, reject_hardlinks=True)
+
+
 def export_workspace_bundle(
     workspace_root: Path,
     output_path: Path,
@@ -351,7 +413,14 @@ def export_workspace_bundle(
     root = Path(workspace_root)
     out_file = Path(output_path)
 
-    if not root.exists() or not root.is_dir() or os.path.islink(root):
+    try:
+        source_identity = root.lstat()
+        if not stat.S_ISDIR(source_identity.st_mode):
+            raise NotADirectoryError(root)
+        source_root = root.resolve(strict=True)
+        if not _same_directory(source_root, source_identity):
+            raise ValueError(f"Workspace directory changed: {root}")
+    except (OSError, RuntimeError, ValueError):
         return WorkspaceExportResult(
             bundle_path=out_file,
             workspace_root=root,
@@ -397,7 +466,20 @@ def export_workspace_bundle(
     warnings: List[str] = []
     skipped_entries = 0
     total_bytes = 0
-    extra_secrets: Set[str] = _collect_env_secrets(root / ".env", max_bytes=active_limits.max_file_bytes)
+    source_directories = {source_root: source_identity}
+    try:
+        with _export_source_parent(source_root, source_root, source_directories) as source_fd:
+            extra_secrets = _collect_env_secrets(
+                source_root / ".env", max_bytes=active_limits.max_file_bytes, dir_fd=source_fd
+            )
+    except (OSError, ValueError) as exc:
+        return WorkspaceExportResult(
+            bundle_path=out_file,
+            workspace_root=root,
+            format_version=PORTABILITY_FORMAT_VERSION,
+            dry_run=dry_run,
+            errors=(f"Cannot verify export source: {exc}",),
+        )
     pending_docs: List[Tuple[Path, str]] = []
 
     def _add_entry(rel_posix: str, data: bytes, kind: str) -> Optional[str]:
@@ -433,13 +515,13 @@ def export_workspace_bundle(
         )
         return None
 
-    cfg_path = root / WORKSPACE_CONFIG_FILENAME
+    cfg_path = source_root / WORKSPACE_CONFIG_FILENAME
     if os.path.lexists(cfg_path):
         if _is_safe_regular_file(cfg_path):
             try:
-                raw_cfg = read_safe_json_file(
-                    cfg_path, max_bytes=min(active_limits.max_file_bytes, MAX_WORKSPACE_CONFIG_BYTES),
-                    reject_hardlinks=True,
+                raw_cfg = _read_export_json(
+                    cfg_path, source_root, source_directories,
+                    min(active_limits.max_file_bytes, MAX_WORKSPACE_CONFIG_BYTES),
                 )
                 _collect_secret_strings_from_obj(raw_cfg, extra_secrets)
                 cfg_bytes = _sanitize_config_payload(raw_cfg, extra_secrets=extra_secrets)
@@ -466,9 +548,14 @@ def export_workspace_bundle(
             skipped_entries += 1
             warnings.append(f"Skipped unsafe {WORKSPACE_CONFIG_FILENAME}.")
 
-    for cur_root, dirs, files in os.walk(root, topdown=True, followlinks=False):
+    for cur_root, dirs, files in os.walk(source_root, topdown=True, followlinks=False):
         cur_path = Path(cur_root)
-        is_root = cur_path == root
+        is_root = cur_path == source_root
+        if not _same_directory(cur_path, source_directories[cur_path]):
+            dirs.clear()
+            skipped_entries += 1
+            warnings.append(f"Skipped changed export directory: {cur_path.relative_to(source_root)}")
+            continue
         if not is_root and os.path.lexists(cur_path / WORKSPACE_CONFIG_FILENAME):
             dirs.clear()
             skipped_entries += 1
@@ -476,9 +563,17 @@ def export_workspace_bundle(
         kept_dirs: List[str] = []
         for d in sorted(dirs):
             d_path = cur_path / d
-            if d in (".git", "__pycache__") or d.startswith(".") or os.path.islink(d_path):
+            if d in (".git", "__pycache__") or d.startswith("."):
                 skipped_entries += 1
                 continue
+            try:
+                directory_stat = d_path.lstat()
+                if not stat.S_ISDIR(directory_stat.st_mode):
+                    raise NotADirectoryError(d_path)
+            except OSError:
+                skipped_entries += 1
+                continue
+            source_directories[d_path] = directory_stat
             kept_dirs.append(d)
         dirs[:] = kept_dirs
 
@@ -490,12 +585,12 @@ def export_workspace_bundle(
                 skipped_entries += 1
                 continue
 
-            rel_posix = fpath.relative_to(root).as_posix()
+            rel_posix = fpath.relative_to(source_root).as_posix()
             if fname == CHALLENGE_META_FILENAME:
                 try:
-                    raw_meta = read_safe_json_file(
-                        fpath, max_bytes=min(active_limits.max_file_bytes, MAX_META_JSON_BYTES),
-                        reject_hardlinks=True,
+                    raw_meta = _read_export_json(
+                        fpath, source_root, source_directories,
+                        min(active_limits.max_file_bytes, MAX_META_JSON_BYTES),
                     )
                     local_secrets: Set[str] = set()
                     _collect_secret_strings_from_obj(raw_meta, local_secrets)
@@ -544,9 +639,10 @@ def export_workspace_bundle(
 
     for fpath, rel_posix in pending_docs:
         try:
-            raw_bytes, exceeded = _read_bounded_regular_file(
-                fpath, max_bytes=active_limits.max_file_bytes
-            )
+            with _export_source_parent(fpath.parent, source_root, source_directories) as source_fd:
+                raw_bytes, exceeded = _read_bounded_regular_file(
+                    fpath, max_bytes=active_limits.max_file_bytes, dir_fd=source_fd
+                )
             if exceeded:
                 warnings.append(f"Skipped oversized documentation file: {rel_posix}")
                 skipped_entries += 1
@@ -707,11 +803,22 @@ def export_workspace_bundle(
                     else:
                         errors.append(f"Could not remove staged bundle at {tmp_path}: {exc}")
 
-    if published and not _same_directory(out_file.parent, parent_identity):
-        errors.append(
-            "Bundle was published, but its output directory moved. "
-            f"The bundle is no longer accessible at {out_file}."
-        )
+    if published:
+        if not _same_directory(out_file.parent, parent_identity):
+            errors.append(
+                "Bundle was published, but its output directory moved. "
+                f"The bundle is no longer accessible at {out_file}."
+            )
+        else:
+            try:
+                current = out_file.lstat()
+                if (
+                    identity is None or not os.path.samestat(identity, current)
+                    or not stat.S_ISREG(current.st_mode) or current.st_nlink != 1
+                ):
+                    raise ValueError("Destination no longer refers to the original private archive.")
+            except (OSError, ValueError) as exc:
+                errors.append(f"Could not verify published bundle at {out_file}: {exc}")
     if errors:
         return WorkspaceExportResult(
             bundle_path=out_file,
@@ -774,13 +881,31 @@ def _open_verified_directory(
         os.close(fd)
 
 
-def _require_no_nested_workspace(directory: Path, *, dir_fd: Optional[int] = None) -> None:
-    marker = directory / WORKSPACE_CONFIG_FILENAME if dir_fd is None else Path(WORKSPACE_CONFIG_FILENAME)
+def _has_marker(directory: Path, name: str, *, dir_fd: Optional[int] = None) -> bool:
+    marker = directory / name if dir_fd is None else Path(name)
     try:
         os.stat(marker, dir_fd=dir_fd, follow_symlinks=False)
     except FileNotFoundError:
-        return
-    raise ValueError(f"Import path crosses a nested workspace boundary: {directory}")
+        return False
+    return True
+
+
+def _require_no_nested_workspace(directory: Path, *, dir_fd: Optional[int] = None) -> None:
+    if _has_marker(directory, WORKSPACE_CONFIG_FILENAME, dir_fd=dir_fd):
+        raise ValueError(f"Path crosses a nested workspace boundary: {directory}")
+
+
+def _verify_import_event_boundary(
+    destination: Path, *, installs_config: bool, installs_challenges: bool, has_event_url: bool
+) -> None:
+    if (installs_config or installs_challenges) and any(
+        _has_marker(parent, WORKSPACE_CONFIG_FILENAME) for parent in destination.parents
+    ):
+        raise ValueError(f"Import would inherit or create a workspace inside another workspace: {destination}")
+    if installs_challenges and not installs_config and _has_marker(destination, WORKSPACE_CONFIG_FILENAME):
+        raise ValueError(f"Import cannot bind metadata-only challenge entries to the existing event: {destination}")
+    if installs_challenges and not has_event_url and _has_marker(destination, ".env"):
+        raise ValueError(f"Import cannot verify the challenge event against the destination environment: {destination}")
 
 
 def _write_import_file(directory: int, name: str, data: bytes, *, mode: int = 0o600) -> os.stat_result:
@@ -1168,6 +1293,25 @@ def import_workspace_bundle(
             errors=(f"Could not resolve import destination {dest}: {exc}",),
         )
 
+    config_member = member_bytes.get(f"workspace/{WORKSPACE_CONFIG_FILENAME}")
+    installs_config = config_member is not None
+    installs_challenges = any(entry.kind == "challenge_meta" for entry in planned)
+    has_event_url = config_member is not None and "ctf_url" in json.loads(config_member)
+
+    def verify_event_boundary() -> None:
+        _verify_import_event_boundary(
+            dest, installs_config=installs_config, installs_challenges=installs_challenges,
+            has_event_url=has_event_url,
+        )
+
+    try:
+        verify_event_boundary()
+    except (OSError, ValueError) as exc:
+        return WorkspaceImportResult(
+            bundle_path=bundle, destination_root=dest, format_version=PORTABILITY_FORMAT_VERSION,
+            dry_run=dry_run, files_planned=tuple(planned), errors=(str(exc),),
+        )
+
     staging_name = f".ctf_import_tmp_{_sha256_bytes(member_bytes['manifest.json'])[:24]}"
     staging_dir = dest / staging_name
     if os.path.lexists(staging_dir):
@@ -1192,6 +1336,7 @@ def import_workspace_bundle(
     conflicts: List[str] = []
     seen_target_keys: Set[str] = set()
     target_pairs: List[Tuple[Path, str, bytes]] = []
+    unbound_challenge_parents: Set[Path] = set()
     for entry in planned:
         rel_sub = entry.arcname[len("workspace/") :]
         cur_check = dest
@@ -1204,6 +1349,10 @@ def import_workspace_bundle(
                 if not stat.S_ISDIR(directory_stat.st_mode):
                     raise ValueError(f"Import parent is not a directory: {cur_check}")
                 _require_no_nested_workspace(cur_check)
+                if entry.kind == "challenge_meta" and not has_event_url:
+                    if _has_marker(cur_check, ".env"):
+                        raise ValueError(f"Import cannot verify the challenge event against the destination environment: {cur_check}")
+                    unbound_challenge_parents.add(cur_check)
                 original = expected_directories.setdefault(cur_check, directory_stat)
                 if not os.path.samestat(original, directory_stat):
                     raise ValueError(f"Import directory changed while planning: {cur_check}")
@@ -1333,6 +1482,11 @@ def import_workspace_bundle(
                 warnings.append(f"Staging removed. Could not sync import directory {dest}: {exc}")
 
     def verify_published_files() -> None:
+        verify_event_boundary()
+        for parent in unbound_challenge_parents:
+            with _open_verified_directory(parent, expected_directories, workspace_boundary=dest) as fd:
+                if _has_marker(parent, ".env", dir_fd=fd):
+                    raise ValueError(f"Destination gained an unverified event environment: {parent}")
         for path, original in created_files:
             with _open_verified_directory(path.parent, expected_directories, workspace_boundary=dest) as parent_fd:
                 actual = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
@@ -1386,6 +1540,7 @@ def import_workspace_bundle(
                 raise OSError("Insufficient file descriptors to publish workspace safely.") from exc
             raise
 
+        verify_event_boundary()
         # A newly restored config only becomes discoverable after the other files are in place.
         for target, rel_sub, name, identity in sorted(staged, key=lambda item: item[1] == WORKSPACE_CONFIG_FILENAME):
             if rel_sub == WORKSPACE_CONFIG_FILENAME:

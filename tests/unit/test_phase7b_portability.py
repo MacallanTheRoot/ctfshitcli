@@ -1278,6 +1278,9 @@ def test_export_redacts_known_secrets_in_all_metadata(tmp_path: Path) -> None:
         json.dumps({"flag": known_flag, "description": f"Saved {known_flag}. Authorization: Bearer\n{opaque}"}),
         encoding="utf-8",
     )
+    (first / "notes.md").write_text(
+        f"Saved answer: {known_flag[:5]}\b{known_flag[5:]}.\n", encoding="utf-8"
+    )
     bundle = tmp_path / "share.tar.gz"
     result = export_workspace_bundle(workspace, bundle)
     assert not result.errors
@@ -1303,14 +1306,14 @@ def test_export_checks_metadata_link_count_during_read(
     metadata = workspace / filename
     metadata.parent.mkdir(parents=True)
     metadata.write_text('{"event_name":"Synthetic"}', encoding="utf-8")
-    read_json = portability.read_safe_json_file
+    read_json = portability._read_export_json
 
-    def add_link_before_read(target: Path, **kwargs: Any) -> Any:
+    def add_link_before_read(target: Path, *args: Any, **kwargs: Any) -> Any:
         assert target == metadata
         os.link(target, tmp_path / "other-link")
-        return read_json(target, **kwargs)
+        return read_json(target, *args, **kwargs)
 
-    monkeypatch.setattr(portability, "read_safe_json_file", add_link_before_read)
+    monkeypatch.setattr(portability, "_read_export_json", add_link_before_read)
     result = export_workspace_bundle(workspace, tmp_path / "share.tar.gz")
 
     assert any("hardlinked file" in message for message in result.errors + result.warnings)
@@ -1502,3 +1505,99 @@ def test_export_masks_short_saved_answers_as_tokens(tmp_path: Path) -> None:
         }
         assert notes.read() == b"Use `[REDACTED]` for the answer.\n"
     assert not import_workspace_bundle(bundle, tmp_path / "restore", dry_run=True).errors
+
+
+@pytest.mark.parametrize("filename", ["notes.md", CHALLENGE_META_FILENAME])
+def test_export_ignores_files_in_replaced_source_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, filename: str
+) -> None:
+    from ctfshitcli.services import portability
+
+    source = tmp_path / "source"
+    parent = source / "Web"
+    parent.mkdir(parents=True)
+    original = tmp_path / "original"
+    content = '{"event_name":"Original"}'
+    (parent / filename).write_text(content, encoding="utf-8")
+    open_parent = portability._export_source_parent
+
+    def move_before_read(path: Path, *args: Any, **kwargs: Any) -> Any:
+        if path == parent:
+            parent.rename(original)
+            parent.mkdir()
+            (parent / filename).write_text('{"event_name":"Other fixture"}', encoding="utf-8")
+        return open_parent(path, *args, **kwargs)
+
+    monkeypatch.setattr(portability, "_export_source_parent", move_before_read)
+    bundle = tmp_path / "share.tar.gz"
+    result = export_workspace_bundle(source, bundle)
+
+    assert not result.errors
+    assert result.files_included == ()
+    assert result.skipped_entries
+    assert (original / filename).read_text(encoding="utf-8") == content
+    with tarfile.open(bundle) as archive:
+        assert archive.getnames() == ["manifest.json"]
+
+
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_export_reports_bundle_replaced_after_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, overwrite: bool
+) -> None:
+    from ctfshitcli.services import portability
+
+    source = tmp_path / "source"
+    source.mkdir()
+    output = tmp_path / "share.tar.gz"
+    preserved = tmp_path / "preserved.tar.gz"
+    if overwrite:
+        assert not export_workspace_bundle(source, output).errors
+    publish = os.replace if overwrite else portability._publish_file_no_replace
+
+    def publish_and_move(src: Path, dst: Path, **kwargs: int | None) -> None:
+        publish(src, dst, **kwargs)
+        output.rename(preserved)
+        output.write_bytes(b"Other process's fixture")
+
+    owner, method = (os, "replace") if overwrite else (portability, "_publish_file_no_replace")
+    monkeypatch.setattr(owner, method, publish_and_move)
+    result = export_workspace_bundle(source, output, overwrite=overwrite)
+
+    assert any("Could not verify published bundle" in error for error in result.errors)
+    assert not list(tmp_path.glob(".ctf_bundle_*"))
+    assert output.read_bytes() == b"Other process's fixture"
+    with tarfile.open(preserved) as archive:
+        assert archive.getnames() == ["manifest.json"]
+
+
+@pytest.mark.parametrize("authority", ["existing", "inherited", "new-nested", "env-only"])
+def test_import_rejects_unverified_event_destinations(tmp_path: Path, authority: str) -> None:
+    source = tmp_path / "source"
+    category = source / "Web"
+    category.mkdir(parents=True)
+    (category / CHALLENGE_META_FILENAME).write_text('{"id":7}', encoding="utf-8")
+    if authority == "new-nested":
+        (source / WORKSPACE_CONFIG_FILENAME).write_text('{"ctf_url":"https://example.invalid"}', encoding="utf-8")
+    bundle = tmp_path / "share.tar.gz"
+    assert not export_workspace_bundle(source, bundle).errors
+    restore = tmp_path / "restore"
+    restore.mkdir()
+    marker = restore / (".env" if authority == "env-only" else WORKSPACE_CONFIG_FILENAME)
+    marker.write_text("Synthetic configuration", encoding="utf-8")
+    destination = restore if authority in ("existing", "env-only") else restore / "child"
+
+    for dry_run in (True, False):
+        result = import_workspace_bundle(bundle, destination, dry_run=dry_run)
+        assert any("event" in error or "inside another workspace" in error for error in result.errors)
+        assert result.files_written == 0
+        assert list(restore.iterdir()) == [marker]
+        assert marker.read_text(encoding="utf-8") == "Synthetic configuration"
+
+
+def test_short_answer_lookup_preserves_boundaries_and_longest_token() -> None:
+    from ctfshitcli.services.portability import _mask_short_answers
+
+    answers = {str(value) for value in range(100, 1000)} | {"a", "a.b", "[R"}
+    assert _mask_short_answers("100 999 build100 a.b a [REDACTED]", answers) == (
+        "[REDACTED] [REDACTED] build100 [REDACTED] [REDACTED] [REDACTED]"
+    )
