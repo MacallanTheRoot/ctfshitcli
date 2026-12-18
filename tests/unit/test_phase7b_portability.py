@@ -1601,3 +1601,34 @@ def test_short_answer_lookup_preserves_boundaries_and_longest_token() -> None:
     assert _mask_short_answers("100 999 build100 a.b a [REDACTED]", answers) == (
         "[REDACTED] [REDACTED] build100 [REDACTED] [REDACTED] [REDACTED]"
     )
+
+
+@requires_live_import
+def test_import_detects_environment_created_in_new_challenge_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ctfshitcli.services import portability
+
+    source = tmp_path / "source"
+    challenge = source / "Web" / "fixture"
+    challenge.mkdir(parents=True)
+    (challenge / CHALLENGE_META_FILENAME).write_text('{"id":7}', encoding="utf-8")
+    bundle = tmp_path / "share.tar.gz"
+    assert not export_workspace_bundle(source, bundle).errors
+    restore = tmp_path / "restore"
+    restored = restore / "Web" / "fixture"
+    env_file = restored / ".env"
+    publish = portability._publish_file_no_replace
+
+    def publish_and_write_environment(src: Path, dst: Path, **kwargs: Any) -> None:
+        publish(src, dst, **kwargs)
+        env_file.write_text("Synthetic configuration", encoding="utf-8")
+
+    monkeypatch.setattr(portability, "_publish_file_no_replace", publish_and_write_environment)
+    result = import_workspace_bundle(bundle, restore)
+
+    assert any("unverified event environment" in error for error in result.errors)
+    assert result.files_written == 0
+    assert list(restored.iterdir()) == [env_file]
+    assert env_file.read_text(encoding="utf-8") == "Synthetic configuration"
+    assert not list(restore.glob(".ctf_import_tmp_*"))

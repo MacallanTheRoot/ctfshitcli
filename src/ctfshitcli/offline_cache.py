@@ -528,8 +528,8 @@ class OfflineCache:
         try:
             temp_dir = tempfile.TemporaryDirectory(prefix="ctf_cache_ro_")
         except OSError as exc:
-            raise OfflineCacheError(
-                "Read-only cache access requires writable temporary storage for its private snapshot."
+            raise OSError(
+                exc.errno, "Read-only cache access requires writable temporary storage for its private snapshot."
             ) from exc
         try:
             snap_path = Path(temp_dir.name) / CACHE_DB_FILENAME
@@ -552,8 +552,9 @@ class OfflineCache:
             except OSError:
                 pass
             if isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, errno.EROFS, errno.EDQUOT):
-                raise OfflineCacheError(
-                    "Could not write the private cache snapshot. Check temporary storage space and permissions."
+                raise OSError(
+                    exc.errno,
+                    "Could not write the private cache snapshot. Check temporary storage space and permissions.",
                 ) from exc
             raise
         self._temp_snapshot_dir = temp_dir

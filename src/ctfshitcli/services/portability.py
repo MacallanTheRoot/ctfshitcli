@@ -1339,6 +1339,10 @@ def import_workspace_bundle(
     unbound_challenge_parents: Set[Path] = set()
     for entry in planned:
         rel_sub = entry.arcname[len("workspace/") :]
+        check_env = entry.kind == "challenge_meta" and not has_event_url
+        lexical_target = dest / rel_sub
+        if check_env:
+            unbound_challenge_parents.update(parent for parent in lexical_target.parents if dest in parent.parents)
         cur_check = dest
         for seg in Path(rel_sub).parts[:-1]:
             cur_check /= seg
@@ -1349,10 +1353,8 @@ def import_workspace_bundle(
                 if not stat.S_ISDIR(directory_stat.st_mode):
                     raise ValueError(f"Import parent is not a directory: {cur_check}")
                 _require_no_nested_workspace(cur_check)
-                if entry.kind == "challenge_meta" and not has_event_url:
-                    if _has_marker(cur_check, ".env"):
-                        raise ValueError(f"Import cannot verify the challenge event against the destination environment: {cur_check}")
-                    unbound_challenge_parents.add(cur_check)
+                if check_env and _has_marker(cur_check, ".env"):
+                    raise ValueError(f"Import cannot verify the challenge event against the destination environment: {cur_check}")
                 original = expected_directories.setdefault(cur_check, directory_stat)
                 if not os.path.samestat(original, directory_stat):
                     raise ValueError(f"Import directory changed while planning: {cur_check}")
@@ -1366,7 +1368,6 @@ def import_workspace_bundle(
                     dry_run=dry_run,
                     errors=(str(exc),),
                 )
-        lexical_target = dest / rel_sub
         if os.path.lexists(lexical_target):
             conflicts.append(rel_sub)
             continue
@@ -1481,12 +1482,15 @@ def import_workspace_bundle(
             except OSError as exc:
                 warnings.append(f"Staging removed. Could not sync import directory {dest}: {exc}")
 
-    def verify_published_files() -> None:
+    def verify_publication_boundary() -> None:
         verify_event_boundary()
         for parent in unbound_challenge_parents:
             with _open_verified_directory(parent, expected_directories, workspace_boundary=dest) as fd:
                 if _has_marker(parent, ".env", dir_fd=fd):
                     raise ValueError(f"Destination gained an unverified event environment: {parent}")
+
+    def verify_published_files() -> None:
+        verify_publication_boundary()
         for path, original in created_files:
             with _open_verified_directory(path.parent, expected_directories, workspace_boundary=dest) as parent_fd:
                 actual = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
@@ -1540,7 +1544,7 @@ def import_workspace_bundle(
                 raise OSError("Insufficient file descriptors to publish workspace safely.") from exc
             raise
 
-        verify_event_boundary()
+        verify_publication_boundary()
         # A newly restored config only becomes discoverable after the other files are in place.
         for target, rel_sub, name, identity in sorted(staged, key=lambda item: item[1] == WORKSPACE_CONFIG_FILENAME):
             if rel_sub == WORKSPACE_CONFIG_FILENAME:
