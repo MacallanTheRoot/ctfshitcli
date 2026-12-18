@@ -1297,3 +1297,63 @@ async def test_watch_start_honors_workspace_opt_out_with_selected_environment(
     assert handler.workspace_discord_opt_out is True
     assert selected.discord_include_flag is True
     assert workspace_config.read_bytes() == original
+
+
+@pytest.mark.unit
+async def test_watcher_checks_event_binding_under_local_write_locks(
+    temp_workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ctfshitcli.workspace_manager import PORTABLE_EVENT_ORIGIN_KEY
+
+    monkeypatch.chdir(temp_workspace)
+    challenge = add_challenge("web/fixture", challenge_id=12, workspace_root=temp_workspace)["root"]
+    metadata = challenge / ".challenge.json"
+    original = json.loads(metadata.read_text(encoding="utf-8"))
+    original[PORTABLE_EVENT_ORIGIN_KEY] = resolve_config().ctf_url
+    metadata.write_text(json.dumps(original), encoding="utf-8")
+    replacement = {**original, PORTABLE_EVENT_ORIGIN_KEY: "https://other.example.invalid"}
+
+    async def local_fixture(challenge_id: int, value: str) -> dict[str, Any]:
+        metadata.write_text(json.dumps(replacement), encoding="utf-8")
+        return {"success": True, "data": {"status": "correct", "message": "Synthetic response"}}
+
+    client = AsyncMock(side_effect=local_fixture)
+    handler = _make_handler(temp_workspace, client)
+    await handler._execute_submission(
+        flag_path=challenge / "flag.txt",
+        flag="fixture",
+        challenge_id=12,
+        challenge_name="fixture",
+        category="web",
+        points=100,
+        dedup_key=(handler.event_identity, 12, "fixture"),
+        file_signature=None,
+        observed_at=100.0,
+    )
+    client.assert_awaited_once()
+    assert json.loads(metadata.read_text(encoding="utf-8")) == replacement
+    assert load_attempts_result(challenge).status == "missing"
+
+
+@pytest.mark.unit
+async def test_watcher_rejects_unverified_event_before_queueing(
+    temp_workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ctfshitcli.workspace_manager import PORTABLE_EVENT_ORIGIN_KEY
+
+    monkeypatch.chdir(temp_workspace)
+    challenge = add_challenge("web/fixture", challenge_id=12, workspace_root=temp_workspace)["root"]
+    metadata = challenge / ".challenge.json"
+    original = json.loads(metadata.read_text(encoding="utf-8"))
+    original[PORTABLE_EVENT_ORIGIN_KEY] = None
+    metadata.write_text(json.dumps(original), encoding="utf-8")
+    flag_file = challenge / "flag.txt"
+    flag_file.write_text("flag{fixture}", encoding="utf-8")
+    client = AsyncMock()
+    handler = _make_handler(temp_workspace, client)
+
+    handler._ingest_flag_file(flag_file, 100.0)
+
+    assert not handler._pending_submissions
+    assert not handler._dedup
+    client.assert_not_awaited()

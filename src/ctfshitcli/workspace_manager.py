@@ -67,11 +67,17 @@ MAX_CONFIG_JSON_BYTES = 1 * 1024 * 1024
 MAX_META_JSON_BYTES = 1 * 1024 * 1024
 
 
+def portable_event_binding(metadata: object) -> tuple[bool, object]:
+    if isinstance(metadata, dict) and PORTABLE_EVENT_ORIGIN_KEY in metadata:
+        return True, metadata[PORTABLE_EVENT_ORIGIN_KEY]
+    return False, None
+
+
 def portable_event_matches(metadata: object, event_url: Optional[str]) -> bool:
     """Verify restored challenge identity against the selected event."""
-    if not isinstance(metadata, dict) or PORTABLE_EVENT_ORIGIN_KEY not in metadata:
+    present, origin = portable_event_binding(metadata)
+    if not present:
         return True
-    origin = metadata[PORTABLE_EVENT_ORIGIN_KEY]
     if not isinstance(origin, str) or event_url is None:
         return False
     try:
@@ -703,6 +709,7 @@ def update_challenge_meta(
     challenge_dir: Optional[Path] = None,
     *,
     expected_challenge_id: Optional[int] = None,
+    expected_event_binding: Optional[tuple[bool, object]] = None,
     lock_timeout: Optional[float] = None,
     **kwargs,
 ) -> bool:
@@ -712,6 +719,7 @@ def update_challenge_meta(
     Args:
         challenge_dir:         Path to challenge directory. Defaults to cwd.
         expected_challenge_id: Optional challenge ID to validate under the same lock/dir_fd.
+        expected_event_binding: Optional portable event marker to validate under the same lock.
         lock_timeout:          Optional lock wait timeout in seconds.
         **kwargs:              Fields to update (e.g. solved=True, flag='flag{...}').
 
@@ -751,6 +759,8 @@ def update_challenge_meta(
                             f"Challenge identity mismatch in {CHALLENGE_META_FILENAME}: "
                             f"expected {expected_challenge_id}, got {actual_id!r}"
                         )
+                if expected_event_binding is not None and portable_event_binding(data) != expected_event_binding:
+                    raise ValueError("Challenge event binding changed before local update.")
                 data.update(kwargs)
                 payload = encode_bounded_json(
                     data,
@@ -791,6 +801,8 @@ def update_challenge_meta(
                         f"Challenge identity mismatch in {CHALLENGE_META_FILENAME}: "
                         f"expected {expected_challenge_id}, got {actual_id!r}"
                     )
+            if expected_event_binding is not None and portable_event_binding(data) != expected_event_binding:
+                raise ValueError("Challenge event binding changed before local update.")
             data.update(kwargs)
             payload = encode_bounded_json(
                 data,

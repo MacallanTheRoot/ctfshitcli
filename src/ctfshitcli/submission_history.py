@@ -47,6 +47,7 @@ from ctfshitcli.security import (
 )
 from ctfshitcli.submission_outcomes import SubmissionOutcome
 from ctfshitcli.ui_renderer import _safe_markup_text, console, render_info
+from ctfshitcli.workspace_manager import portable_event_binding
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +92,7 @@ def log_attempt(
     source: str = "submit",
     *,
     expected_challenge_id: Optional[int] = None,
+    expected_event_binding: Optional[tuple[bool, object]] = None,
     lock_timeout: Optional[float] = None,
 ) -> bool:
     """
@@ -153,10 +155,10 @@ def log_attempt(
             dir_fd = os.open(chal_dir.resolve(), os.O_RDONLY | o_dir | o_nofollow)
             try:
                 with directory_write_lock(chal_dir, dir_fd=dir_fd, timeout=lock_timeout):
-                    if expected_challenge_id is not None:
+                    if expected_challenge_id is not None or expected_event_binding is not None:
                         meta = read_safe_json_at_fd(dir_fd, ".challenge.json", max_bytes=MAX_META_JSON_BYTES)
                         actual_id = meta.get("id") if isinstance(meta, dict) else None
-                        if (
+                        if expected_challenge_id is not None and (
                             not isinstance(meta, dict)
                             or not isinstance(actual_id, int)
                             or isinstance(actual_id, bool)
@@ -168,6 +170,9 @@ def log_attempt(
                                 ATTEMPTS_FILENAME,
                                 chal_dir,
                             )
+                            return False
+                        if expected_event_binding is not None and portable_event_binding(meta) != expected_event_binding:
+                            logger.warning("Skipping %s write: challenge event binding changed", ATTEMPTS_FILENAME)
                             return False
                     try:
                         attempts = read_safe_json_at_fd(dir_fd, ATTEMPTS_FILENAME, max_bytes=MAX_ATTEMPTS_JSON_BYTES)
@@ -203,10 +208,10 @@ def log_attempt(
                 os.close(dir_fd)
         else:
             with directory_write_lock(chal_dir, timeout=lock_timeout):
-                if expected_challenge_id is not None:
+                if expected_challenge_id is not None or expected_event_binding is not None:
                     meta = read_safe_json_file(chal_dir / ".challenge.json", max_bytes=MAX_META_JSON_BYTES)
                     actual_id = meta.get("id") if isinstance(meta, dict) else None
-                    if (
+                    if expected_challenge_id is not None and (
                         not isinstance(meta, dict)
                         or not isinstance(actual_id, int)
                         or isinstance(actual_id, bool)
@@ -218,6 +223,9 @@ def log_attempt(
                             ATTEMPTS_FILENAME,
                             chal_dir,
                         )
+                        return False
+                    if expected_event_binding is not None and portable_event_binding(meta) != expected_event_binding:
+                        logger.warning("Skipping %s write: challenge event binding changed", ATTEMPTS_FILENAME)
                         return False
                 try:
                     attempts = read_safe_json_file(attempts_path, max_bytes=MAX_ATTEMPTS_JSON_BYTES)

@@ -61,6 +61,7 @@ __all__ = [
 ]
 
 PORTABILITY_FORMAT_VERSION = "1.0"
+_MAX_EVENT_DESTINATION_ENTRIES = 50_000
 _IMPORT_SUPPORTS_DIR_FD = (
     supports_dir_fd()
     and os.link in os.supports_dir_fd
@@ -914,6 +915,35 @@ def _verify_import_event_boundary(
         raise ValueError(f"Import cannot verify the challenge event against the destination environment: {destination}")
 
 
+def _check_event_config_destination(
+    destination: Path, *, allowed: Dict[Path, os.stat_result], staging: Optional[Path] = None
+) -> None:
+    """Refuse to put existing challenge state under a newly imported event."""
+    try:
+        destination.lstat()
+    except FileNotFoundError:
+        return
+    pending = [destination]
+    remaining = _MAX_EVENT_DESTINATION_ENTRIES
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                remaining -= 1
+                if remaining < 0:
+                    raise ValueError("Import destination is too large to verify existing challenge state.")
+                path = Path(entry.path)
+                if path == staging:
+                    continue
+                if entry.is_symlink():
+                    raise ValueError(f"Cannot verify event ownership through destination symlink: {path}")
+                if entry.name.lower() == CHALLENGE_META_FILENAME:
+                    identity = allowed.get(path)
+                    if identity is None or not os.path.samestat(identity, entry.stat(follow_symlinks=False)):
+                        raise ValueError(f"Destination already contains unverified challenge metadata: {path}")
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(path)
+
+
 def _write_import_file(directory: int, name: str, data: bytes, *, mode: int = 0o600) -> os.stat_result:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
     with os.fdopen(os.open(name, flags, mode, dir_fd=directory), "wb") as handle:
@@ -1444,6 +1474,15 @@ def import_workspace_bundle(
             errors=(f"Import aborted: {len(conflicts)} destination conflict(s) exist (no files overwritten).",),
         )
 
+    if installs_config:
+        try:
+            _check_event_config_destination(dest, allowed={})
+        except (OSError, ValueError) as exc:
+            return WorkspaceImportResult(
+                bundle_path=bundle, destination_root=dest, format_version=PORTABILITY_FORMAT_VERSION,
+                dry_run=dry_run, files_planned=tuple(planned), errors=(str(exc),),
+            )
+
     for target, rel_sub, _ in target_pairs:
         if any(os.path.normcase(str(parent)) in seen_target_keys for parent in target.parents):
             return WorkspaceImportResult(
@@ -1587,6 +1626,7 @@ def import_workspace_bundle(
         for target, rel_sub, name, identity in sorted(staged, key=lambda item: item[1] == WORKSPACE_CONFIG_FILENAME):
             if rel_sub == WORKSPACE_CONFIG_FILENAME:
                 verify_published_files()
+                _check_event_config_destination(dest, allowed=dict(created_files), staging=staging_dir)
             with _open_verified_directory(target.parent, expected_directories, workspace_boundary=dest):
                 parent_fd = rollback_directories[target.parent]
                 created_files.append((target, identity))

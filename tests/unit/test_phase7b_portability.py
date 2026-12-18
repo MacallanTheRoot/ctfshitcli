@@ -1734,3 +1734,24 @@ def test_import_checks_total_size_after_recording_event_binding(
         assert result.files_written == 0
         assert not destination.exists()
         assert stamped == 1
+
+
+def test_event_config_import_refuses_existing_unverified_challenge(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / WORKSPACE_CONFIG_FILENAME).write_text(
+        '{"ctf_url":"https://example.invalid"}', encoding="utf-8"
+    )
+    bundle = tmp_path / "share.tar.gz"
+    assert not export_workspace_bundle(source, bundle).errors
+    restore = tmp_path / "restore"
+    existing = restore / "Legacy" / "fixture" / CHALLENGE_META_FILENAME
+    existing.parent.mkdir(parents=True)
+    material = b'{"id":17,"name":"Existing workspace data"}'
+    existing.write_bytes(material)
+    for dry_run in (True, False):
+        result = import_workspace_bundle(bundle, restore, dry_run=dry_run)
+        assert any("unverified challenge metadata" in error for error in result.errors)
+        assert result.files_written == 0
+        assert existing.read_bytes() == material
+        assert not (restore / WORKSPACE_CONFIG_FILENAME).exists()
