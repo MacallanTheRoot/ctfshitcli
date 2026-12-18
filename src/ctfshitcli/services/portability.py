@@ -928,12 +928,12 @@ def _check_event_config_destination(
     while pending:
         with os.scandir(pending.pop()) as entries:
             for entry in entries:
-                remaining -= 1
-                if remaining < 0:
-                    raise ValueError("Import destination is too large to verify existing challenge state.")
                 path = Path(entry.path)
                 if path == staging:
                     continue
+                remaining -= 1
+                if remaining < 0:
+                    raise ValueError("Import destination is too large to verify existing challenge state.")
                 if entry.is_symlink():
                     raise ValueError(f"Cannot verify event ownership through destination symlink: {path}")
                 if entry.name.lower() == CHALLENGE_META_FILENAME:

@@ -1635,6 +1635,37 @@ def test_import_detects_environment_created_in_new_challenge_parent(
 
 
 @requires_live_import
+@pytest.mark.parametrize("limit", [1, 2])
+def test_import_excludes_its_staging_directory_from_event_destination_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: int
+) -> None:
+    from ctfshitcli.services import portability
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / WORKSPACE_CONFIG_FILENAME).write_text('{"ctf_url":"https://fixture.example.invalid"}', encoding="utf-8")
+    bundle = tmp_path / "share.tar.gz"
+    assert not export_workspace_bundle(source, bundle).errors
+    destination = tmp_path / "destination"
+    destination.mkdir()
+    original_files = (destination / "a.txt", destination / "b.txt")
+    for path in original_files:
+        path.write_text("Existing file", encoding="utf-8")
+    monkeypatch.setattr(portability, "_MAX_EVENT_DESTINATION_ENTRIES", limit)
+
+    for dry_run in (True, False):
+        result = import_workspace_bundle(bundle, destination, dry_run=dry_run)
+        if limit == 2:
+            assert not result.errors
+        else:
+            assert any("too large to verify" in error for error in result.errors)
+            assert result.files_written == 0
+        assert all(path.read_text(encoding="utf-8") == "Existing file" for path in original_files)
+    assert (destination / WORKSPACE_CONFIG_FILENAME).exists() == (limit == 2)
+    assert not list(destination.glob(".ctf_import_tmp_*"))
+
+
+@requires_live_import
 @pytest.mark.parametrize("include_setting", ["", "DISCORD_INCLUDE_FLAG=\n", "DISCORD_INCLUDE_FLAG=true\n"])
 def test_config_only_import_keeps_discord_opt_out_through_default_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, include_setting: str

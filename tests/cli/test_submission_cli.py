@@ -249,7 +249,10 @@ def test_submit_auto_id_requires_matching_explicit_environment(
         assert "selected --env" in result.output
 
 
-@pytest.mark.parametrize("scenario", ["different-event", "unknown-event", "changed-local-id", "local-removed"])
+@pytest.mark.parametrize("scenario", [
+    "different-event", "unknown-event", "changed-local-id", "local-removed", "detached", "detached-inferred",
+    "detached-bound",
+])
 def test_submit_preserves_nonmatching_local_metadata(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
 ) -> None:
@@ -259,16 +262,22 @@ def test_submit_preserves_nonmatching_local_metadata(
     from ctfshitcli.flag_submitter import FlagSubmitter
     from ctfshitcli.models import FlagSubmissionResult
     from ctfshitcli.submission_outcomes import SubmissionOutcome
+    from ctfshitcli.workspace_manager import PORTABLE_EVENT_ORIGIN_KEY
 
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     init_workspace(workspace, "https://original.example.invalid", "ctfd_synthetic_token", "Fixture")
     challenge = add_challenge("web/fixture", challenge_id=12, workspace_root=workspace)["root"]
     metadata = challenge / ".challenge.json"
-    original = metadata.read_bytes()
     env_file = tmp_path / "other.env"
+    if scenario == "detached-bound":
+        bound = {**json.loads(metadata.read_bytes()), PORTABLE_EVENT_ORIGIN_KEY: "https://other.example.invalid"}
+        metadata.write_text(json.dumps(bound), encoding="utf-8")
+    if scenario.startswith("detached"):
+        (workspace / ".ctf_config.json").unlink()
     if scenario == "unknown-event":
         (workspace / ".ctf_config.json").write_text('{"ctf_name":"Legacy fixture"}', encoding="utf-8")
+    original = metadata.read_bytes()
     env_host = "original" if scenario in ("changed-local-id", "local-removed") else "other"
     env_file.write_text(f"CTF_URL=https://{env_host}.example.invalid\nCTF_TOKEN=ctfd_fixture_only\n", encoding="utf-8")
     monkeypatch.chdir(challenge)
@@ -290,7 +299,8 @@ def test_submit_preserves_nonmatching_local_metadata(
 
     monkeypatch.setattr(cli_context, "make_client", fake_client)
     monkeypatch.setattr(FlagSubmitter, "submit_single_flag", fake_submit)
-    result = CliRunner().invoke(cli, ["--env", str(env_file), "submit", "fixture", "--id", "12"])
+    id_option = [] if scenario == "detached-inferred" else ["--id", "12"]
+    result = CliRunner().invoke(cli, ["--env", str(env_file), "submit", "fixture", *id_option])
 
     assert result.exit_code == EXIT_OK, result.output
     if scenario == "changed-local-id":
@@ -299,7 +309,58 @@ def test_submit_preserves_nonmatching_local_metadata(
     elif scenario == "local-removed":
         assert "metadata disappeared after submission" in result.output
         assert not metadata.exists()
+    elif scenario == "detached-bound":
+        assert json.loads(metadata.read_bytes())["solved"] is True
+        assert (challenge / ATTEMPTS_FILENAME).is_file()
+        return
     else:
         assert "Local submission files are preserved" in result.output
         assert metadata.read_bytes() == original
     assert not (challenge / ATTEMPTS_FILENAME).exists()
+
+
+@pytest.mark.parametrize("outcome_name", ["CORRECT", "ALREADY_SOLVED"])
+def test_submit_rechecks_event_binding_at_local_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome_name: str
+) -> None:
+    from contextlib import asynccontextmanager
+
+    from ctfshitcli import cli_context
+    from ctfshitcli.flag_submitter import FlagSubmitter
+    from ctfshitcli.models import FlagSubmissionResult
+    from ctfshitcli.services import submissions
+    from ctfshitcli.submission_outcomes import SubmissionOutcome
+    from ctfshitcli.workspace_manager import PORTABLE_EVENT_ORIGIN_KEY
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    origin = "https://original.example.invalid"
+    init_workspace(workspace, origin, "ctfd_synthetic_token", "Fixture")
+    challenge = add_challenge("web/fixture", challenge_id=12, workspace_root=workspace)["root"]
+    metadata = challenge / ".challenge.json"
+    original = json.loads(metadata.read_bytes())
+    metadata.write_text(json.dumps({**original, PORTABLE_EVENT_ORIGIN_KEY: origin}), encoding="utf-8")
+    replacement = json.dumps({**original, PORTABLE_EVENT_ORIGIN_KEY: "https://other.example.invalid"})
+    monkeypatch.chdir(challenge)
+    persist = submissions.persist_local_submission_result
+
+    @asynccontextmanager
+    async def fake_client(config: object):
+        yield None
+
+    async def fake_submit(self: FlagSubmitter, challenge_id: int, flag: str) -> FlagSubmissionResult:
+        return FlagSubmissionResult(challenge_id, "Fixture", flag, success=True, outcome=SubmissionOutcome[outcome_name])
+
+    def replace_before_write(**kwargs):
+        metadata.write_text(replacement, encoding="utf-8")
+        return persist(**kwargs)
+
+    monkeypatch.setattr(cli_context, "make_client", fake_client)
+    monkeypatch.setattr(FlagSubmitter, "submit_single_flag", fake_submit)
+    monkeypatch.setattr(submissions, "persist_local_submission_result", replace_before_write)
+    result = CliRunner().invoke(cli, ["submit", "fixture"])
+
+    assert result.exit_code == EXIT_OK, result.output
+    assert metadata.read_text(encoding="utf-8") == replacement
+    assert not (challenge / ATTEMPTS_FILENAME).exists()
+    assert "event binding changed before local update" in result.output

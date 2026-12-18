@@ -316,6 +316,7 @@ class ChallengeIdentityResolution:
     local_dir_matches: bool
     cwd_challenge_id: Optional[int]
     mismatch_warning: Optional[str] = None
+    event_binding: Tuple[bool, object] = (False, None)
 
 
 @dataclass(frozen=True)

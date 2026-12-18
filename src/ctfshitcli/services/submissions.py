@@ -74,6 +74,7 @@ def resolve_submission_target(
         local_dir_matches=local_dir_matches,
         cwd_challenge_id=valid_cwd_id,
         mismatch_warning=mismatch_warning,
+        event_binding=workspace_manager.portable_event_binding(cwd_meta),
     )
 
 
@@ -92,6 +93,7 @@ def persist_local_submission_result(
     challenge_id: int,
     flag: str,
     submission: FlagSubmissionResult,
+    expected_event_binding: Optional[Tuple[bool, object]] = None,
 ) -> Tuple[bool, Optional[bool], Tuple[str, ...]]:
     """Persist attempts.json and conditional .challenge.json updates for a matching directory."""
     from ctfshitcli import submission_history
@@ -106,6 +108,7 @@ def persist_local_submission_result(
         message=submission.message or submission.error or "",
         source="submit",
         expected_challenge_id=challenge_id,
+        expected_event_binding=expected_event_binding,
     )
     submission.local_history_persisted = persisted_hist
     if not persisted_hist:
@@ -118,6 +121,7 @@ def persist_local_submission_result(
                 updated = workspace_manager.update_challenge_meta(
                     challenge_dir=challenge_dir,
                     expected_challenge_id=challenge_id,
+                    expected_event_binding=expected_event_binding,
                     solved=True,
                     flag=flag,
                 )
@@ -126,6 +130,7 @@ def persist_local_submission_result(
                 updated = workspace_manager.update_challenge_meta(
                     challenge_dir=challenge_dir,
                     expected_challenge_id=challenge_id,
+                    expected_event_binding=expected_event_binding,
                     solved=True,
                 )
             metadata_persisted = updated
@@ -150,6 +155,7 @@ async def submit_manual_flag(
     event_url: Optional[str] = None,
     allow_local_persistence: bool = True,
     require_local_match: bool = False,
+    expected_event_binding: Optional[Tuple[bool, object]] = None,
     on_remote_result: Optional[Callable[[FlagSubmissionResult], None]] = None,
 ) -> ManualSubmissionResult:
     """Execute manual flag submission and conditional local persistence."""
@@ -173,17 +179,23 @@ async def submit_manual_flag(
     mismatch_warning = target.mismatch_warning
     if local_dir_matches:
         local_target = resolve_submission_target(target.challenge_id, cwd=effective_cwd, event_url=event_url)
-        local_dir_matches = local_target.local_dir_matches
-        if not local_dir_matches:
+        binding_changed = local_target.event_binding != target.event_binding or (
+            expected_event_binding is not None and expected_event_binding != target.event_binding
+        )
+        local_dir_matches = local_target.local_dir_matches and not binding_changed
+        if not local_target.local_dir_matches:
             mismatch_warning = local_target.mismatch_warning or (
                 "Skipped local history because challenge metadata disappeared after submission."
             )
+        elif binding_changed:
+            mismatch_warning = "Skipped local updates because the challenge event binding changed."
     if local_dir_matches:
         local_history_persisted, local_metadata_persisted, local_warnings = persist_local_submission_result(
             challenge_dir=effective_cwd,
             challenge_id=target.challenge_id,
             flag=formatted_flag,
             submission=submission,
+            expected_event_binding=target.event_binding,
         )
 
     return ManualSubmissionResult(
