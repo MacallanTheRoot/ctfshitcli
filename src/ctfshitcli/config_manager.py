@@ -28,6 +28,7 @@ from dotenv import dotenv_values
 from pydantic import BaseModel, Field, field_validator
 
 from ctfshitcli.config_validators import (
+    MAX_WORKSPACE_CONFIG_BYTES as MAX_WORKSPACE_CONFIG_BYTES,
     _VALID_LOG_LEVELS as _VALID_LOG_LEVELS,
     _has_control_chars as _has_control_chars,
     _parse_config_int as _parse_config_int,
@@ -53,7 +54,6 @@ from ctfshitcli.security import (
 logger = logging.getLogger(__name__)
 
 MAX_ENV_FILE_BYTES = 1 * 1024 * 1024
-MAX_WORKSPACE_CONFIG_BYTES = 1 * 1024 * 1024
 
 
 # WorkspaceConfigError is re-exported from ctfshitcli.exceptions

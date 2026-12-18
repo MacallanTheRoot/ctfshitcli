@@ -29,6 +29,17 @@ requires_live_import = pytest.mark.skipif(
 )
 
 
+def test_portability_does_not_load_pydantic_for_the_runtime_config_limit() -> None:
+    script = (
+        "import sys; "
+        "from ctfshitcli.services import portability; "
+        "assert 'pydantic' not in sys.modules; "
+        "from ctfshitcli.config_manager import MAX_WORKSPACE_CONFIG_BYTES; "
+        "assert portability.MAX_WORKSPACE_CONFIG_BYTES == MAX_WORKSPACE_CONFIG_BYTES"
+    )
+    subprocess.run([sys.executable, "-c", script], check=True)
+
+
 def _build_tar(path: Path, files: Dict[str, bytes]) -> None:
     with tarfile.open(path, "w:gz") as tf:
         for name, data in files.items():

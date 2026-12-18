@@ -15,6 +15,7 @@ from ctfshitcli.security import (
 
 logger = logging.getLogger(__name__)
 
+MAX_WORKSPACE_CONFIG_BYTES = 1024 * 1024
 _VALID_LOG_LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "ERROR"})
 
 

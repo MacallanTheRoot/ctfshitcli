@@ -23,8 +23,11 @@ from urllib.parse import urlsplit, urlunsplit
 from dotenv import dotenv_values
 
 from ctfshitcli import __version__
-from ctfshitcli.config_manager import MAX_WORKSPACE_CONFIG_BYTES
-from ctfshitcli.config_validators import validate_ctf_url_value, validate_discord_include_flag_value
+from ctfshitcli.config_validators import (
+    MAX_WORKSPACE_CONFIG_BYTES,
+    validate_ctf_url_value,
+    validate_discord_include_flag_value,
+)
 from ctfshitcli.models import (
     BundleFileEntry,
     PortabilityLimits,
