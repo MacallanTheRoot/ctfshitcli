@@ -1666,6 +1666,43 @@ def test_import_excludes_its_staging_directory_from_event_destination_limit(
 
 
 @requires_live_import
+@pytest.mark.parametrize("replace_staging", [False, True])
+def test_import_stops_before_event_config_if_staging_directory_moves(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replace_staging: bool
+) -> None:
+    from ctfshitcli.services import portability
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / WORKSPACE_CONFIG_FILENAME).write_text('{"ctf_url":"https://fixture.example.invalid"}', encoding="utf-8")
+    bundle = tmp_path / "share.tar.gz"
+    assert not export_workspace_bundle(source, bundle).errors
+    destination = tmp_path / "destination"
+    destination.mkdir()
+    moved_staging = tmp_path / "moved-staging"
+    sync_directory = portability._sync_import_directory
+
+    def move_staging_after_sync(fd: int) -> None:
+        sync_directory(fd)
+        if not moved_staging.exists():
+            staging = next(destination.glob(".ctf_import_tmp_*"))
+            staging.rename(moved_staging)
+            if replace_staging:
+                staging.mkdir()
+                (staging / "other.txt").write_text("Existing file", encoding="utf-8")
+
+    monkeypatch.setattr(portability, "_sync_import_directory", move_staging_after_sync)
+    result = import_workspace_bundle(bundle, destination)
+
+    assert result.files_written == 0
+    assert not (destination / WORKSPACE_CONFIG_FILENAME).exists()
+    change = "changed" if replace_staging else "disappeared"
+    assert any(f"staging directory {change} before event configuration publication" in error for error in result.errors)
+    if replace_staging:
+        assert next(destination.glob(".ctf_import_tmp_*/other.txt")).read_text(encoding="utf-8") == "Existing file"
+
+
+@requires_live_import
 @pytest.mark.parametrize("include_setting", ["", "DISCORD_INCLUDE_FLAG=\n", "DISCORD_INCLUDE_FLAG=true\n"])
 def test_config_only_import_keeps_discord_opt_out_through_default_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, include_setting: str

@@ -251,7 +251,7 @@ def test_submit_auto_id_requires_matching_explicit_environment(
 
 @pytest.mark.parametrize("scenario", [
     "different-event", "unknown-event", "changed-local-id", "local-removed", "detached", "detached-inferred",
-    "detached-bound",
+    "detached-bound", "detached-tr",
 ])
 def test_submit_preserves_nonmatching_local_metadata(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
@@ -300,7 +300,8 @@ def test_submit_preserves_nonmatching_local_metadata(
     monkeypatch.setattr(cli_context, "make_client", fake_client)
     monkeypatch.setattr(FlagSubmitter, "submit_single_flag", fake_submit)
     id_option = [] if scenario == "detached-inferred" else ["--id", "12"]
-    result = CliRunner().invoke(cli, ["--env", str(env_file), "submit", "fixture", *id_option])
+    lang_option = ["--lang", "tr"] if scenario == "detached-tr" else []
+    result = CliRunner().invoke(cli, [*lang_option, "--env", str(env_file), "submit", "fixture", *id_option])
 
     assert result.exit_code == EXIT_OK, result.output
     if scenario == "changed-local-id":
@@ -314,7 +315,10 @@ def test_submit_preserves_nonmatching_local_metadata(
         assert (challenge / ATTEMPTS_FILENAME).is_file()
         return
     else:
-        assert "Local submission files are preserved" in result.output
+        expected_warning = (
+            "Yerel gönderim dosyaları korunur" if scenario == "detached-tr" else "Local submission files are preserved"
+        )
+        assert expected_warning in result.output
         assert metadata.read_bytes() == original
     assert not (challenge / ATTEMPTS_FILENAME).exists()
 

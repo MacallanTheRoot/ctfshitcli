@@ -916,20 +916,29 @@ def _verify_import_event_boundary(
 
 
 def _check_event_config_destination(
-    destination: Path, *, allowed: Dict[Path, os.stat_result], staging: Optional[Path] = None
+    destination: Path,
+    *,
+    allowed: Dict[Path, os.stat_result],
+    staging: Optional[Tuple[Path, os.stat_result]] = None,
 ) -> None:
     """Refuse to put existing challenge state under a newly imported event."""
     try:
         destination.lstat()
     except FileNotFoundError:
-        return
+        if staging is None:
+            return
+        raise
     pending = [destination]
     remaining = _MAX_EVENT_DESTINATION_ENTRIES
+    staging_verified = staging is None
     while pending:
         with os.scandir(pending.pop()) as entries:
             for entry in entries:
                 path = Path(entry.path)
-                if path == staging:
+                if staging is not None and path == staging[0]:
+                    if not os.path.samestat(staging[1], entry.stat(follow_symlinks=False)):
+                        raise ValueError("Import staging directory changed before event configuration publication.")
+                    staging_verified = True
                     continue
                 remaining -= 1
                 if remaining < 0:
@@ -942,6 +951,8 @@ def _check_event_config_destination(
                         raise ValueError(f"Destination already contains unverified challenge metadata: {path}")
                 if entry.is_dir(follow_symlinks=False):
                     pending.append(path)
+    if not staging_verified:
+        raise ValueError("Import staging directory disappeared before event configuration publication.")
 
 
 def _write_import_file(directory: int, name: str, data: bytes, *, mode: int = 0o600) -> os.stat_result:
@@ -1626,7 +1637,9 @@ def import_workspace_bundle(
         for target, rel_sub, name, identity in sorted(staged, key=lambda item: item[1] == WORKSPACE_CONFIG_FILENAME):
             if rel_sub == WORKSPACE_CONFIG_FILENAME:
                 verify_published_files()
-                _check_event_config_destination(dest, allowed=dict(created_files), staging=staging_dir)
+                _check_event_config_destination(
+                    dest, allowed=dict(created_files), staging=(staging_dir, staging_identity)
+                )
             with _open_verified_directory(target.parent, expected_directories, workspace_boundary=dest):
                 parent_fd = rollback_directories[target.parent]
                 created_files.append((target, identity))
