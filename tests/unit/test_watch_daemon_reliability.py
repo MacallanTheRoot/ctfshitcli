@@ -1262,3 +1262,38 @@ async def test_watcher_rejects_unbound_or_different_restored_event_before_post(
     assert state == WatcherSubmissionState.CANCELLED_BEFORE_SUBMISSION
     client.assert_not_awaited()
     assert json.loads(metadata.read_text(encoding="utf-8")) == original
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("include_setting", ["", "DISCORD_INCLUDE_FLAG=true\n"])
+async def test_watch_start_honors_workspace_opt_out_with_selected_environment(
+    temp_workspace: Path, monkeypatch: pytest.MonkeyPatch, include_setting: str
+) -> None:
+    from ctfshitcli import watch_daemon
+    from ctfshitcli.config_manager import load_from_env
+
+    workspace_config = temp_workspace / ".ctf_config.json"
+    config = json.loads(workspace_config.read_text(encoding="utf-8"))
+    config["discord_include_flag"] = False
+    workspace_config.write_text(json.dumps(config), encoding="utf-8")
+    original = workspace_config.read_bytes()
+    env_file = temp_workspace / "selected.env"
+    env_file.write_text(
+        f"CTF_URL={config['ctf_url']}\nCTF_TOKEN=ctfd_fixture_only\n{include_setting}", encoding="utf-8"
+    )
+    monkeypatch.delenv("DISCORD_INCLUDE_FLAG", raising=False)
+    selected = load_from_env(env_file)
+    assert selected.discord_include_flag is True
+    observer = MagicMock()
+    monkeypatch.setattr(watch_daemon, "Observer", lambda: observer)
+    stop = asyncio.Event()
+    stop.set()
+
+    await watch_daemon.start_watch_daemon(
+        temp_workspace, MagicMock(), selected, workspace_root=temp_workspace, stop_event=stop
+    )
+
+    handler = observer.schedule.call_args.args[0]
+    assert handler.workspace_discord_opt_out is True
+    assert selected.discord_include_flag is True
+    assert workspace_config.read_bytes() == original

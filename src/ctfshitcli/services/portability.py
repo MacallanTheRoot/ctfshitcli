@@ -1307,6 +1307,15 @@ def import_workspace_bundle(
     has_event_url = event_url is not None
 
     # Preserve the archived ID for inspection and carry its provenance to operational consumers.
+    installed_bytes = sum(len(member_bytes[entry.arcname]) for entry in planned)
+    installed_size_error = (
+        f"Installed metadata and files exceed the total size limit of {active_limits.max_total_bytes} bytes."
+    )
+    if installed_bytes > active_limits.max_total_bytes:
+        return WorkspaceImportResult(
+            bundle_path=bundle, destination_root=dest, format_version=PORTABILITY_FORMAT_VERSION,
+            dry_run=dry_run, files_planned=tuple(planned), errors=(installed_size_error,),
+        )
     for entry in planned:
         if entry.kind != "challenge_meta":
             continue
@@ -1319,14 +1328,13 @@ def import_workspace_bundle(
                 dry_run=dry_run, files_planned=tuple(planned),
                 errors=(f"Stamped challenge metadata exceeds the installed size limit: {entry.arcname}",),
             )
+        installed_bytes += len(payload) - len(member_bytes[entry.arcname])
+        if installed_bytes > active_limits.max_total_bytes:
+            return WorkspaceImportResult(
+                bundle_path=bundle, destination_root=dest, format_version=PORTABILITY_FORMAT_VERSION,
+                dry_run=dry_run, files_planned=tuple(planned), errors=(installed_size_error,),
+            )
         member_bytes[entry.arcname] = payload
-
-    if sum(len(member_bytes[entry.arcname]) for entry in planned) > active_limits.max_total_bytes:
-        return WorkspaceImportResult(
-            bundle_path=bundle, destination_root=dest, format_version=PORTABILITY_FORMAT_VERSION,
-            dry_run=dry_run, files_planned=tuple(planned),
-            errors=(f"Installed metadata and files exceed the total size limit of {active_limits.max_total_bytes} bytes.",),
-        )
 
     def verify_event_boundary() -> None:
         _verify_import_event_boundary(

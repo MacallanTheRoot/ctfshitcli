@@ -249,8 +249,9 @@ def test_submit_auto_id_requires_matching_explicit_environment(
         assert "selected --env" in result.output
 
 
-def test_submit_explicit_other_event_preserves_same_id_local_metadata(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("scenario", ["different-event", "unknown-event", "changed-local-id", "local-removed"])
+def test_submit_preserves_nonmatching_local_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
 ) -> None:
     from contextlib import asynccontextmanager
 
@@ -266,8 +267,12 @@ def test_submit_explicit_other_event_preserves_same_id_local_metadata(
     metadata = challenge / ".challenge.json"
     original = metadata.read_bytes()
     env_file = tmp_path / "other.env"
-    env_file.write_text("CTF_URL=https://other.example.invalid\nCTF_TOKEN=ctfd_fixture_only\n", encoding="utf-8")
+    if scenario == "unknown-event":
+        (workspace / ".ctf_config.json").write_text('{"ctf_name":"Legacy fixture"}', encoding="utf-8")
+    env_host = "original" if scenario in ("changed-local-id", "local-removed") else "other"
+    env_file.write_text(f"CTF_URL=https://{env_host}.example.invalid\nCTF_TOKEN=ctfd_fixture_only\n", encoding="utf-8")
     monkeypatch.chdir(challenge)
+    refreshed = json.dumps({**json.loads(original), "id": 13}).encode("utf-8")
 
     @asynccontextmanager
     async def fake_client(config: object):
@@ -275,6 +280,10 @@ def test_submit_explicit_other_event_preserves_same_id_local_metadata(
 
     async def fake_submit(self: FlagSubmitter, challenge_id: int, flag: str) -> FlagSubmissionResult:
         assert challenge_id == 12
+        if scenario == "changed-local-id":
+            metadata.write_bytes(refreshed)
+        elif scenario == "local-removed":
+            metadata.unlink()
         return FlagSubmissionResult(
             challenge_id, "Other fixture", flag, success=True, correct=True, outcome=SubmissionOutcome.CORRECT
         )
@@ -284,6 +293,13 @@ def test_submit_explicit_other_event_preserves_same_id_local_metadata(
     result = CliRunner().invoke(cli, ["--env", str(env_file), "submit", "fixture", "--id", "12"])
 
     assert result.exit_code == EXIT_OK, result.output
-    assert "Local submission files are preserved" in result.output
-    assert metadata.read_bytes() == original
+    if scenario == "changed-local-id":
+        assert "belongs to challenge #13" in result.output
+        assert metadata.read_bytes() == refreshed
+    elif scenario == "local-removed":
+        assert "metadata disappeared after submission" in result.output
+        assert not metadata.exists()
+    else:
+        assert "Local submission files are preserved" in result.output
+        assert metadata.read_bytes() == original
     assert not (challenge / ATTEMPTS_FILENAME).exists()

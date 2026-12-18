@@ -69,7 +69,7 @@ def cmd_submit(ctx, flag, challenge_id):
     if workspace is not None:
         try:
             settings = load_workspace_config(workspace)
-            event_matches = "ctf_url" not in settings or (
+            event_matches = "ctf_url" in settings and (
                 parse_http_origin(settings["ctf_url"], allow_userinfo=True)
                 == parse_http_origin(config.ctf_url, allow_userinfo=True)
             )
@@ -135,6 +135,9 @@ def cmd_submit(ctx, flag, challenge_id):
                 render_warning("History Warning", warn)
             else:
                 render_warning("Metadata Warning", warn)
+
+        if result.mismatch_warning and result.mismatch_warning != target.mismatch_warning:
+            render_warning("Local Challenge Mismatch", result.mismatch_warning)
 
         if result.local_metadata_persisted:
             console.print("[dim green]  ↳ .challenge.json marked solved[/dim green]")

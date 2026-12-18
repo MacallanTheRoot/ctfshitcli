@@ -1699,7 +1699,12 @@ def test_restored_ids_require_their_recorded_event_for_automatic_targeting(
         assert inferred.auto_detected and inferred.local_dir_matches
 
 
-def test_import_checks_total_size_after_recording_event_binding(tmp_path: Path) -> None:
+def test_import_checks_total_size_after_recording_event_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ctfshitcli.services import portability
+    from ctfshitcli.workspace_manager import PORTABLE_EVENT_ORIGIN_KEY
+
     source = tmp_path / "source"
     category = source / "Web"
     category.mkdir(parents=True)
@@ -1711,9 +1716,21 @@ def test_import_checks_total_size_after_recording_event_binding(tmp_path: Path) 
     assert not exported.errors
     limits = PortabilityLimits(max_total_bytes=exported.total_bytes)
     destination = tmp_path / "restored"
+    original_dumps = json.dumps
+    stamped = 0
+
+    def observe_stamps(payload: Any, **kwargs: Any) -> str:
+        nonlocal stamped
+        if isinstance(payload, dict) and PORTABLE_EVENT_ORIGIN_KEY in payload:
+            stamped += 1
+        return original_dumps(payload, **kwargs)
+
+    monkeypatch.setattr(portability.json, "dumps", observe_stamps)
 
     for dry_run in (True, False):
+        stamped = 0
         result = import_workspace_bundle(bundle, destination, dry_run=dry_run, limits=limits)
         assert any("Installed metadata and files exceed the total size limit" in error for error in result.errors)
         assert result.files_written == 0
         assert not destination.exists()
+        assert stamped == 1

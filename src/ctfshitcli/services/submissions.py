@@ -169,11 +169,15 @@ async def submit_manual_flag(
     local_history_persisted: Optional[bool] = None
     local_metadata_persisted: Optional[bool] = None
     local_warnings: Tuple[str, ...] = ()
-    local_target = target
     local_dir_matches = allow_local_persistence and target.local_dir_matches
+    mismatch_warning = target.mismatch_warning
     if local_dir_matches:
         local_target = resolve_submission_target(target.challenge_id, cwd=effective_cwd, event_url=event_url)
         local_dir_matches = local_target.local_dir_matches
+        if not local_dir_matches:
+            mismatch_warning = local_target.mismatch_warning or (
+                "Skipped local history because challenge metadata disappeared after submission."
+            )
     if local_dir_matches:
         local_history_persisted, local_metadata_persisted, local_warnings = persist_local_submission_result(
             challenge_dir=effective_cwd,
@@ -188,7 +192,7 @@ async def submit_manual_flag(
         auto_formatted=auto_formatted,
         formatted_flag=formatted_flag,
         local_dir_matches=local_dir_matches,
-        mismatch_warning=local_target.mismatch_warning or target.mismatch_warning,
+        mismatch_warning=mismatch_warning,
         local_history_persisted=local_history_persisted,
         local_metadata_persisted=local_metadata_persisted,
         local_warnings=local_warnings,
