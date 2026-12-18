@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
 
 from ctfshitcli import workspace_manager
+from ctfshitcli.i18n import t
 from ctfshitcli.models import (
     BulkSubmissionWorkflowResult,
     ChallengeIdentityResolution,
@@ -47,7 +48,7 @@ def resolve_submission_target(
     if cid is None:
         if valid_cwd_id is not None:
             if not event_matches:
-                raise ValueError("The restored challenge has no verified binding to the selected event. Provide --id.")
+                raise ValueError(t("submit.restored_event_id_required"))
             cid = valid_cwd_id
             auto_detected = True
             detected_name = str((cwd_meta or {}).get("name", "?"))
@@ -59,7 +60,7 @@ def resolve_submission_target(
     local_dir_matches = event_matches and valid_cwd_id is not None and valid_cwd_id == cid
     mismatch_warning: Optional[str] = None
     if not event_matches:
-        mismatch_warning = "The restored challenge has no verified binding to the selected event. Local files are preserved."
+        mismatch_warning = t("submit.restored_event_local_preserved")
     elif cwd_meta is not None and not local_dir_matches:
         cwd_label = valid_cwd_id if valid_cwd_id is not None else "?"
         mismatch_warning = (
@@ -188,7 +189,7 @@ async def submit_manual_flag(
                 "Skipped local history because challenge metadata disappeared after submission."
             )
         elif binding_changed:
-            mismatch_warning = "Skipped local updates because the challenge event binding changed."
+            mismatch_warning = t("submit.event_binding_changed")
     if local_dir_matches:
         local_history_persisted, local_metadata_persisted, local_warnings = persist_local_submission_result(
             challenge_dir=effective_cwd,

@@ -42,6 +42,7 @@ Downloading attachments is asynchronous, memory-efficient, and enforces trusted-
 - **`ctf track`:** Launch a live scoreboard polling tracker in your terminal.
 - **`ctf stats [--json] [--profile NAME]`:** Display read-only local workspace and team completion/point statistics without inventing missing data or inferring individual attribution from team-only records.
 - **`ctf report --format markdown|json|csv|html [--output PATH] [--profile NAME] [--dayi-report PATH]`:** Generate structured local reports with language-invariant JSON, spreadsheet-safe CSV, localized Markdown, and self-contained static HTML (inline CSS, `@media print`, zero JavaScript or external requests).
+- Each workspace has its own statistics and report totals. If a workspace declares an event, an explicit `--env` must select that event.
 - **`ctf export writeups`:** Compile all your solved challenges and scripts into a single, beautifully formatted `writeups.md` file for your blog or GitHub.
 
 ### 🖥️ Local Rich TUI Prototype, Portability & Interoperability
@@ -159,6 +160,7 @@ Dosya ekleri `aiohttp` ile asenkron olarak indirilir ve güvenilen kaynak (trust
 - **`ctf track`:** Rakiplerinizin ilerleyişini terminalinizden anlık scoreboard üzerinden izleyin.
 - **`ctf stats [--json] [--profile AD]`:** Eksik veri uydurmadan ve takım-düzeyi kayıtlardan bireysel atıf çıkarmadan salt okunur yerel çalışma alanı ve takım istatistiklerini gösterir.
 - **`ctf report --format markdown|json|csv|html [--output YOL] [--profile AD] [--dayi-report YOL]`:** Dil-bağımsız JSON, tablo-güvenli CSV, yerelleştirilmiş Markdown ve kendi kendine yeten statik HTML (satır içi CSS, `@media print`, sıfır JavaScript ve sıfır dış istek) biçimlerinde yapılandırılmış yerel raporlar üretir.
+- Her çalışma alanının istatistik ve rapor toplamları ayrıdır. Çalışma alanında etkinlik tanımlıysa açıkça seçilen `--env` bu etkinlikle eşleşmelidir.
 - **`ctf export writeups`:** Çözdüğünüz tüm soruları, kodladığınız çözüm betiklerini ve açıklamaları tek bir harika `writeups.md` dosyasına dönüştürerek blogunuzda paylaşmaya hazır hale getirin.
 
 ### 🖥️ Yerel Rich TUI Prototipi, Taşınabilirlik ve Birlikte Çalışabilirlik

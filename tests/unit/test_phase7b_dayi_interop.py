@@ -111,6 +111,26 @@ def test_adapter_read_dayi_report_summary(tmp_path: Path) -> None:
     assert summary.target_name == "secret_image.png"
 
 
+@pytest.mark.parametrize("target", [
+    r"C:\Users\PrivateFixture\sample.png",
+    r"\\server\share\PrivateFixture\sample.png",
+    "C:/Users/PrivateFixture/sample.png",
+    r"PrivateFixture\sample.png",
+])
+def test_dayi_keeps_only_target_basename_from_windows_reports(tmp_path: Path, target: str) -> None:
+    payload = _valid_report_v1()
+    payload["meta"]["target_file"] = target
+    report = tmp_path / "report-v1.json"
+    original = json.dumps(payload)
+    report.write_text(original, encoding="utf-8")
+
+    summary = load_dayi_report_summary(report)
+
+    assert summary.to_dict()["target_name"] == "sample.png"
+    assert "PrivateFixture" not in json.dumps(summary.to_dict())
+    assert report.read_text(encoding="utf-8") == original
+
+
 @pytest.mark.parametrize("bad_version", [2, 0, "1", True, None])
 def test_rejects_unsupported_or_invalid_schema_version(tmp_path: Path, bad_version: Any) -> None:
     payload = _valid_report_v1()

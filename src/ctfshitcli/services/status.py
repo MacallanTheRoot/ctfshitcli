@@ -210,6 +210,8 @@ def _scan_local_challenges(
 
             if budget_exhausted:
                 break
+            if depth > 0 and any(entry.name == WORKSPACE_CONFIG_FILENAME for entry in entries):
+                continue
 
             entries.sort(key=lambda e: e.name)
             subdirs: List[Tuple[Path, Tuple[str, ...], int]] = []

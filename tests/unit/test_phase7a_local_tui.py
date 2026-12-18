@@ -338,6 +338,20 @@ def test_tui_discovers_workspace_root_from_challenge_subdir(tmp_path: Path) -> N
     assert len(data.challenges_result.challenges) >= 2
 
 
+def test_tui_stats_snapshot_refuses_mismatched_selected_event(tmp_path: Path) -> None:
+    workspace = tmp_path / "ws"
+    _setup_tui_workspace(workspace)
+    env_file = tmp_path / "selected.env"
+    env_file.write_text("CTF_URL=https://other.example.invalid\nCTF_TOKEN=ctfd_fixture_only\n", encoding="utf-8")
+    buf = io.StringIO()
+    console = Console(file=buf, width=100)
+
+    assert run_local_tui(
+        workspace, initial_tab="stats", snapshot=True, lang="tr", env_path=env_file, console=console,
+    ) == 0
+    assert "farklı bir etkinliğe ait" in buf.getvalue()
+    assert "100.00%" not in buf.getvalue()
+
 
 def test_tui_explicit_adapter_preserves_configuration_discovery_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

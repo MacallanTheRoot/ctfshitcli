@@ -460,6 +460,18 @@ def _render_stats_tab(console: Console, data: LocalTUISnapshotData, lang: str) -
         )
         return
 
+    if stats.errors and stats.data_source == "unavailable":
+        from ctfshitcli.services.stats import localize_stats_error
+
+        console.print(
+            Panel(
+                "\n".join(_safe_markup_text(redact_text(localize_stats_error(error))) for error in stats.errors),
+                title=t("stats.error_title"),
+                border_style=str(THEME_TOKENS["error"]),
+            )
+        )
+        return
+
     from ctfshitcli.services.dayi_interop import DAYI_INTEROP_CONTRACT
     from ctfshitcli.services.reporting import generate_local_report
 

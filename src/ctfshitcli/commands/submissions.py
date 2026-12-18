@@ -60,8 +60,8 @@ def cmd_submit(ctx, flag, challenge_id):
     try:
         target = resolve_submission_target(challenge_id, cwd=Path.cwd(), event_url=config.ctf_url)
     except ValueError as exc:
-        title = "Challenge ID Required" if challenge_id is None else "Invalid Challenge ID"
-        render_error(title, str(exc))
+        title = "submit.id_required_title" if challenge_id is None else "submit.invalid_id_title"
+        render_error(t(title), str(exc))
         sys.exit(1)
 
     explicit_environment = bool((ctx.obj or {}).get("env"))
@@ -89,7 +89,7 @@ def cmd_submit(ctx, flag, challenge_id):
         )
 
     if target.mismatch_warning:
-        render_warning("Local Challenge Mismatch", target.mismatch_warning)
+        render_warning(t("submit.local_challenge_title"), target.mismatch_warning)
     elif target.local_dir_matches and detached_without_binding:
         render_warning(t("submit.local_event_title"), t("submit.local_event_unverified"))
     elif target.local_dir_matches and not event_matches:
@@ -143,7 +143,7 @@ def cmd_submit(ctx, flag, challenge_id):
                 render_warning("Metadata Warning", warn)
 
         if result.mismatch_warning and result.mismatch_warning != target.mismatch_warning:
-            render_warning("Local Challenge Mismatch", result.mismatch_warning)
+            render_warning(t("submit.local_challenge_title"), result.mismatch_warning)
 
         if result.local_metadata_persisted:
             console.print("[dim green]  ↳ .challenge.json marked solved[/dim green]")

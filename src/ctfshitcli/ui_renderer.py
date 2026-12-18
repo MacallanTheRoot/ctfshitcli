@@ -1067,6 +1067,8 @@ def render_status_report(report: Any) -> None:
 
 def render_stats_report(report: Any) -> None:
     """Render a read-only ``WorkspaceStatsReport`` using Rich panels and tables."""
+    from ctfshitcli.services.stats import localize_limitation, localize_stats_error
+
     lines: List[str] = []
     event_disp = _safe_markup_text(redact_text(report.event_name)) if report.event_name else t("stats.val.unavailable")
     lines.append(f"[bold]{t('stats.label.event')}[/bold]  {event_disp}")
@@ -1151,8 +1153,6 @@ def render_stats_report(report: Any) -> None:
         console.print(cat_table)
 
     if report.limitations:
-        from ctfshitcli.services.stats import localize_limitation
-
         lim_lines = "\n".join(
             f"- {_safe_markup_text(redact_text(localize_limitation(item)))}"
             for item in report.limitations
@@ -1169,5 +1169,5 @@ def render_stats_report(report: Any) -> None:
     for warn in report.warnings:
         render_warning(t("stats.warning_title"), warn)
     for err in report.errors:
-        render_error(t("stats.error_title"), err)
+        render_error(t("stats.error_title"), localize_stats_error(err))
     console.print()

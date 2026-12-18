@@ -9,7 +9,7 @@ strings, stdout/stderr, or command lines in its returned summary.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from ctfshitcli.output_json import utf8_safe_display
@@ -242,7 +242,8 @@ def load_dayi_report_summary(
         raise ValueError("DayiStegoSolver report 'retained_workspace' must be string or null.")
 
     raw_target = _clean_text(meta.get("target_file"), default="unknown")
-    target_name = Path(raw_target).name if raw_target != "unknown" else "unknown"
+    windows_target = PureWindowsPath(raw_target)
+    target_name = windows_target.name if windows_target.drive or "\\" in raw_target else PurePosixPath(raw_target).name
     target_name = strip_control_chars(target_name).strip() or "unknown"
 
     target_integrity = meta.get("target_integrity")

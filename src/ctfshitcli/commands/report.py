@@ -105,7 +105,7 @@ def cmd_report(
     from ctfshitcli.security import redact_text, strip_control_chars
     from ctfshitcli.services.dayi_interop import load_dayi_report_summary
     from ctfshitcli.services.reporting import generate_local_report
-    from ctfshitcli.services.stats import collect_workspace_stats
+    from ctfshitcli.services.stats import collect_workspace_stats, localize_stats_error
     from ctfshitcli.ui_renderer import render_error
 
     dayi_summaries: List[DayiReportSummary] = []
@@ -120,7 +120,7 @@ def cmd_report(
     stats = collect_workspace_stats(cwd=Path.cwd(), env_path=env_path, profile=profile_name)
     if stats.errors:
         for err in stats.errors:
-            render_error(t("report.error_title"), err)
+            render_error(t("report.error_title"), localize_stats_error(err))
         sys.exit(1)
 
     rendered = generate_local_report(

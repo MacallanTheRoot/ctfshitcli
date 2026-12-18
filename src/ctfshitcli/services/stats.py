@@ -21,18 +21,22 @@ from ctfshitcli.services.challenges import (
     CACHE_SNAPSHOT_WARNINGS,
     list_challenges_offline,
 )
+from ctfshitcli.services.diagnostics import _safe_origin_from_url
 from ctfshitcli.services.profiles import resolve_profile_workspace
 from ctfshitcli.services.status import collect_workspace_status
 from ctfshitcli.submission_history import ATTEMPTS_FILENAME, history_record_outcome, load_attempts_result
+from ctfshitcli.workspace_manager import WORKSPACE_CONFIG_FILENAME, load_workspace_config
 
 __all__ = [
     "aggregate_challenge_records",
     "collect_workspace_stats",
     "compute_percentage",
     "localize_limitation",
+    "localize_stats_error",
 ]
 
 _SKIP_DIRS = frozenset({".git", "__pycache__"})
+_EVENT_MISMATCH_ERROR = "The selected --env belongs to a different event than this workspace."
 
 
 def compute_percentage(numerator: Optional[int], denominator: Optional[int]) -> Optional[float]:
@@ -151,6 +155,13 @@ def _resolve_profile_workspace(profile_name: str) -> Tuple[Optional[Path], Optio
         return None, str(exc)
 
 
+def localize_stats_error(error: str) -> str:
+    """Translate human diagnostics while keeping structured statistics errors stable."""
+    from ctfshitcli.i18n import t
+
+    return t("stats.event_mismatch_error") if error == _EVENT_MISMATCH_ERROR else error
+
+
 def _scan_activity_summary(
     workspace_root: Path,
     *,
@@ -174,13 +185,19 @@ def _scan_activity_summary(
         root, depth = pending.pop()
         children = []
         has_history = False
+        nested_workspace = False
+        directory_truncated = False
         try:
             with os.scandir(root) as entries:
                 for entry in entries:
                     if visited >= limits.max_visited_entries:
                         truncated = True
+                        directory_truncated = True
                         break
                     visited += 1
+                    if depth > 0 and entry.name == WORKSPACE_CONFIG_FILENAME:
+                        nested_workspace = True
+                        break
                     if entry.name == ATTEMPTS_FILENAME and entry.is_file(follow_symlinks=False):
                         has_history = True
                     elif not entry.name.startswith(".") and entry.name not in _SKIP_DIRS:
@@ -191,6 +208,9 @@ def _scan_activity_summary(
                                 truncated = True
         except OSError:
             warnings.append(f"Could not scan activity directory: {root.name}")
+            continue
+        if nested_workspace or directory_truncated:
+            continue
         pending.extend((child, depth + 1) for child in sorted(children, reverse=True))
         if not has_history:
             continue
@@ -249,6 +269,42 @@ def _scan_activity_summary(
     )
 
 
+def _unavailable_stats_report(
+    error: str,
+    *,
+    workspace_root: Optional[Path] = None,
+    limitations: Tuple[str, ...] = (),
+) -> WorkspaceStatsReport:
+    return WorkspaceStatsReport(
+        generated_at=_utc_now_iso(),
+        workspace_root=workspace_root,
+        workspace_available=workspace_root is not None,
+        event_name=None,
+        event_origin=None,
+        data_source="unavailable",
+        cache_status="unavailable",
+        cache_available=False,
+        cache_is_stale=None,
+        cache_is_legacy=None,
+        cache_last_sync_at=None,
+        team_state=None,
+        individual_attribution_available=False,
+        total_challenges=None,
+        completed_challenges=None,
+        remaining_challenges=None,
+        completion_pct=None,
+        earned_points=None,
+        total_points=None,
+        points_pct=None,
+        points_incomplete=False,
+        local_challenges_total=None,
+        local_challenges_solved=None,
+        workspace_coverage_pct=None,
+        limitations=limitations,
+        errors=(error,),
+    )
+
+
 def collect_workspace_stats(
     *,
     cwd: Optional[Path] = None,
@@ -263,33 +319,9 @@ def collect_workspace_stats(
     if profile is not None:
         prof_path, prof_err = _resolve_profile_workspace(profile)
         if prof_err is not None or prof_path is None:
-            return WorkspaceStatsReport(
-                generated_at=_utc_now_iso(),
-                workspace_root=None,
-                workspace_available=False,
-                event_name=None,
-                event_origin=None,
-                data_source="unavailable",
-                cache_status="unavailable",
-                cache_available=False,
-                cache_is_stale=None,
-                cache_is_legacy=None,
-                cache_last_sync_at=None,
-                team_state=None,
-                individual_attribution_available=False,
-                total_challenges=None,
-                completed_challenges=None,
-                remaining_challenges=None,
-                completion_pct=None,
-                earned_points=None,
-                total_points=None,
-                points_pct=None,
-                points_incomplete=False,
-                local_challenges_total=None,
-                local_challenges_solved=None,
-                workspace_coverage_pct=None,
+            return _unavailable_stats_report(
+                prof_err or "Profile not found.",
                 limitations=("Profile lookup failed.",),
-                errors=(prof_err or "Profile not found.",),
             )
         target_cwd = prof_path
 
@@ -298,6 +330,14 @@ def collect_workspace_stats(
         if preloaded_status is not None and profile is None
         else collect_workspace_status(cwd=target_cwd, env_path=env_path, limits=limits)
     )
+    if env_path is not None and status.workspace_root is not None and status.event_origin is not None:
+        try:
+            workspace_url = load_workspace_config(status.workspace_root).get("ctf_url")
+            workspace_origin = _safe_origin_from_url(workspace_url) if isinstance(workspace_url, str) else None
+        except (OSError, ValueError):
+            workspace_origin = None
+        if workspace_origin is not None and workspace_origin != status.event_origin:
+            return _unavailable_stats_report(_EVENT_MISMATCH_ERROR, workspace_root=status.workspace_root)
     warnings: List[str] = list(status.warnings)
     errors: List[str] = list(status.errors)
     limitations: List[str] = [

@@ -64,6 +64,26 @@ def test_empty_workspace_returns_unavailable_without_inventing_data(tmp_path: Pa
     assert validate_catalogue_completeness() == ()
 
 
+def test_stats_exclude_challenges_and_activity_from_nested_workspaces(tmp_path: Path) -> None:
+    parent = tmp_path / "parent"
+    child = parent / "unrelated"
+    child.mkdir(parents=True)
+    (parent / WORKSPACE_CONFIG_FILENAME).write_text('{"ctf_url":"https://parent.example.invalid"}', encoding="utf-8")
+    (child / WORKSPACE_CONFIG_FILENAME).write_text('{"ctf_url":"https://child.example.invalid"}', encoding="utf-8")
+    _write_challenge_dir(parent, "Web", "parent", cid=1, name="Parent challenge")
+    child_challenge = _write_challenge_dir(child, "Crypto", "child", cid=1, name="Child challenge", solved=True)
+    (child_challenge / "attempts.json").write_text('[{"result":"correct"}]', encoding="utf-8")
+
+    parent_report = collect_workspace_stats(cwd=parent)
+    child_report = collect_workspace_stats(cwd=child)
+
+    assert (parent_report.total_challenges, parent_report.completed_challenges) == (1, 0)
+    assert [row.category for row in parent_report.categories] == ["Web"]
+    assert not parent_report.activity.available
+    assert (child_report.total_challenges, child_report.completed_challenges) == (1, 1)
+    assert child_report.activity.total_attempts == 1
+
+
 def test_stats_with_cache_local_unicode_duplicates_and_activity(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     ws.mkdir()
