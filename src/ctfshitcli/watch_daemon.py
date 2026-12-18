@@ -51,6 +51,7 @@ from ctfshitcli.workspace_manager import (
     MAX_CONFIG_JSON_BYTES,
     MAX_META_JSON_BYTES,
     WORKSPACE_CONFIG_FILENAME,
+    portable_event_matches,
     update_challenge_meta,
 )
 
@@ -1312,7 +1313,7 @@ class FlagFileHandler(FileSystemEventHandler):
                 watch_root=self.watch_root,
                 timeout=self.limits.shutdown_timeout_seconds,
             )
-            pre_id = _parse_valid_challenge_id(pre_meta)
+            pre_id = _parse_valid_challenge_id(pre_meta) if portable_event_matches(pre_meta, self.config.ctf_url) else None
         except asyncio.CancelledError:
             with self._state_lock:
                 entry = self._dedup.get(dedup_key)

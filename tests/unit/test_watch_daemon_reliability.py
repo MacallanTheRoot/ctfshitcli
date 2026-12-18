@@ -1230,3 +1230,35 @@ async def test_watcher_keeps_healthy_paths_queued_while_timed_out_read_threads_o
         finally:
             release_slow.set()
             await handler.shutdown(timeout=0.5)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("origin", [None, "https://other.example.invalid"])
+async def test_watcher_rejects_unbound_or_different_restored_event_before_post(
+    temp_workspace: Path, monkeypatch: pytest.MonkeyPatch, origin: str | None
+) -> None:
+    from ctfshitcli.workspace_manager import PORTABLE_EVENT_ORIGIN_KEY
+
+    monkeypatch.chdir(temp_workspace)
+    challenge = add_challenge("web/fixture", challenge_id=12, workspace_root=temp_workspace)["root"]
+    metadata = challenge / ".challenge.json"
+    original = json.loads(metadata.read_text(encoding="utf-8"))
+    original[PORTABLE_EVENT_ORIGIN_KEY] = origin
+    metadata.write_text(json.dumps(original), encoding="utf-8")
+    client = AsyncMock()
+    handler = _make_handler(temp_workspace, client)
+
+    state = await handler._execute_submission(
+        flag_path=challenge / "flag.txt",
+        flag="fixture",
+        challenge_id=12,
+        challenge_name="fixture",
+        category="web",
+        points=100,
+        dedup_key=(handler.event_identity, 12, "fixture"),
+        file_signature=None,
+        observed_at=100.0,
+    )
+    assert state == WatcherSubmissionState.CANCELLED_BEFORE_SUBMISSION
+    client.assert_not_awaited()
+    assert json.loads(metadata.read_text(encoding="utf-8")) == original

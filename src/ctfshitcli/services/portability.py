@@ -45,7 +45,13 @@ from ctfshitcli.security import (
     strip_control_chars,
     supports_dir_fd,
 )
-from ctfshitcli.workspace_manager import CHALLENGE_META_FILENAME, MAX_META_JSON_BYTES, WORKSPACE_CONFIG_FILENAME
+from ctfshitcli.workspace_manager import (
+    CHALLENGE_META_FILENAME,
+    MAX_META_JSON_BYTES,
+    PORTABLE_EVENT_ORIGIN_KEY,
+    WORKSPACE_CONFIG_FILENAME,
+    portable_event_matches,
+)
 
 __all__ = [
     "PORTABILITY_FORMAT_VERSION",
@@ -1296,7 +1302,24 @@ def import_workspace_bundle(
     config_member = member_bytes.get(f"workspace/{WORKSPACE_CONFIG_FILENAME}")
     installs_config = config_member is not None
     installs_challenges = any(entry.kind == "challenge_meta" for entry in planned)
-    has_event_url = config_member is not None and "ctf_url" in json.loads(config_member)
+    config_url = json.loads(config_member).get("ctf_url") if config_member is not None else None
+    event_url = _portable_ctf_url(config_url) if isinstance(config_url, str) else None
+    has_event_url = event_url is not None
+
+    # Preserve the archived ID for inspection and carry its provenance to operational consumers.
+    for entry in planned:
+        if entry.kind != "challenge_meta":
+            continue
+        metadata = json.loads(member_bytes[entry.arcname])
+        metadata[PORTABLE_EVENT_ORIGIN_KEY] = event_url if portable_event_matches(metadata, event_url) else None
+        payload = (json.dumps(metadata, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        if len(payload) > min(active_limits.max_file_bytes, MAX_META_JSON_BYTES):
+            return WorkspaceImportResult(
+                bundle_path=bundle, destination_root=dest, format_version=PORTABILITY_FORMAT_VERSION,
+                dry_run=dry_run, files_planned=tuple(planned),
+                errors=(f"Stamped challenge metadata exceeds the installed size limit: {entry.arcname}",),
+            )
+        member_bytes[entry.arcname] = payload
 
     def verify_event_boundary() -> None:
         _verify_import_event_boundary(

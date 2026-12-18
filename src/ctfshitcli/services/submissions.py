@@ -33,17 +33,21 @@ def resolve_submission_target(
     challenge_id: Optional[int],
     *,
     cwd: Optional[Path] = None,
+    event_url: Optional[str] = None,
 ) -> ChallengeIdentityResolution:
     """Resolve and validate challenge ID and local challenge-directory match status."""
     effective_cwd = cwd if cwd is not None else Path.cwd()
     cwd_meta = workspace_manager.detect_challenge_context(effective_cwd)
     valid_cwd_id = _extract_valid_cwd_challenge_id(cwd_meta)
+    event_matches = workspace_manager.portable_event_matches(cwd_meta, event_url)
 
     auto_detected = False
     detected_name: Optional[str] = None
     cid = challenge_id
     if cid is None:
         if valid_cwd_id is not None:
+            if not event_matches:
+                raise ValueError("The restored challenge has no verified binding to the selected event. Provide --id.")
             cid = valid_cwd_id
             auto_detected = True
             detected_name = str((cwd_meta or {}).get("name", "?"))
@@ -52,9 +56,11 @@ def resolve_submission_target(
     elif isinstance(cid, bool) or not isinstance(cid, int) or cid <= 0:
         raise ValueError(f"Challenge ID must be a positive integer, got {cid!r}.")
 
-    local_dir_matches = valid_cwd_id is not None and valid_cwd_id == cid
+    local_dir_matches = event_matches and valid_cwd_id is not None and valid_cwd_id == cid
     mismatch_warning: Optional[str] = None
-    if cwd_meta is not None and not local_dir_matches:
+    if not event_matches:
+        mismatch_warning = "The restored challenge has no verified binding to the selected event. Local files are preserved."
+    elif cwd_meta is not None and not local_dir_matches:
         cwd_label = valid_cwd_id if valid_cwd_id is not None else "?"
         mismatch_warning = (
             f"Current directory belongs to challenge #{cwd_label}, "
@@ -141,13 +147,18 @@ async def submit_manual_flag(
     challenge_id: Optional[int] = None,
     cwd: Optional[Path] = None,
     flag_format: str = "",
+    event_url: Optional[str] = None,
+    allow_local_persistence: bool = True,
+    require_local_match: bool = False,
     on_remote_result: Optional[Callable[[FlagSubmissionResult], None]] = None,
 ) -> ManualSubmissionResult:
     """Execute manual flag submission and conditional local persistence."""
     from ctfshitcli.flag_submitter import FlagSubmitter
 
     effective_cwd = cwd if cwd is not None else Path.cwd()
-    target = resolve_submission_target(challenge_id, cwd=effective_cwd)
+    target = resolve_submission_target(challenge_id, cwd=effective_cwd, event_url=event_url)
+    if require_local_match and not target.local_dir_matches:
+        raise ValueError("The inferred local challenge changed. Verify the event and provide --id.")
     formatted_flag, auto_formatted = format_flag(flag, flag_format)
 
     submitter = FlagSubmitter(api)
@@ -158,7 +169,12 @@ async def submit_manual_flag(
     local_history_persisted: Optional[bool] = None
     local_metadata_persisted: Optional[bool] = None
     local_warnings: Tuple[str, ...] = ()
-    if target.local_dir_matches:
+    local_target = target
+    local_dir_matches = allow_local_persistence and target.local_dir_matches
+    if local_dir_matches:
+        local_target = resolve_submission_target(target.challenge_id, cwd=effective_cwd, event_url=event_url)
+        local_dir_matches = local_target.local_dir_matches
+    if local_dir_matches:
         local_history_persisted, local_metadata_persisted, local_warnings = persist_local_submission_result(
             challenge_dir=effective_cwd,
             challenge_id=target.challenge_id,
@@ -171,8 +187,8 @@ async def submit_manual_flag(
         submission=submission,
         auto_formatted=auto_formatted,
         formatted_flag=formatted_flag,
-        local_dir_matches=target.local_dir_matches,
-        mismatch_warning=target.mismatch_warning,
+        local_dir_matches=local_dir_matches,
+        mismatch_warning=local_target.mismatch_warning or target.mismatch_warning,
         local_history_persisted=local_history_persisted,
         local_metadata_persisted=local_metadata_persisted,
         local_warnings=local_warnings,

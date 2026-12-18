@@ -247,3 +247,43 @@ def test_submit_auto_id_requires_matching_explicit_environment(
         assert result.exit_code == EXIT_NOT_ACCEPTED
         assert "Explicit Challenge ID Required" in result.output
         assert "selected --env" in result.output
+
+
+def test_submit_explicit_other_event_preserves_same_id_local_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import asynccontextmanager
+
+    from ctfshitcli import cli_context
+    from ctfshitcli.flag_submitter import FlagSubmitter
+    from ctfshitcli.models import FlagSubmissionResult
+    from ctfshitcli.submission_outcomes import SubmissionOutcome
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    init_workspace(workspace, "https://original.example.invalid", "ctfd_synthetic_token", "Fixture")
+    challenge = add_challenge("web/fixture", challenge_id=12, workspace_root=workspace)["root"]
+    metadata = challenge / ".challenge.json"
+    original = metadata.read_bytes()
+    env_file = tmp_path / "other.env"
+    env_file.write_text("CTF_URL=https://other.example.invalid\nCTF_TOKEN=ctfd_fixture_only\n", encoding="utf-8")
+    monkeypatch.chdir(challenge)
+
+    @asynccontextmanager
+    async def fake_client(config: object):
+        yield None
+
+    async def fake_submit(self: FlagSubmitter, challenge_id: int, flag: str) -> FlagSubmissionResult:
+        assert challenge_id == 12
+        return FlagSubmissionResult(
+            challenge_id, "Other fixture", flag, success=True, correct=True, outcome=SubmissionOutcome.CORRECT
+        )
+
+    monkeypatch.setattr(cli_context, "make_client", fake_client)
+    monkeypatch.setattr(FlagSubmitter, "submit_single_flag", fake_submit)
+    result = CliRunner().invoke(cli, ["--env", str(env_file), "submit", "fixture", "--id", "12"])
+
+    assert result.exit_code == EXIT_OK, result.output
+    assert "Local submission files are preserved" in result.output
+    assert metadata.read_bytes() == original
+    assert not (challenge / ATTEMPTS_FILENAME).exists()

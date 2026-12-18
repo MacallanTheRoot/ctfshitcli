@@ -34,6 +34,8 @@ _EN: Dict[str, str] = {
     "config.invalid_title": "Configuration Invalid",
     "submit.explicit_id_title": "Explicit Challenge ID Required",
     "submit.explicit_id_event_mismatch": "The workspace event could not be matched to the selected --env. Verify the event and pass --id.",
+    "submit.local_event_title": "Local Event Mismatch",
+    "submit.local_event_mismatch": "The selected event does not match this workspace. Local submission files are preserved.",
     # Challenge tables & offline list
     "table.available_challenges": "Available Challenges",
     "table.ctf_challenges": "CTF Challenges",
@@ -354,6 +356,8 @@ _TR: Dict[str, str] = {
     "config.invalid_title": "Geçersiz Yapılandırma",
     "submit.explicit_id_title": "Soru Kimliği Açıkça Belirtilmeli",
     "submit.explicit_id_event_mismatch": "Çalışma alanı etkinliği seçilen --env ile eşleştirilemedi. Etkinliği doğrulayın ve --id kullanın.",
+    "submit.local_event_title": "Yerel Etkinlik Uyuşmazlığı",
+    "submit.local_event_mismatch": "Seçilen etkinlik çalışma alanıyla eşleşmiyor. Yerel gönderim dosyaları korunur.",
     # Challenge tables & offline list
     "table.available_challenges": "Mevcut Sorular",
     "table.ctf_challenges": "CTF Soruları",

@@ -24,6 +24,7 @@ from ctfshitcli.security import (
     ensure_contained_path,
     ensure_safe_workspace_subdirs,
     is_sensitive_config_key,
+    parse_http_origin,
     read_safe_json_at_fd,
     read_safe_json_file,
     redact_value,
@@ -58,11 +59,25 @@ def slugify(text: str) -> str:
 
 WORKSPACE_CONFIG_FILENAME = ".ctf_config.json"
 CHALLENGE_META_FILENAME = ".challenge.json"
+PORTABLE_EVENT_ORIGIN_KEY = "portable_event_origin"
 DEFAULT_NOTES_DIR = "notes"
 DEFAULT_FLAGS_CSV = "flags.csv"
 FLAGS_CSV_HEADER = "challenge_id,flag,category,name\n"
 MAX_CONFIG_JSON_BYTES = 1 * 1024 * 1024
 MAX_META_JSON_BYTES = 1 * 1024 * 1024
+
+
+def portable_event_matches(metadata: object, event_url: Optional[str]) -> bool:
+    """Verify restored challenge identity against the selected event."""
+    if not isinstance(metadata, dict) or PORTABLE_EVENT_ORIGIN_KEY not in metadata:
+        return True
+    origin = metadata[PORTABLE_EVENT_ORIGIN_KEY]
+    if not isinstance(origin, str) or event_url is None:
+        return False
+    try:
+        return parse_http_origin(origin) == parse_http_origin(event_url, allow_userinfo=True)
+    except ValueError:
+        return False
 
 
 # ─── Templates ────────────────────────────────────────────────────────────────

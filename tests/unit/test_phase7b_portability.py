@@ -1659,3 +1659,41 @@ def test_config_only_import_keeps_discord_opt_out_through_default_env(
     assert resolve_config().discord_include_flag is False
     assert resolve_config(env_file).discord_include_flag is True
     assert env_file.read_text(encoding="utf-8") == original
+
+
+@requires_live_import
+@pytest.mark.parametrize(("source_url", "already_unbound"), [
+    (None, False), ("https://fixture.example.invalid", True), ("https://fixture.example.invalid", False),
+])
+def test_restored_ids_require_their_recorded_event_for_automatic_targeting(
+    tmp_path: Path, source_url: str | None, already_unbound: bool
+) -> None:
+    from ctfshitcli.services.submissions import resolve_submission_target
+    from ctfshitcli.workspace_manager import PORTABLE_EVENT_ORIGIN_KEY
+
+    source = tmp_path / "source"
+    category = source / "Web"
+    category.mkdir(parents=True)
+    meta: Dict[str, Any] = {"id": 12, "name": "Fixture"}
+    if already_unbound:
+        meta[PORTABLE_EVENT_ORIGIN_KEY] = None
+    (category / CHALLENGE_META_FILENAME).write_text(json.dumps(meta), encoding="utf-8")
+    if source_url:
+        (source / WORKSPACE_CONFIG_FILENAME).write_text(json.dumps({"ctf_url": source_url}), encoding="utf-8")
+    bundle = tmp_path / "share.tar.gz"
+    assert not export_workspace_bundle(source, bundle).errors
+    destination = tmp_path / "restored"
+    assert not import_workspace_bundle(bundle, destination, dry_run=True).errors
+    assert not import_workspace_bundle(bundle, destination).errors
+
+    restored = json.loads((destination / "Web" / CHALLENGE_META_FILENAME).read_text(encoding="utf-8"))
+    assert restored["id"] == 12
+    expected_origin = None if already_unbound else source_url
+    assert restored[PORTABLE_EVENT_ORIGIN_KEY] == expected_origin
+    with pytest.raises(ValueError, match="verified binding"):
+        resolve_submission_target(None, cwd=destination / "Web", event_url="https://other.example.invalid")
+    explicit = resolve_submission_target(12, cwd=destination / "Web", event_url="https://other.example.invalid")
+    assert not explicit.local_dir_matches
+    if expected_origin:
+        inferred = resolve_submission_target(None, cwd=destination / "Web", event_url=f"{expected_origin}:443")
+        assert inferred.auto_detected and inferred.local_dir_matches
