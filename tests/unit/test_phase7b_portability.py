@@ -1462,3 +1462,32 @@ def test_export_reports_staging_file_if_identity_cannot_be_read(
     assert any("A temporary file may remain" in error and str(stage) in error for error in result.errors)
     assert not (tmp_path / "share.tar.gz").exists()
     assert stage.stat().st_size == 0
+
+
+def test_export_masks_short_saved_answers_as_tokens(tmp_path: Path) -> None:
+    workspace = tmp_path / "source"
+    challenge = workspace / "Web"
+    challenge.mkdir(parents=True)
+    (workspace / ".env").write_text("PASSWORD=ok\nPORT=81\n", encoding="utf-8")
+    (challenge / CHALLENGE_META_FILENAME).write_text(
+        json.dumps({
+            "flag": "42",
+            "description": "Answer 42. Status ok. Build build42, port 81.",
+            "tags": ["42", "build42"],
+        }),
+        encoding="utf-8",
+    )
+    (challenge / "notes.md").write_text("Use `42` for the answer.\n", encoding="utf-8")
+    bundle = tmp_path / "share.tar.gz"
+
+    assert not export_workspace_bundle(workspace, bundle).errors
+    with tarfile.open(bundle) as archive:
+        metadata = archive.extractfile(f"workspace/Web/{CHALLENGE_META_FILENAME}")
+        notes = archive.extractfile("workspace/Web/notes.md")
+        assert metadata is not None and notes is not None
+        assert json.load(metadata) == {
+            "description": "Answer [REDACTED]. Status [REDACTED]. Build build42, port 81.",
+            "tags": ["[REDACTED]", "build42"],
+        }
+        assert notes.read() == b"Use `[REDACTED]` for the answer.\n"
+    assert not import_workspace_bundle(bundle, tmp_path / "restore", dry_run=True).errors

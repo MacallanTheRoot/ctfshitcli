@@ -11,12 +11,13 @@ import hashlib
 import io
 import json
 import os
+import re
 import stat
 import tempfile
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, BinaryIO, Callable, Dict, Iterable, Iterator, List, Optional, Set, Tuple, cast
+from typing import Any, BinaryIO, Callable, Collection, Dict, Iterator, List, Optional, Set, Tuple, cast
 from urllib.parse import urlsplit, urlunsplit
 
 from dotenv import dotenv_values
@@ -164,7 +165,7 @@ def _collect_secret_strings_from_obj(obj: Any, out: Set[str]) -> None:
                 "discord_webhook_url",
                 "webhook",
             ):
-                if isinstance(val, str) and len(val.strip()) >= 4:
+                if isinstance(val, str) and val.strip():
                     out.add(val.strip())
             elif isinstance(val, (dict, list)):
                 _collect_secret_strings_from_obj(val, out)
@@ -184,7 +185,27 @@ def _collect_env_secrets(env_file: Path, *, max_bytes: int) -> Set[str]:
     except (OSError, ValueError):
         return set()
     values = dotenv_values(stream=io.StringIO(text), interpolate=False)
-    return {value.strip() for value in values.values() if value and len(value.strip()) >= 4}
+    return {
+        value.strip()
+        for key, value in values.items()
+        if value and value.strip()
+        and (len(value.strip()) >= 4 or any(part in key.lower() for part in _SECRET_KEY_TOKENS))
+    }
+
+
+def _redact_portable_text(
+    text: str, *, extra_secrets: Collection[str], preserve_whitespace: bool = False
+) -> str:
+    raw = redact_text(text, extra_secrets=(value for value in extra_secrets if len(value) >= 4))
+    # Short answers are common. Match them as individual tokens to keep unrelated text intact.
+    short = sorted((value for value in extra_secrets if 0 < len(value) < 4), key=lambda value: (-len(value), value))
+    if not short:
+        return strip_control_chars(raw, preserve_whitespace=preserve_whitespace)
+    answers = "|".join(re.escape(value) for value in short)
+    mask = re.compile(rf"{re.escape(REDACTED_PLACEHOLDER)}|(?<!\w)(?:{answers})(?!\w)")
+    masked = mask.sub(REDACTED_PLACEHOLDER, raw)
+    cleaned = strip_control_chars(masked, preserve_whitespace=preserve_whitespace)
+    return mask.sub(REDACTED_PLACEHOLDER, cleaned)
 
 
 def _publish_file_no_replace(
@@ -246,7 +267,7 @@ def _portable_ctf_url(value: Any, *, keep_legacy_path: bool = False) -> str:
 
 
 def _sanitize_config_payload(
-    raw: Any, *, extra_secrets: Iterable[str] = (), keep_legacy_path: bool = False
+    raw: Any, *, extra_secrets: Collection[str] = (), keep_legacy_path: bool = False
 ) -> bytes:
     if not isinstance(raw, dict):
         raise ValueError(f"Invalid {WORKSPACE_CONFIG_FILENAME}: expected JSON object.")
@@ -261,15 +282,15 @@ def _sanitize_config_payload(
             if not validate_discord_include_flag_value(val):
                 cleaned[key] = False
         elif key == "event_origin" and isinstance(val, str):
-            cleaned[key] = redact_text(sanitize_url(val), extra_secrets=extra_secrets)
+            cleaned[key] = _redact_portable_text(sanitize_url(val), extra_secrets=extra_secrets)
         elif isinstance(val, str):
-            cleaned[key] = strip_control_chars(redact_text(val, extra_secrets=extra_secrets))
+            cleaned[key] = _redact_portable_text(val, extra_secrets=extra_secrets)
         elif isinstance(val, (bool, int)):
             cleaned[key] = val
     return (json.dumps(cleaned, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
 
-def _sanitize_challenge_meta_payload(raw: Any, *, extra_secrets: Iterable[str] = ()) -> bytes:
+def _sanitize_challenge_meta_payload(raw: Any, *, extra_secrets: Collection[str] = ()) -> bytes:
     if not isinstance(raw, dict):
         raise ValueError(f"Invalid {CHALLENGE_META_FILENAME}: expected JSON object.")
     cleaned: Dict[str, Any] = {}
@@ -280,14 +301,14 @@ def _sanitize_challenge_meta_payload(raw: Any, *, extra_secrets: Iterable[str] =
         if any(tok in low for tok in _SECRET_KEY_TOKENS):
             continue
         if isinstance(val, str):
-            cleaned[key] = strip_control_chars(redact_text(val, extra_secrets=extra_secrets))
+            cleaned[key] = _redact_portable_text(val, extra_secrets=extra_secrets)
         elif isinstance(val, (bool, int, float)) or val is None:
             cleaned[key] = val
         elif isinstance(val, list):
             safe_list: List[Any] = []
             for item in val:
                 if isinstance(item, str):
-                    safe_list.append(strip_control_chars(redact_text(item, extra_secrets=extra_secrets)))
+                    safe_list.append(_redact_portable_text(item, extra_secrets=extra_secrets))
                 elif isinstance(item, (bool, int, float)) or item is None:
                     safe_list.append(item)
             cleaned[key] = safe_list
@@ -532,8 +553,8 @@ def export_workspace_bundle(
             warnings.append(f"Skipped unreadable or non-UTF-8 documentation file: {rel_posix}")
             skipped_entries += 1
             continue
-        safe_bytes = strip_control_chars(
-            redact_text(text, extra_secrets=extra_secrets), preserve_whitespace=True
+        safe_bytes = _redact_portable_text(
+            text, extra_secrets=extra_secrets, preserve_whitespace=True
         ).encode("utf-8")
         err = _add_entry(rel_posix, safe_bytes, "documentation")
         if err:
