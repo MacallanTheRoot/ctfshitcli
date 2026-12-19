@@ -2059,7 +2059,13 @@ def test_import_checks_total_size_after_recording_event_binding(
         assert stamped == 1
 
 
-def test_event_config_import_refuses_existing_unverified_challenge(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("filename", "diagnostic"), [
+    (CHALLENGE_META_FILENAME, "unverified challenge metadata"),
+    ("attempts.json", "unverified attempt history"),
+])
+def test_event_config_import_refuses_existing_unverified_challenge(
+    tmp_path: Path, filename: str, diagnostic: str,
+) -> None:
     source = tmp_path / "source"
     source.mkdir()
     (source / WORKSPACE_CONFIG_FILENAME).write_text(
@@ -2068,13 +2074,16 @@ def test_event_config_import_refuses_existing_unverified_challenge(tmp_path: Pat
     bundle = tmp_path / "share.tar.gz"
     assert not export_workspace_bundle(source, bundle).errors
     restore = tmp_path / "restore"
-    existing = restore / "Legacy" / "fixture" / CHALLENGE_META_FILENAME
+    existing = restore / "Legacy" / "fixture" / filename
     existing.parent.mkdir(parents=True)
-    material = b'{"id":17,"name":"Existing workspace data"}'
+    material = (
+        b'{"id":17,"name":"Existing workspace data"}' if filename == CHALLENGE_META_FILENAME
+        else b'[{"challenge_id":17,"result":"correct"}]'
+    )
     existing.write_bytes(material)
     for dry_run in (True, False):
         result = import_workspace_bundle(bundle, restore, dry_run=dry_run)
-        assert any("unverified challenge metadata" in error for error in result.errors)
+        assert any(diagnostic in error for error in result.errors)
         assert result.files_written == 0
         assert existing.read_bytes() == material
         assert not (restore / WORKSPACE_CONFIG_FILENAME).exists()

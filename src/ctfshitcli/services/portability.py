@@ -80,9 +80,10 @@ DOCUMENT_REDACTION_WARNING = (
     "Inspect included metadata and Markdown before sharing the bundle."
 )
 _ALLOWED_DOC_FILENAMES = frozenset({"readme.md", "notes.md", "writeup.md", "solution.md"})
+_ATTEMPT_HISTORY_FILENAME = "attempts.json"
 _PROTECTED_EXPORT_FILENAMES = _ALLOWED_DOC_FILENAMES | {
     WORKSPACE_CONFIG_FILENAME, CHALLENGE_META_FILENAME, "ctf_cache.db", "ctf_cache.db-wal",
-    "ctf_cache.db-shm", "ctf_cache.db-journal", "attempts.json", "flag.txt", "flags.csv",
+    "ctf_cache.db-shm", "ctf_cache.db-journal", _ATTEMPT_HISTORY_FILENAME, "flag.txt", "flags.csv",
     "ctf_client.log",
 }
 _ALLOWED_CONFIG_KEYS = frozenset(
@@ -1083,6 +1084,8 @@ def _check_event_config_destination(
                     raise ValueError(scan_limit_error)
                 if entry.is_symlink():
                     raise ValueError(f"Cannot verify event ownership through destination symlink: {path}")
+                if entry.name.lower() == _ATTEMPT_HISTORY_FILENAME:
+                    raise ValueError(f"Destination already contains unverified attempt history: {path}")
                 if entry.name.lower() == CHALLENGE_META_FILENAME:
                     identity = allowed.get(path)
                     if identity is None or not os.path.samestat(identity, entry.stat(follow_symlinks=False)):

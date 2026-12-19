@@ -350,7 +350,8 @@ def test_cli_stats_report_env_validation_protected_targets_and_csv_warnings(tmp_
 
 
 
-def test_report_preserves_selected_profile_registry(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("use_profile", [True, False])
+def test_report_preserves_selected_profile_registry(tmp_path: Path, monkeypatch, use_profile: bool) -> None:
     from ctfshitcli.services.profiles import add_profile, get_default_profiles_path
 
     ws = _make_workspace(tmp_path)
@@ -360,7 +361,8 @@ def test_report_preserves_selected_profile_registry(tmp_path: Path, monkeypatch)
     registry = get_default_profiles_path()
     before = registry.read_bytes()
 
-    result = CliRunner().invoke(cli, ["report", "--profile", "fixture", "-o", str(registry)])
+    profile_args = ["--profile", "fixture"] if use_profile else []
+    result = CliRunner().invoke(cli, ["report", *profile_args, "-o", str(registry)])
 
     assert result.exit_code == 1 and "selected input file" in result.output
     assert registry.read_bytes() == before

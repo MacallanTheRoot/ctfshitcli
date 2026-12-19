@@ -131,13 +131,16 @@ def cmd_report(
     )
 
     if output_path is not None:
+        from ctfshitcli.services.profiles import get_default_profiles_path
+
         input_paths = list(dayi_reports)
         if env_path is not None:
             input_paths.append(Path(env_path))
-        if profile_name is not None:
-            from ctfshitcli.services.profiles import get_default_profiles_path
-
+        try:
             input_paths.append(get_default_profiles_path())
+        except ValueError:
+            # An invalid registry location cannot be selected through profiles.
+            pass
         try:
             _write_report_file(output_path, rendered, forbidden_paths=input_paths)
         except (OSError, ValueError) as exc:

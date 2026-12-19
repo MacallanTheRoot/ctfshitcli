@@ -87,9 +87,11 @@ _QUOTED_AUTH_HEADER_RE = re.compile(
     r"""(?i)(['"]?authorization['"]?\s*[:=]\s*)(?P<quote>['"])("""
     r"""(?:token|bearer|basic)\b\s+(?=\S))(?:\\[^\r\n]|(?!(?P=quote))[^\\\r\n])*(?P=quote)"""
 )
+# A semicolon within a token is part of the value. A separated semicolon ends the field.
+_UNQUOTED_AUTH_CHAR = r"""(?:(?!;(?=\s|$))[^\r\n'",}\]])"""
 _AUTH_HEADER_RE = re.compile(
     r"(?i)(['\"]?authorization['\"]?\s*[:=]\s*['\"]?(?:token|bearer|basic)\b\s+)"
-    rf"(?:{re.escape(REDACTED_PLACEHOLDER)}[^\r\n'\",;}}\]]*|[^\r\n'\",;}}\]]+)"
+    rf"(?:{re.escape(REDACTED_PLACEHOLDER)}{_UNQUOTED_AUTH_CHAR}*|{_UNQUOTED_AUTH_CHAR}+)"
 )
 _AUTH_SCHEME_TOKEN_RE = re.compile(
     r"(?i)\b(token|bearer)\s+((?:ctfd_|aiza)[^\s'\",;}\]]+)"
@@ -102,7 +104,9 @@ _SENSITIVE_QUERY_PARAM_RE = re.compile(
 _URL_USERINFO_RE = re.compile(r"(?i)((?:https?|ftp|ftps|ws|wss)://)([^/\s?#'\"<>]+)@")
 _STRUCTURED_KV_RE = re.compile(
     r"(?i)\b(ctf_token|llm_api_key|discord_webhook_url|api_token|api_key|webhook_url|x-goog-api-key)"
-    rf"(\s*[:=]\s*)(?:'[^']*'|\"[^\"]*\"|{re.escape(REDACTED_PLACEHOLDER)}[^\s,;}}\]]*|[^\s,;}}\]]+)"
+    r"""(\s*[:=]\s*)(?:'(?:\\[\s\S]|[^'\\])*'|"""
+    r'"(?:\\[\s\S]|[^"\\])*"'
+    rf"|{re.escape(REDACTED_PLACEHOLDER)}[^\s,;}}\]]*|[^\s,;}}\]]+)"
 )
 
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
