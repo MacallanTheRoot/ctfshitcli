@@ -24,6 +24,7 @@ from dotenv import dotenv_values
 
 from ctfshitcli import __version__
 from ctfshitcli.config_validators import (
+    MAX_ENV_FILE_BYTES,
     MAX_WORKSPACE_CONFIG_BYTES,
     validate_ctf_url_value,
     validate_discord_include_flag_value,
@@ -189,13 +190,14 @@ def _collect_secret_strings_from_obj(obj: Any, out: Set[str]) -> None:
 
 
 def _collect_export_env_settings(
-    env_file: Path, *, max_bytes: int, dir_fd: Optional[int] = None
+    env_file: Path, *, dir_fd: Optional[int] = None
 ) -> Tuple[Set[str], bool]:
     values: Dict[str, Optional[str]] = {}
+    text = ""
     if _is_safe_regular_file(env_file):
         try:
             raw_bytes, exceeded = _read_bounded_regular_file(
-                env_file, max_bytes=min(max_bytes, 256 * 1024), dir_fd=dir_fd
+                env_file, max_bytes=MAX_ENV_FILE_BYTES, dir_fd=dir_fd
             )
             if not exceeded:
                 text = raw_bytes.decode("utf-8", errors="ignore")
@@ -209,6 +211,8 @@ def _collect_export_env_settings(
         and (len(value.strip()) >= 4 or any(part in key.lower() for part in _SECRET_KEY_TOKENS))
     }
     flag_setting = values.get("DISCORD_INCLUDE_FLAG", os.getenv("DISCORD_INCLUDE_FLAG"))
+    if flag_setting and "${" in flag_setting and "DISCORD_INCLUDE_FLAG" in values:
+        flag_setting = dotenv_values(stream=io.StringIO(text)).get("DISCORD_INCLUDE_FLAG")
     try:
         omit_discord_flag = flag_setting is not None and not validate_discord_include_flag_value(flag_setting)
     except ValueError:
@@ -486,7 +490,7 @@ def export_workspace_bundle(
     try:
         with _export_source_parent(source_root, source_root, source_directories) as source_fd:
             extra_secrets, omit_discord_flag = _collect_export_env_settings(
-                source_root / ".env", max_bytes=active_limits.max_file_bytes, dir_fd=source_fd
+                source_root / ".env", dir_fd=source_fd
             )
     except (OSError, ValueError) as exc:
         return WorkspaceExportResult(

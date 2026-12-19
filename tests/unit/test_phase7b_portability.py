@@ -1786,7 +1786,10 @@ def test_config_only_import_keeps_discord_opt_out_through_default_env(
     ("DISCORD_INCLUDE_FLAG=off\n", "true", True),
     ("", "false", True),
     ("DISCORD_INCLUDE_FLAG=\n", "false", False),
-])
+    ("SHARE_FLAGS=no\nDISCORD_INCLUDE_FLAG=${SHARE_FLAGS}\n", "true", True),
+    ("SHARE_FLAGS=yes\nDISCORD_INCLUDE_FLAG=${SHARE_FLAGS}\n", "false", False),
+    ("DISCORD_INCLUDE_FLAG=off\n#" + "x" * (300 * 1024) + "\n", "true", True),
+], ids=["file-opt-out", "process-opt-out", "blank", "interpolated-opt-out", "interpolated-opt-in", "large"])
 def test_portability_preserves_discord_opt_out_from_environment_without_secrets(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source_setting: str, exported_setting: str, opt_out: bool,
 ) -> None:
