@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from ctfshitcli.output_json import utf8_safe_display
 from ctfshitcli.security import read_safe_json_file, redact_text, strip_control_chars
@@ -166,6 +166,41 @@ def _extract_unique_labels(
     return tuple(sorted(labels))
 
 
+def _collect_report_flags(payload: Dict[str, Any], *, limit: int) -> Set[str]:
+    flags: Set[str] = set()
+    pending: List[Any] = [payload]
+
+    def record(value: Any) -> None:
+        normalized = _clean_text(value)
+        if normalized:
+            flags.add(normalized)
+            if len(flags) > limit:
+                raise ValueError("DayiStegoSolver report contains too many distinct flag values to summarize safely.")
+
+    while pending:
+        item = pending.pop()
+        if isinstance(item, list):
+            pending.extend(value for value in item if isinstance(value, (dict, list)))
+            continue
+        for key, value in item.items():
+            if key in ("all_flags_found", "flags_found") and isinstance(value, list):
+                for flag in value:
+                    record(flag)
+            elif key == "flag_attribution" and isinstance(value, dict):
+                for flag in value:
+                    record(flag)
+            elif key in ("extracted_flags", "stream_flags") and isinstance(value, dict):
+                for entries in value.values():
+                    if isinstance(entries, list):
+                        for flag in entries:
+                            record(flag)
+            elif key == "flag":
+                record(value)
+            if isinstance(value, (dict, list)):
+                pending.append(value)
+    return flags
+
+
 def load_dayi_report_summary(
     report_path: Path,
     *,
@@ -234,21 +269,22 @@ def load_dayi_report_summary(
     if len(payload["flag_attribution"]) > active_limits.max_items_per_list:
         raise ValueError("DayiStegoSolver report 'flag_attribution' exceeds item limit.")
 
-    known_flags = {
-        normalized for value in (*payload["all_flags_found"], *payload["flag_attribution"])
-        if (normalized := _clean_text(value))
-    }
+    known_flags = _collect_report_flags(payload, limit=active_limits.max_items_per_list)
     remaining_work = _MAX_SUMMARY_REDACTION_WORK
 
-    def clean_metadata(value: Any) -> str:
+    def contains_known_flag(text: str) -> bool:
         nonlocal remaining_work
-        cleaned = _clean_text(value)
-        remaining_work -= len(cleaned) * len(known_flags)
+        remaining_work -= len(text) * len(known_flags)
         if remaining_work < 0:
             raise ValueError("DayiStegoSolver summary exceeds the redaction work limit.")
-        if any(flag in cleaned for flag in known_flags):
+        return any(flag in text for flag in known_flags)
+
+    def clean_metadata(value: Any, *, default: str = "") -> str:
+        cleaned = _clean_text(value, default=default)
+        if contains_known_flag(cleaned):
             return ""
-        return redact_text(cleaned)
+        safe = redact_text(cleaned)
+        return "" if safe != cleaned and contains_known_flag(safe) else safe
 
     plugins_not_run = payload["plugins_not_run"]
     if plugins_not_run is not None:
@@ -285,8 +321,8 @@ def load_dayi_report_summary(
 
     return DayiReportSummary(
         schema_version=schema_version,
-        tool_name=clean_metadata(meta.get("tool")) or "dayi-stego-solver",
-        target_name=clean_metadata(target_name) or "unknown",
+        tool_name=clean_metadata(meta.get("tool"), default="dayi-stego-solver"),
+        target_name=clean_metadata(target_name, default="unknown"),
         scan_status=clean_metadata(scan_status) or None,
         full_scan=full_scan,
         started_at=clean_metadata(_clean_optional_text(meta.get("started_at"))) or None,
@@ -312,5 +348,5 @@ def load_dayi_report_summary(
         target_integrity_status=integrity_status,
         target_sha256=target_sha256,
         target_size_bytes=target_size_bytes,
-        source_path=clean_metadata(report_path.name) or "report-v1.json",
+        source_path=clean_metadata(report_path.name, default="report-v1.json"),
     )

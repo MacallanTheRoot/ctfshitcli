@@ -187,10 +187,31 @@ def test_dayi_omits_known_flags_and_private_paths_from_summary_metadata(tmp_path
 
     assert found not in serialized and attributed not in serialized
     assert "private-directory-marker" not in serialized
-    assert summary.source_path == "report-v1.json"
+    assert summary.source_path == ""
     assert summary.target_sha256 is None
     assert summary.artifact_kinds == ("clean_artifact",)
     assert summary.tools_executed == ("clean_tool",)
+
+
+def test_dayi_uses_known_nested_flags_and_never_restores_a_suppressed_value(tmp_path: Path) -> None:
+    payload = _valid_report_v1()
+    payload["all_flags_found"] = []
+    payload["flag_attribution"] = {}
+    payload["meta"]["tool"] = "dayi-stego-solver"
+    payload["meta"]["target_file"] = "/tmp/unknown"
+    payload["tool_results"] = [{
+        "tool": "folder-result-marker",
+        "flags_found": ["dayi-stego-solver", "unknown"],
+        "extracted_flags": {"fixture": ["folder-result-marker"]},
+        "ocr_findings": [{"flag_decoder_chains": [{"flag": "report-v1.json"}]}],
+    }]
+    report = tmp_path / "report-v1.json"
+    report.write_text(json.dumps(payload), encoding="utf-8")
+
+    summary = load_dayi_report_summary(report)
+
+    assert summary.tool_name == summary.target_name == summary.source_path == ""
+    assert summary.tools_executed == ()
 
 
 @pytest.mark.parametrize("bad_version", [2, 0, "1", True, None])
