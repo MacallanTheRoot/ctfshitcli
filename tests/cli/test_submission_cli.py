@@ -323,8 +323,11 @@ def test_submit_preserves_nonmatching_local_metadata(
     assert not (challenge / ATTEMPTS_FILENAME).exists()
 
 
-@pytest.mark.parametrize("selection", ["default", "same-explicit", "foreign-explicit"])
-@pytest.mark.parametrize("standalone", [False, True])
+@pytest.mark.parametrize(("selection", "standalone"), [
+    ("default", False), ("same-explicit", False), ("foreign-explicit", False),
+    ("default", True), ("same-explicit", True), ("foreign-explicit", True),
+    ("same-explicit-url-only-default", False),
+])
 def test_submit_matches_the_effective_event_in_a_legacy_workspace(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selection: str, standalone: bool,
 ) -> None:
@@ -345,7 +348,14 @@ def test_submit_matches_the_effective_event_in_a_legacy_workspace(
     else:
         workspace_config.write_text('{"ctf_name":"Legacy fixture"}', encoding="utf-8")
     default_env = challenge / ".env"
-    default_env.write_text("CTF_URL=https://event.example.invalid\nCTF_TOKEN=ctfd_synthetic_fixture\n", encoding="utf-8")
+    same_event_url = "CTF_URL=https://event.example.invalid\n"
+    credential = "CTF_TOKEN=ctfd_synthetic_fixture\n"
+    default_env.write_text(
+        same_event_url if selection == "same-explicit-url-only-default" else same_event_url + credential,
+        encoding="utf-8",
+    )
+    same_event_env = tmp_path / "same.env"
+    same_event_env.write_text(same_event_url + credential, encoding="utf-8")
     foreign_env = tmp_path / "other.env"
     foreign_env.write_text("CTF_URL=https://other.example.invalid\nCTF_TOKEN=ctfd_synthetic_fixture\n", encoding="utf-8")
     monkeypatch.chdir(challenge)
@@ -361,10 +371,14 @@ def test_submit_matches_the_effective_event_in_a_legacy_workspace(
 
     monkeypatch.setattr(cli_context, "make_client", fake_client)
     monkeypatch.setattr(FlagSubmitter, "submit_single_flag", fake_submit)
-    options = []
-    if selection != "default":
-        options = ["--env", str(default_env if selection == "same-explicit" else foreign_env)]
-    result = CliRunner().invoke(cli, [*options, "submit", "fixture"])
+    selected_paths = {
+        "same-explicit": default_env,
+        "foreign-explicit": foreign_env,
+        "same-explicit-url-only-default": same_event_env,
+    }
+    options = ["--env", str(selected_paths[selection])] if selection in selected_paths else []
+    explicit_id = ["--id", "12"] if selection == "same-explicit-url-only-default" else []
+    result = CliRunner().invoke(cli, [*options, "submit", "fixture", *explicit_id])
     allowed = selection != "foreign-explicit"
 
     assert result.exit_code == (EXIT_OK if allowed or standalone else EXIT_NOT_ACCEPTED), result.output

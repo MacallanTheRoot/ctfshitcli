@@ -852,6 +852,26 @@ def test_export_does_not_overwrite_workspace_data(tmp_path: Path, name: str) -> 
     assert output.read_bytes() == original
 
 
+def test_export_preserves_configured_profiles_registry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from ctfshitcli.services.profiles import add_profile, get_default_profiles_path
+
+    source = tmp_path / "workspace"
+    source.mkdir()
+    (source / WORKSPACE_CONFIG_FILENAME).write_text(
+        '{"ctf_url":"https://example.invalid"}', encoding="utf-8"
+    )
+    config_dir = tmp_path / "config"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config_dir))
+    add_profile("fixture", source)
+    registry = get_default_profiles_path()
+    original = registry.read_bytes()
+
+    result = export_workspace_bundle(source, registry, overwrite=True)
+
+    assert any("protected profiles registry" in error for error in result.errors)
+    assert registry.read_bytes() == original
+
+
 def test_export_without_directory_descriptors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from ctfshitcli.services import portability
 
@@ -2057,6 +2077,29 @@ def test_import_checks_total_size_after_recording_event_binding(
         assert result.files_written == 0
         assert not destination.exists()
         assert stamped == 1
+
+
+@requires_live_import
+def test_import_allows_doc_directory_named_attempts_json(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    doc = source / "attempts.json" / "notes.md"
+    doc.parent.mkdir(parents=True)
+    doc.write_text("# Synthetic notes\n", encoding="utf-8")
+    (source / WORKSPACE_CONFIG_FILENAME).write_text(
+        '{"ctf_url":"https://example.invalid"}', encoding="utf-8"
+    )
+    bundle = tmp_path / "share.tar.gz"
+    assert not export_workspace_bundle(source, bundle).errors
+    destination = tmp_path / "restored"
+
+    preview = import_workspace_bundle(bundle, destination, dry_run=True)
+    assert not preview.errors
+    assert not destination.exists()
+    result = import_workspace_bundle(bundle, destination)
+
+    assert not result.errors
+    assert (destination / "attempts.json" / "notes.md").read_bytes() == doc.read_bytes()
+    assert (destination / WORKSPACE_CONFIG_FILENAME).is_file()
 
 
 @pytest.mark.parametrize(("filename", "diagnostic"), [

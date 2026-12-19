@@ -38,16 +38,21 @@ def _write_report_file(
     *,
     forbidden_paths: Iterable[Path] = (),
 ) -> None:
+    from ctfshitcli.i18n import t
+
     if os.path.lexists(target):
         st = os.lstat(target)
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
             raise ValueError(f"Refusing unsafe report output target: {target}")
     resolved_target = target.resolve()
-    if resolved_target.name.lower() in _PROTECTED_REPORT_TARGET_FILENAMES:
+    target_name = resolved_target.name.lower().rstrip(" .")
+    if target_name in _PROTECTED_REPORT_TARGET_FILENAMES:
         raise ValueError(f"Refusing to overwrite protected workspace file: {target}")
     for forbidden in forbidden_paths:
         if resolved_target == forbidden.resolve():
             raise ValueError(f"Refusing to overwrite selected input file: {target}")
+    if target_name.startswith(".env.") or target_name.endswith(".env"):
+        raise ValueError(t("report.protected_env_output", path=target))
     if not target.parent.exists() or not target.parent.is_dir():
         raise ValueError(f"Output parent directory does not exist: {target.parent}")
 

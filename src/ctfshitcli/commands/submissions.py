@@ -45,7 +45,7 @@ def cmd_submit(ctx, flag, challenge_id):
     """
     import asyncio
 
-    from ctfshitcli.config_manager import resolve_config
+    from ctfshitcli.config_manager import resolve_config, resolve_event_url
     from ctfshitcli.flag_submitter import FlagSubmitter
     from ctfshitcli.i18n import t
     from ctfshitcli.security import parse_http_origin
@@ -71,8 +71,10 @@ def cmd_submit(ctx, flag, challenge_id):
     if workspace is not None:
         try:
             settings = load_workspace_config(workspace)
-            workspace_url = settings["ctf_url"] if "ctf_url" in settings else resolve_config().ctf_url
-            event_matches = parse_http_origin(workspace_url, allow_userinfo=True) == parse_http_origin(
+            workspace_url = settings["ctf_url"] if "ctf_url" in settings else resolve_event_url(env_path=Path(".env"))
+            event_matches = workspace_url is not None and parse_http_origin(
+                workspace_url, allow_userinfo=True
+            ) == parse_http_origin(
                 config.ctf_url, allow_userinfo=True
             )
         except (OSError, ValueError):

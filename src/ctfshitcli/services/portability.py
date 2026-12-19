@@ -49,6 +49,7 @@ from ctfshitcli.security import (
     strip_control_chars,
     supports_dir_fd,
 )
+from ctfshitcli.services.profiles import get_default_profiles_path
 from ctfshitcli.workspace_manager import (
     CHALLENGE_META_FILENAME,
     MAX_META_JSON_BYTES,
@@ -575,6 +576,28 @@ def export_workspace_bundle(
                 dry_run=dry_run,
                 errors=(f"Output parent directory does not exist: {out_file.parent}",),
             )
+        try:
+            registry_path = get_default_profiles_path()
+        except ValueError:
+            # An invalid registry location cannot be selected through profiles.
+            registry_path = None
+        try:
+            if registry_path is not None and out_file.resolve() == registry_path.resolve():
+                return WorkspaceExportResult(
+                    bundle_path=out_file,
+                    workspace_root=root,
+                    format_version=PORTABILITY_FORMAT_VERSION,
+                    dry_run=False,
+                    errors=(f"Refusing to overwrite protected profiles registry: {out_file}",),
+                )
+        except (OSError, RuntimeError, ValueError):
+            return WorkspaceExportResult(
+                bundle_path=out_file,
+                workspace_root=root,
+                format_version=PORTABILITY_FORMAT_VERSION,
+                dry_run=False,
+                errors=(f"Could not verify output destination: {out_file}",),
+            )
 
     staged_items: List[Tuple[BundleFileEntry, bytes]] = []
     warnings: List[str] = []
@@ -1084,13 +1107,14 @@ def _check_event_config_destination(
                     raise ValueError(scan_limit_error)
                 if entry.is_symlink():
                     raise ValueError(f"Cannot verify event ownership through destination symlink: {path}")
-                if entry.name.lower() == _ATTEMPT_HISTORY_FILENAME:
+                is_directory = entry.is_dir(follow_symlinks=False)
+                if entry.name.lower() == _ATTEMPT_HISTORY_FILENAME and not is_directory:
                     raise ValueError(f"Destination already contains unverified attempt history: {path}")
                 if entry.name.lower() == CHALLENGE_META_FILENAME:
                     identity = allowed.get(path)
                     if identity is None or not os.path.samestat(identity, entry.stat(follow_symlinks=False)):
                         raise ValueError(f"Destination already contains unverified challenge metadata: {path}")
-                if entry.is_dir(follow_symlinks=False):
+                if is_directory:
                     pending.append(path)
     if not staging_verified:
         raise ValueError("Import staging directory disappeared before event configuration publication.")

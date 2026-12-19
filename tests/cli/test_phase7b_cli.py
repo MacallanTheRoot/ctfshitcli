@@ -368,6 +368,25 @@ def test_report_preserves_selected_profile_registry(tmp_path: Path, monkeypatch,
     assert registry.read_bytes() == before
 
 
+@pytest.mark.parametrize(("filename", "lang", "diagnostic"), [
+    (".env.local", "en", "Refusing to overwrite environment file"),
+    ("alternate.ENV", "tr", "Ortam dosyasının üzerine yazılamaz"),
+])
+def test_report_preserves_unselected_env_file(
+    tmp_path: Path, monkeypatch, filename: str, lang: str, diagnostic: str,
+) -> None:
+    ws = _make_workspace(tmp_path)
+    monkeypatch.chdir(ws)
+    output = tmp_path / filename
+    before = b"CTF_URL=https://ctf.example.invalid\nCTF_TOKEN=synthetic_fixture\n"
+    output.write_bytes(before)
+
+    result = CliRunner().invoke(cli, ["--lang", lang, "report", "--output", str(output)])
+
+    assert result.exit_code == 1 and diagnostic in result.output
+    assert output.read_bytes() == before
+
+
 def test_report_stderr_sanitizes_metadata_warning(tmp_path: Path, monkeypatch) -> None:
     ws = _make_workspace(tmp_path)
     monkeypatch.chdir(ws)
