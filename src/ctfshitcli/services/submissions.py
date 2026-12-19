@@ -48,7 +48,7 @@ def resolve_submission_target(
     if cid is None:
         if valid_cwd_id is not None:
             if not event_matches:
-                raise ValueError(t("submit.restored_event_id_required"))
+                raise ValueError(t("challenge.restored_event_id_required"))
             cid = valid_cwd_id
             auto_detected = True
             detected_name = str((cwd_meta or {}).get("name", "?"))

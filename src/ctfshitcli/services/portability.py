@@ -188,25 +188,32 @@ def _collect_secret_strings_from_obj(obj: Any, out: Set[str]) -> None:
             _collect_secret_strings_from_obj(item, out)
 
 
-def _collect_env_secrets(env_file: Path, *, max_bytes: int, dir_fd: Optional[int] = None) -> Set[str]:
-    if not _is_safe_regular_file(env_file):
-        return set()
-    try:
-        raw_bytes, exceeded = _read_bounded_regular_file(
-            env_file, max_bytes=min(max_bytes, 256 * 1024), dir_fd=dir_fd
-        )
-        if exceeded:
-            return set()
-        text = raw_bytes.decode("utf-8", errors="ignore")
-    except (OSError, ValueError):
-        return set()
-    values = dotenv_values(stream=io.StringIO(text), interpolate=False)
-    return {
+def _collect_export_env_settings(
+    env_file: Path, *, max_bytes: int, dir_fd: Optional[int] = None
+) -> Tuple[Set[str], bool]:
+    values: Dict[str, Optional[str]] = {}
+    if _is_safe_regular_file(env_file):
+        try:
+            raw_bytes, exceeded = _read_bounded_regular_file(
+                env_file, max_bytes=min(max_bytes, 256 * 1024), dir_fd=dir_fd
+            )
+            if not exceeded:
+                text = raw_bytes.decode("utf-8", errors="ignore")
+                values = dotenv_values(stream=io.StringIO(text), interpolate=False)
+        except (OSError, ValueError):
+            pass
+    secrets = {
         value.strip()
         for key, value in values.items()
         if value and value.strip()
         and (len(value.strip()) >= 4 or any(part in key.lower() for part in _SECRET_KEY_TOKENS))
     }
+    flag_setting = values.get("DISCORD_INCLUDE_FLAG", os.getenv("DISCORD_INCLUDE_FLAG"))
+    try:
+        omit_discord_flag = flag_setting is not None and not validate_discord_include_flag_value(flag_setting)
+    except ValueError:
+        omit_discord_flag = False
+    return secrets, omit_discord_flag
 
 
 def _redact_portable_text(
@@ -307,7 +314,7 @@ def _portable_ctf_url(value: Any, *, keep_legacy_path: bool = False) -> str:
 
 
 def _sanitize_config_payload(
-    raw: Any, *, extra_secrets: Collection[str] = (), keep_legacy_path: bool = False
+    raw: Any, *, extra_secrets: Collection[str] = (), keep_legacy_path: bool = False, omit_discord_flag: bool = False
 ) -> bytes:
     if not isinstance(raw, dict):
         raise ValueError(f"Invalid {WORKSPACE_CONFIG_FILENAME}: expected JSON object.")
@@ -327,6 +334,8 @@ def _sanitize_config_payload(
             cleaned[key] = _redact_portable_text(val, extra_secrets=extra_secrets)
         elif isinstance(val, (bool, int)):
             cleaned[key] = val
+    if omit_discord_flag:
+        cleaned["discord_include_flag"] = False
     return (json.dumps(cleaned, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
 
@@ -476,7 +485,7 @@ def export_workspace_bundle(
     source_directories = {source_root: source_identity}
     try:
         with _export_source_parent(source_root, source_root, source_directories) as source_fd:
-            extra_secrets = _collect_env_secrets(
+            extra_secrets, omit_discord_flag = _collect_export_env_settings(
                 source_root / ".env", max_bytes=active_limits.max_file_bytes, dir_fd=source_fd
             )
     except (OSError, ValueError) as exc:
@@ -531,7 +540,9 @@ def export_workspace_bundle(
                     min(active_limits.max_file_bytes, MAX_WORKSPACE_CONFIG_BYTES),
                 )
                 _collect_secret_strings_from_obj(raw_cfg, extra_secrets)
-                cfg_bytes = _sanitize_config_payload(raw_cfg, extra_secrets=extra_secrets)
+                cfg_bytes = _sanitize_config_payload(
+                    raw_cfg, extra_secrets=extra_secrets, omit_discord_flag=omit_discord_flag
+                )
                 err = _add_entry(WORKSPACE_CONFIG_FILENAME, cfg_bytes, "config")
                 if err:
                     return WorkspaceExportResult(
@@ -920,8 +931,13 @@ def _check_event_config_destination(
     *,
     allowed: Dict[Path, os.stat_result],
     staging: Optional[Tuple[Path, os.stat_result]] = None,
+    reserved_entries: int = 0,
 ) -> None:
     """Refuse to put existing challenge state under a newly imported event."""
+    scan_limit_error = "Import destination is too large to verify existing challenge state."
+    remaining = _MAX_EVENT_DESTINATION_ENTRIES - reserved_entries
+    if remaining < 0:
+        raise ValueError(scan_limit_error)
     try:
         destination.lstat()
     except FileNotFoundError:
@@ -929,7 +945,6 @@ def _check_event_config_destination(
             return
         raise
     pending = [destination]
-    remaining = _MAX_EVENT_DESTINATION_ENTRIES
     staging_verified = staging is None
     while pending:
         with os.scandir(pending.pop()) as entries:
@@ -942,7 +957,7 @@ def _check_event_config_destination(
                     continue
                 remaining -= 1
                 if remaining < 0:
-                    raise ValueError("Import destination is too large to verify existing challenge state.")
+                    raise ValueError(scan_limit_error)
                 if entry.is_symlink():
                     raise ValueError(f"Cannot verify event ownership through destination symlink: {path}")
                 if entry.name.lower() == CHALLENGE_META_FILENAME:
@@ -1485,15 +1500,6 @@ def import_workspace_bundle(
             errors=(f"Import aborted: {len(conflicts)} destination conflict(s) exist (no files overwritten).",),
         )
 
-    if installs_config:
-        try:
-            _check_event_config_destination(dest, allowed={})
-        except (OSError, ValueError) as exc:
-            return WorkspaceImportResult(
-                bundle_path=bundle, destination_root=dest, format_version=PORTABILITY_FORMAT_VERSION,
-                dry_run=dry_run, files_planned=tuple(planned), errors=(str(exc),),
-            )
-
     for target, rel_sub, _ in target_pairs:
         if any(os.path.normcase(str(parent)) in seen_target_keys for parent in target.parents):
             return WorkspaceImportResult(
@@ -1513,6 +1519,23 @@ def import_workspace_bundle(
             files_planned=tuple(planned),
             errors=(f"Import destination is not a directory: {dest}",),
         )
+
+    if installs_config:
+        growth = {
+            target for target, relative_path, _ in target_pairs if relative_path != WORKSPACE_CONFIG_FILENAME
+        }
+        for target, _, _ in target_pairs:
+            for parent in target.parents:
+                if parent == dest or parent in expected_directories:
+                    break
+                growth.add(parent)
+        try:
+            _check_event_config_destination(dest, allowed={}, reserved_entries=len(growth))
+        except (OSError, ValueError) as exc:
+            return WorkspaceImportResult(
+                bundle_path=bundle, destination_root=dest, format_version=PORTABILITY_FORMAT_VERSION,
+                dry_run=dry_run, files_planned=tuple(planned), errors=(str(exc),),
+            )
 
     if dry_run:
         return WorkspaceImportResult(

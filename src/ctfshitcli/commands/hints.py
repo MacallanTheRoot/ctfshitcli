@@ -8,7 +8,7 @@ import click
 
 from ctfshitcli import cli_context
 from ctfshitcli.ui_renderer import render_error
-from ctfshitcli.workspace_manager import detect_challenge_context
+from ctfshitcli.workspace_manager import detect_challenge_context, portable_event_matches
 
 
 @click.group("hint")
@@ -25,12 +25,16 @@ def cmd_hint_list(ctx, challenge_id):
     import asyncio
 
     from ctfshitcli.hint_manager import HintManager
+    from ctfshitcli.i18n import t
 
     config = cli_context.load_config(ctx.obj)
     cid = challenge_id
     if cid is None:
         meta = detect_challenge_context()
         if meta and meta.get("id"):
+            if not portable_event_matches(meta, config.ctf_url):
+                render_error(t("challenge.id_required_title"), t("challenge.restored_event_id_required"))
+                sys.exit(1)
             cid = int(meta["id"])
         else:
             render_error("ID Required", "Provide --id or run inside a challenge directory.")

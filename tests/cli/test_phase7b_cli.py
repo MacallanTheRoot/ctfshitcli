@@ -42,6 +42,48 @@ def _make_workspace(root: Path) -> Path:
     return ws
 
 
+@pytest.mark.parametrize("command", [("pull",), ("hint", "list")])
+@pytest.mark.parametrize(("origin", "explicit_id", "allow"), [
+    ("legacy", False, True),
+    ("https://event.example.invalid:443", False, True),
+    ("https://another.example.invalid", False, False),
+    (None, False, False),
+    (None, True, True),
+])
+def test_operational_challenge_inference_checks_restored_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: tuple[str, ...],
+    origin: str | None, explicit_id: bool, allow: bool,
+) -> None:
+    from ctfshitcli import cli_context
+    from ctfshitcli.workspace_manager import PORTABLE_EVENT_ORIGIN_KEY
+
+    challenge = tmp_path / "challenge"
+    challenge.mkdir()
+    metadata: dict[str, Any] = {"id": 42, "name": "Fixture"}
+    if origin != "legacy":
+        metadata[PORTABLE_EVENT_ORIGIN_KEY] = origin
+    (challenge / CHALLENGE_META_FILENAME).write_text(json.dumps(metadata), encoding="utf-8")
+    env_file = tmp_path / "event.env"
+    env_file.write_text("CTF_URL=https://event.example.invalid\nCTF_TOKEN=ctfd_synthetic_fixture\n", encoding="utf-8")
+    monkeypatch.chdir(challenge)
+
+    class ClientBoundaryReached(Exception):
+        pass
+
+    def stop_before_client(config: object) -> None:
+        raise ClientBoundaryReached
+
+    monkeypatch.setattr(cli_context, "make_client", stop_before_client)
+    options = ["--id", "42"] if explicit_id else []
+    result = CliRunner().invoke(cli, ["--env", str(env_file), *command, *options])
+    if allow:
+        assert isinstance(result.exception, ClientBoundaryReached)
+    else:
+        assert result.exit_code == 1
+        assert not isinstance(result.exception, ClientBoundaryReached)
+        assert "verified binding" in result.output
+
+
 def test_cli_stats_and_report_en_tr_and_readonly_0o555(tmp_path: Path, monkeypatch) -> None:
     ws = _make_workspace(tmp_path)
     monkeypatch.chdir(ws)

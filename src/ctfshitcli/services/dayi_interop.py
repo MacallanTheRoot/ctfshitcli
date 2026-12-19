@@ -243,7 +243,8 @@ def load_dayi_report_summary(
 
     raw_target = _clean_text(meta.get("target_file"), default="unknown")
     windows_target = PureWindowsPath(raw_target)
-    target_name = windows_target.name if windows_target.drive or "\\" in raw_target else PurePosixPath(raw_target).name
+    use_windows_path = "\\" in raw_target or bool(windows_target.drive and not raw_target.startswith("/"))
+    target_name = windows_target.name if use_windows_path else PurePosixPath(raw_target).name
     target_name = strip_control_chars(target_name).strip() or "unknown"
 
     target_integrity = meta.get("target_integrity")

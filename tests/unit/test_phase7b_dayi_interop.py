@@ -131,6 +131,15 @@ def test_dayi_keeps_only_target_basename_from_windows_reports(tmp_path: Path, ta
     assert report.read_text(encoding="utf-8") == original
 
 
+def test_dayi_keeps_posix_basename_with_double_slash(tmp_path: Path) -> None:
+    payload = _valid_report_v1()
+    payload["meta"]["target_file"] = "//fixture_directory/sample.png"
+    report = tmp_path / "report-v1.json"
+    report.write_text(json.dumps(payload), encoding="utf-8")
+
+    assert load_dayi_report_summary(report).target_name == "sample.png"
+
+
 @pytest.mark.parametrize("bad_version", [2, 0, "1", True, None])
 def test_rejects_unsupported_or_invalid_schema_version(tmp_path: Path, bad_version: Any) -> None:
     payload = _valid_report_v1()

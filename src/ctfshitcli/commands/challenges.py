@@ -653,9 +653,9 @@ def cmd_pull(
 
     # ── SINGLE CHALLENGE MODE ─────────────────────────────────────────────────
     try:
-        cid, detected_name = resolve_pull_challenge_id(challenge_id)
+        cid, detected_name = resolve_pull_challenge_id(challenge_id, event_url=config.ctf_url)
     except ValueError as exc:
-        render_error("Challenge ID Required", str(exc))
+        render_error(t("challenge.id_required_title"), str(exc))
         sys.exit(1)
 
     if detected_name is not None:

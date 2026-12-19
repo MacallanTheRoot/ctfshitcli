@@ -323,6 +323,50 @@ def test_submit_preserves_nonmatching_local_metadata(
     assert not (challenge / ATTEMPTS_FILENAME).exists()
 
 
+@pytest.mark.parametrize("selection", ["default", "same-explicit", "foreign-explicit"])
+def test_submit_matches_the_effective_event_in_a_legacy_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selection: str,
+) -> None:
+    from contextlib import asynccontextmanager
+
+    from ctfshitcli import cli_context
+    from ctfshitcli.flag_submitter import FlagSubmitter
+    from ctfshitcli.models import FlagSubmissionResult
+    from ctfshitcli.submission_outcomes import SubmissionOutcome
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    init_workspace(workspace, "https://event.example.invalid", "ctfd_synthetic_fixture", "Fixture")
+    challenge = add_challenge("web/fixture", challenge_id=12, workspace_root=workspace)["root"]
+    (workspace / ".ctf_config.json").write_text('{"ctf_name":"Legacy fixture"}', encoding="utf-8")
+    default_env = challenge / ".env"
+    default_env.write_text("CTF_URL=https://event.example.invalid\nCTF_TOKEN=ctfd_synthetic_fixture\n", encoding="utf-8")
+    foreign_env = tmp_path / "other.env"
+    foreign_env.write_text("CTF_URL=https://other.example.invalid\nCTF_TOKEN=ctfd_synthetic_fixture\n", encoding="utf-8")
+    monkeypatch.chdir(challenge)
+
+    @asynccontextmanager
+    async def fake_client(config: object):
+        assert selection != "foreign-explicit"
+        yield None
+
+    async def fake_submit(self: FlagSubmitter, challenge_id: int, flag: str) -> FlagSubmissionResult:
+        assert challenge_id == 12
+        return FlagSubmissionResult(challenge_id, "Fixture", flag, success=True, outcome=SubmissionOutcome.CORRECT)
+
+    monkeypatch.setattr(cli_context, "make_client", fake_client)
+    monkeypatch.setattr(FlagSubmitter, "submit_single_flag", fake_submit)
+    options = []
+    if selection != "default":
+        options = ["--env", str(default_env if selection == "same-explicit" else foreign_env)]
+    result = CliRunner().invoke(cli, [*options, "submit", "fixture"])
+    allowed = selection != "foreign-explicit"
+
+    assert result.exit_code == (EXIT_OK if allowed else EXIT_NOT_ACCEPTED), result.output
+    assert json.loads((challenge / ".challenge.json").read_bytes())["solved"] is allowed
+    assert (challenge / ATTEMPTS_FILENAME).exists() is allowed
+
+
 @pytest.mark.parametrize("outcome_name", ["CORRECT", "ALREADY_SOLVED"])
 def test_submit_rechecks_event_binding_at_local_write(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome_name: str

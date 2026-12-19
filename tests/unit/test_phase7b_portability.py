@@ -1666,6 +1666,58 @@ def test_import_excludes_its_staging_directory_from_event_destination_limit(
 
 
 @requires_live_import
+@pytest.mark.parametrize(("files", "existing", "limit", "fits"), [
+    (("README.md",), "original.txt", 1, False),
+    (("README.md",), "original.txt", 2, True),
+    (("Web/README.md", "Web/notes.md"), None, 2, False),
+    (("Web/README.md", "Web/notes.md"), None, 3, True),
+    (("Web/README.md", "Web/notes.md"), "Web/original.txt", 4, True),
+])
+def test_import_preflights_planned_event_destination_growth(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, files: tuple[str, ...],
+    existing: str | None, limit: int, fits: bool,
+) -> None:
+    from ctfshitcli.services import portability
+
+    config_member = f"workspace/{WORKSPACE_CONFIG_FILENAME}"
+    payloads = {f"workspace/{path}": b"Portable document" for path in files}
+    payloads[config_member] = b'{"ctf_url":"https://fixture.example.invalid"}'
+    manifest = {
+        "format_version": PORTABILITY_FORMAT_VERSION,
+        "files": [{
+            "arcname": name, "size_bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(),
+            "kind": "config" if name == config_member else "documentation",
+        } for name, data in payloads.items()],
+    }
+    bundle = tmp_path / "share.tar.gz"
+    _build_tar(bundle, {**payloads, "manifest.json": json.dumps(manifest).encode("utf-8")})
+    destination = tmp_path / "destination"
+    if existing is not None:
+        sentinel = destination / existing
+        sentinel.parent.mkdir(parents=True)
+        sentinel.write_text("Existing document", encoding="utf-8")
+    monkeypatch.setattr(portability, "_MAX_EVENT_DESTINATION_ENTRIES", limit)
+
+    preview = import_workspace_bundle(bundle, destination, dry_run=True)
+    assert not (destination / WORKSPACE_CONFIG_FILENAME).exists()
+    live = import_workspace_bundle(bundle, destination)
+    if fits:
+        assert not preview.errors and not live.errors
+        assert live.files_written == len(files) + 1
+        for path in files:
+            assert (destination / path).read_text(encoding="utf-8") == "Portable document"
+    else:
+        assert any("too large to verify" in error for error in preview.errors)
+        assert live.errors == preview.errors
+        assert live.files_written == 0
+        assert all(not (destination / path).exists() for path in files)
+    assert (destination / WORKSPACE_CONFIG_FILENAME).exists() == fits
+    if existing is not None:
+        assert (destination / existing).read_text(encoding="utf-8") == "Existing document"
+    assert not list(destination.glob(".ctf_import_tmp_*"))
+
+
+@requires_live_import
 @pytest.mark.parametrize("replace_staging", [False, True])
 def test_import_stops_before_event_config_if_staging_directory_moves(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replace_staging: bool
@@ -1727,6 +1779,48 @@ def test_config_only_import_keeps_discord_opt_out_through_default_env(
     assert resolve_config().discord_include_flag is False
     assert resolve_config(env_file).discord_include_flag is True
     assert env_file.read_text(encoding="utf-8") == original
+
+
+@requires_live_import
+@pytest.mark.parametrize(("source_setting", "exported_setting", "opt_out"), [
+    ("DISCORD_INCLUDE_FLAG=off\n", "true", True),
+    ("", "false", True),
+    ("DISCORD_INCLUDE_FLAG=\n", "false", False),
+])
+def test_portability_preserves_discord_opt_out_from_environment_without_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source_setting: str, exported_setting: str, opt_out: bool,
+) -> None:
+    from ctfshitcli.config_manager import resolve_config
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / WORKSPACE_CONFIG_FILENAME).write_text('{"ctf_name":"Synthetic fixture"}', encoding="utf-8")
+    source_env = source / ".env"
+    source_env_text = "CTF_TOKEN=ctfd_private_source_fixture\n" + source_setting
+    source_env.write_text(source_env_text, encoding="utf-8")
+    monkeypatch.setenv("DISCORD_INCLUDE_FLAG", exported_setting)
+    bundle = tmp_path / "share.tar.gz"
+    assert not export_workspace_bundle(source, bundle).errors
+
+    with tarfile.open(bundle) as archive:
+        config_member = f"workspace/{WORKSPACE_CONFIG_FILENAME}"
+        assert set(archive.getnames()) == {"manifest.json", config_member}
+        config = archive.extractfile(config_member)
+        assert config is not None
+        content = config.read()
+        assert b"ctfd_private_source_fixture" not in content
+        assert json.loads(content).get("discord_include_flag") is (False if opt_out else None)
+
+    destination = tmp_path / "destination"
+    destination.mkdir()
+    dest_env = destination / ".env"
+    dest_env_text = "CTF_URL=https://fixture.example.invalid\nCTF_TOKEN=ctfd_other_fixture\nDISCORD_INCLUDE_FLAG=true\n"
+    dest_env.write_text(dest_env_text, encoding="utf-8")
+    assert not import_workspace_bundle(bundle, destination).errors
+    monkeypatch.chdir(destination)
+    assert resolve_config().discord_include_flag == (not opt_out)
+    assert dest_env.read_text(encoding="utf-8") == dest_env_text
+    assert source_env.read_text(encoding="utf-8") == source_env_text
 
 
 @requires_live_import

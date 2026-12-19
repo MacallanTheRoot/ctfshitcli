@@ -45,6 +45,7 @@ def cmd_submit(ctx, flag, challenge_id):
     """
     import asyncio
 
+    from ctfshitcli.config_manager import resolve_config
     from ctfshitcli.flag_submitter import FlagSubmitter
     from ctfshitcli.i18n import t
     from ctfshitcli.security import parse_http_origin
@@ -60,7 +61,7 @@ def cmd_submit(ctx, flag, challenge_id):
     try:
         target = resolve_submission_target(challenge_id, cwd=Path.cwd(), event_url=config.ctf_url)
     except ValueError as exc:
-        title = "submit.id_required_title" if challenge_id is None else "submit.invalid_id_title"
+        title = "challenge.id_required_title" if challenge_id is None else "submit.invalid_id_title"
         render_error(t(title), str(exc))
         sys.exit(1)
 
@@ -70,9 +71,9 @@ def cmd_submit(ctx, flag, challenge_id):
     if workspace is not None:
         try:
             settings = load_workspace_config(workspace)
-            event_matches = "ctf_url" in settings and (
-                parse_http_origin(settings["ctf_url"], allow_userinfo=True)
-                == parse_http_origin(config.ctf_url, allow_userinfo=True)
+            workspace_url = settings["ctf_url"] if "ctf_url" in settings else resolve_config().ctf_url
+            event_matches = parse_http_origin(workspace_url, allow_userinfo=True) == parse_http_origin(
+                config.ctf_url, allow_userinfo=True
             )
         except (OSError, ValueError):
             event_matches = False
