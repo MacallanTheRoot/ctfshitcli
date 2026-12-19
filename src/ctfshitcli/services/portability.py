@@ -438,6 +438,7 @@ def _sanitize_config_payload(
 
 def _sanitize_challenge_meta_payload(
     raw: Any, *, extra_secrets: Collection[str] = (), budget: Optional[_ExportRedactionBudget] = None,
+    legacy_origin: Optional[str] = None,
 ) -> bytes:
     if not isinstance(raw, dict):
         raise ValueError(f"Invalid {CHALLENGE_META_FILENAME}: expected JSON object.")
@@ -447,6 +448,8 @@ def _sanitize_challenge_meta_payload(
             continue
         low = key.lower()
         if any(tok in low for tok in _SECRET_KEY_TOKENS):
+            continue
+        if key == PORTABLE_EVENT_ORIGIN_KEY and legacy_origin is not None:
             continue
         if isinstance(val, str):
             cleaned[key] = _redact_portable_text(val, extra_secrets=extra_secrets, budget=budget)
@@ -460,6 +463,10 @@ def _sanitize_challenge_meta_payload(
                 elif isinstance(item, (bool, int, float)) or item is None:
                     safe_list.append(item)
             cleaned[key] = safe_list
+    if legacy_origin is not None:
+        # The inferred workspace URL supplies event configuration only. A matching existing marker may retain it.
+        verified = PORTABLE_EVENT_ORIGIN_KEY in raw and portable_event_matches(raw, legacy_origin)
+        cleaned[PORTABLE_EVENT_ORIGIN_KEY] = legacy_origin if verified else None
     return (json.dumps(cleaned, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
 
@@ -547,7 +554,11 @@ def export_workspace_bundle(
     parent_identity: Optional[os.stat_result] = None
     if not dry_run:
         output_name = out_file.name.lower().rstrip(" .")
-        if output_name in _PROTECTED_EXPORT_FILENAMES or output_name == ".env" or output_name.startswith(".env."):
+        if (
+            output_name in _PROTECTED_EXPORT_FILENAMES
+            or output_name.startswith(".env.")
+            or output_name.endswith(".env")
+        ):
             return WorkspaceExportResult(
                 bundle_path=out_file,
                 workspace_root=root,
@@ -597,6 +608,14 @@ def export_workspace_bundle(
                 format_version=PORTABILITY_FORMAT_VERSION,
                 dry_run=False,
                 errors=(f"Could not verify output destination: {out_file}",),
+            )
+        if overwrite and not output_name.endswith((".tar.gz", ".tgz")):
+            return WorkspaceExportResult(
+                bundle_path=out_file,
+                workspace_root=root,
+                format_version=PORTABILITY_FORMAT_VERSION,
+                dry_run=False,
+                errors=(f"Overwrite requires a .tar.gz or .tgz bundle destination: {out_file}",),
             )
 
     staged_items: List[Tuple[BundleFileEntry, bytes]] = []
@@ -744,7 +763,9 @@ def export_workspace_bundle(
                     extra_secrets.update(local_secrets)
                     budget.check_secrets(extra_secrets)
                     meta_secrets = _normalize_export_secrets(local_secrets, budget)
-                    meta_bytes = _sanitize_challenge_meta_payload(raw_meta, extra_secrets=meta_secrets, budget=budget)
+                    meta_bytes = _sanitize_challenge_meta_payload(
+                        raw_meta, extra_secrets=meta_secrets, budget=budget, legacy_origin=legacy_origin,
+                    )
                 except _RedactionWorkLimitError as exc:
                     return _failed(str(exc))
                 except (OSError, ValueError, RecursionError) as exc:
@@ -776,9 +797,14 @@ def export_workspace_bundle(
         except _RedactionWorkLimitError as exc:
             return _failed(str(exc))
         for entry, content in pending_metadata:
-            sanitize = _sanitize_config_payload if entry.kind == "config" else _sanitize_challenge_meta_payload
             try:
-                safe_bytes = sanitize(json.loads(content), extra_secrets=metadata_secrets, budget=budget)
+                payload = json.loads(content)
+                if entry.kind == "config":
+                    safe_bytes = _sanitize_config_payload(payload, extra_secrets=metadata_secrets, budget=budget)
+                else:
+                    safe_bytes = _sanitize_challenge_meta_payload(
+                        payload, extra_secrets=metadata_secrets, budget=budget, legacy_origin=legacy_origin,
+                    )
             except _RedactionWorkLimitError as exc:
                 return _failed(str(exc))
             err = _add_entry(entry.arcname[len("workspace/") :], safe_bytes, entry.kind)

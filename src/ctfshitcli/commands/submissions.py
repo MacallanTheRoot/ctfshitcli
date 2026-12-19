@@ -57,31 +57,36 @@ def cmd_submit(ctx, flag, challenge_id):
     from ctfshitcli.workspace_manager import load_workspace_config
 
     config = cli_context.load_config(ctx.obj)
+    cwd = Path.cwd()
 
     try:
-        target = resolve_submission_target(challenge_id, cwd=Path.cwd(), event_url=config.ctf_url)
+        target = resolve_submission_target(challenge_id, cwd=cwd, event_url=config.ctf_url)
     except ValueError as exc:
         title = "challenge.id_required_title" if challenge_id is None else "submit.invalid_id_title"
         render_error(t(title), str(exc))
         sys.exit(1)
 
     env_path = (ctx.obj or {}).get("env")
-    workspace = find_workspace_root() if env_path else None
-    event_matches = True
-    if workspace is not None:
+    workspace = find_workspace_root(cwd) if env_path else None
+
+    def workspace_event_matches() -> bool:
         try:
+            if find_workspace_root(cwd) != workspace:
+                return False
             settings = load_workspace_config(workspace)
-            workspace_url = settings["ctf_url"] if "ctf_url" in settings else resolve_event_url(env_path=Path(".env"))
-            event_matches = workspace_url is not None and parse_http_origin(
+            workspace_url = settings["ctf_url"] if "ctf_url" in settings else resolve_event_url(env_path=cwd / ".env")
+            return workspace_url is not None and parse_http_origin(
                 workspace_url, allow_userinfo=True
             ) == parse_http_origin(
                 config.ctf_url, allow_userinfo=True
             )
         except (OSError, ValueError):
-            event_matches = False
-        if not event_matches and target.auto_detected:
-            render_error(t("submit.explicit_id_title"), t("submit.explicit_id_event_mismatch"))
-            sys.exit(EXIT_NOT_ACCEPTED)
+            return False
+
+    event_matches = workspace_event_matches() if workspace is not None else True
+    if not event_matches and target.auto_detected:
+        render_error(t("submit.explicit_id_title"), t("submit.explicit_id_event_mismatch"))
+        sys.exit(EXIT_NOT_ACCEPTED)
     detached_without_binding = False
     if env_path and workspace is None and not target.event_binding[0]:
         try:
@@ -132,12 +137,13 @@ def cmd_submit(ctx, flag, challenge_id):
                     api,
                     flag,
                     challenge_id=target.challenge_id,
-                    cwd=Path.cwd(),
+                    cwd=cwd,
                     flag_format=config.flag_format,
                     event_url=config.ctf_url,
                     allow_local_persistence=allow_local_persistence,
                     require_local_match=target.auto_detected,
                     expected_event_binding=target.event_binding,
+                    recheck_local_event=workspace_event_matches if workspace is not None else None,
                     on_remote_result=_on_remote_result,
                 )
             except ValueError as exc:

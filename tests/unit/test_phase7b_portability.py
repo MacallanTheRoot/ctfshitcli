@@ -838,7 +838,7 @@ def test_export_reports_if_destination_moves_during_publication(
 
 
 @pytest.mark.parametrize("name", [
-    WORKSPACE_CONFIG_FILENAME, ".env.local", "README.md", "ctf_cache.db",
+    WORKSPACE_CONFIG_FILENAME, ".env.local", "alternate.ENV", "README.md", "ctf_cache.db",
     "README.md.", ".env .", ".ctf_config.json. ",
 ])
 def test_export_does_not_overwrite_workspace_data(tmp_path: Path, name: str) -> None:
@@ -849,6 +849,19 @@ def test_export_does_not_overwrite_workspace_data(tmp_path: Path, name: str) -> 
     result = export_workspace_bundle(tmp_path, output, overwrite=True)
 
     assert "protected workspace file" in result.errors[0]
+    assert output.read_bytes() == original
+
+
+def test_export_preserves_non_archive_destination_with_overwrite(tmp_path: Path) -> None:
+    source = tmp_path / "workspace"
+    source.mkdir()
+    output = tmp_path / "custom-settings"
+    original = b"CTF_URL=https://example.invalid\nCTF_TOKEN=synthetic_fixture\n"
+    output.write_bytes(original)
+
+    result = export_workspace_bundle(source, output, overwrite=True)
+
+    assert any("Overwrite requires" in error for error in result.errors)
     assert output.read_bytes() == original
 
 
@@ -1977,8 +1990,14 @@ def test_export_masks_normalized_saved_answers_and_multiline_headers(tmp_path: P
 
 
 @requires_live_import
-def test_legacy_export_preserves_env_origin_for_explicit_local_targeting(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("known_origin", "challenge_env"), [
+    (True, False), (False, False), (False, True),
+])
+def test_legacy_export_preserves_config_url_without_granting_challenge_binding(
+    tmp_path: Path, known_origin: bool, challenge_env: bool,
+) -> None:
     from ctfshitcli.services.submissions import resolve_submission_target
+    from ctfshitcli.workspace_manager import PORTABLE_EVENT_ORIGIN_KEY
 
     source = tmp_path / "workspace"
     challenge = source / "Web"
@@ -1988,18 +2007,29 @@ def test_legacy_export_preserves_env_origin_for_explicit_local_targeting(tmp_pat
         "EVENT_HOST=fixture.example.invalid\nCTF_URL=https://${EVENT_HOST}\nCTF_TOKEN=ctfd_private_fixture\n",
         encoding="utf-8",
     )
-    (challenge / CHALLENGE_META_FILENAME).write_text('{"id":12,"name":"Fixture"}', encoding="utf-8")
+    origin = "https://fixture.example.invalid"
+    metadata: Dict[str, Any] = {"id": 12, "name": "Fixture"}
+    if known_origin:
+        metadata[PORTABLE_EVENT_ORIGIN_KEY] = origin
+    if challenge_env:
+        (challenge / ".env").write_text(
+            "CTF_URL=https://different.example.invalid\nCTF_TOKEN=other_synthetic_fixture\n",
+            encoding="utf-8",
+        )
+    (challenge / CHALLENGE_META_FILENAME).write_text(json.dumps(metadata), encoding="utf-8")
     output = tmp_path / "bundle.tar.gz"
     destination = tmp_path / "restored"
 
     assert not export_workspace_bundle(source, output).errors
     assert not import_workspace_bundle(output, destination).errors
-    origin = "https://fixture.example.invalid"
     assert json.loads((destination / WORKSPACE_CONFIG_FILENAME).read_bytes())["ctf_url"] == origin
     assert not (destination / ".env").exists()
+    assert not (destination / "Web" / ".env").exists()
+    restored = json.loads((destination / "Web" / CHALLENGE_META_FILENAME).read_bytes())
+    assert restored[PORTABLE_EVENT_ORIGIN_KEY] == (origin if known_origin else None)
     with pytest.raises(ValueError, match="require explicit selection"):
         resolve_submission_target(None, cwd=destination / "Web", event_url=origin)
-    assert resolve_submission_target(12, cwd=destination / "Web", event_url=origin).local_dir_matches
+    assert resolve_submission_target(12, cwd=destination / "Web", event_url=origin).local_dir_matches is known_origin
 
 
 @requires_live_import

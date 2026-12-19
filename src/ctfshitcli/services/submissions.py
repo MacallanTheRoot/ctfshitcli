@@ -158,6 +158,7 @@ async def submit_manual_flag(
     allow_local_persistence: bool = True,
     require_local_match: bool = False,
     expected_event_binding: Optional[Tuple[bool, object]] = None,
+    recheck_local_event: Optional[Callable[[], bool]] = None,
     on_remote_result: Optional[Callable[[FlagSubmissionResult], None]] = None,
 ) -> ManualSubmissionResult:
     """Execute manual flag submission and conditional local persistence."""
@@ -191,6 +192,9 @@ async def submit_manual_flag(
             )
         elif binding_changed:
             mismatch_warning = t("submit.event_binding_changed")
+    if local_dir_matches and recheck_local_event is not None and not recheck_local_event():
+        local_dir_matches = False
+        mismatch_warning = t("submit.local_event_mismatch")
     if local_dir_matches:
         local_history_persisted, local_metadata_persisted, local_warnings = persist_local_submission_result(
             challenge_dir=effective_cwd,
