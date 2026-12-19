@@ -834,7 +834,7 @@ def test_export_reports_if_destination_moves_during_publication(
     with tarfile.open(published) as bundle:
         member = bundle.extractfile(f"workspace/{WORKSPACE_CONFIG_FILENAME}")
         assert member is not None
-        assert json.load(member) == {"event_name": "Updated event"}
+        assert json.load(member) == {"event_name": "Updated event", "discord_include_flag": False}
 
 
 @pytest.mark.parametrize("name", [
@@ -846,10 +846,11 @@ def test_export_does_not_overwrite_workspace_data(tmp_path: Path, name: str) -> 
     original = b'{"event_name":"Synthetic"}\n'
     output.write_bytes(original)
 
-    result = export_workspace_bundle(tmp_path, output, overwrite=True)
-
-    assert "protected workspace file" in result.errors[0]
-    assert output.read_bytes() == original
+    for dry_run in (True, False):
+        result = export_workspace_bundle(tmp_path, output, overwrite=True, dry_run=dry_run)
+        assert result.dry_run is dry_run
+        assert "protected workspace file" in result.errors[0]
+        assert output.read_bytes() == original
 
 
 def test_export_preserves_non_archive_destination_with_overwrite(tmp_path: Path) -> None:
@@ -859,10 +860,11 @@ def test_export_preserves_non_archive_destination_with_overwrite(tmp_path: Path)
     original = b"CTF_URL=https://example.invalid\nCTF_TOKEN=synthetic_fixture\n"
     output.write_bytes(original)
 
-    result = export_workspace_bundle(source, output, overwrite=True)
-
-    assert any("Overwrite requires" in error for error in result.errors)
-    assert output.read_bytes() == original
+    for dry_run in (True, False):
+        result = export_workspace_bundle(source, output, overwrite=True, dry_run=dry_run)
+        assert result.dry_run is dry_run
+        assert any("Overwrite requires" in error for error in result.errors)
+        assert output.read_bytes() == original
 
 
 def test_export_preserves_configured_profiles_registry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -879,10 +881,29 @@ def test_export_preserves_configured_profiles_registry(tmp_path: Path, monkeypat
     registry = get_default_profiles_path()
     original = registry.read_bytes()
 
-    result = export_workspace_bundle(source, registry, overwrite=True)
+    for dry_run in (True, False):
+        result = export_workspace_bundle(source, registry, overwrite=True, dry_run=dry_run)
+        assert result.dry_run is dry_run
+        assert any("protected profiles registry" in error for error in result.errors)
+        assert registry.read_bytes() == original
 
-    assert any("protected profiles registry" in error for error in result.errors)
-    assert registry.read_bytes() == original
+
+def test_export_preview_checks_existing_output_and_parent_without_writes(tmp_path: Path) -> None:
+    source = tmp_path / "workspace"
+    source.mkdir()
+    existing = tmp_path / "existing.tar.gz"
+    existing.write_bytes(b"Existing fixture")
+    missing_parent = tmp_path / "missing"
+    original_entries = set(tmp_path.iterdir())
+    for output, diagnostic in (
+        (existing, "already exists"), (missing_parent / "new.tar.gz", "parent directory does not exist"),
+    ):
+        preview = export_workspace_bundle(source, output, dry_run=True)
+        live = export_workspace_bundle(source, output)
+        assert preview.errors == live.errors
+        assert diagnostic in preview.errors[0]
+    assert existing.read_bytes() == b"Existing fixture"
+    assert set(tmp_path.iterdir()) == original_entries
 
 
 def test_export_without_directory_descriptors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -902,7 +923,7 @@ def test_export_without_directory_descriptors(tmp_path: Path, monkeypatch: pytes
     with tarfile.open(output) as bundle:
         member = bundle.extractfile(f"workspace/{WORKSPACE_CONFIG_FILENAME}")
         assert member is not None
-        assert json.load(member) == {"event_name": "Updated event"}
+        assert json.load(member) == {"event_name": "Updated event", "discord_include_flag": False}
     if os.name == "posix":
         assert output.stat().st_mode & 0o777 == 0o600
     assert not list(tmp_path.glob(".ctf_bundle_*"))
@@ -1815,16 +1836,16 @@ def test_config_only_import_keeps_discord_opt_out_through_default_env(
 
 
 @requires_live_import
-@pytest.mark.parametrize(("source_setting", "exported_setting", "opt_out"), [
-    ("DISCORD_INCLUDE_FLAG=off\n", "true", True),
-    ("", "false", True),
-    ("DISCORD_INCLUDE_FLAG=\n", "false", False),
-    ("SHARE_FLAGS=no\nDISCORD_INCLUDE_FLAG=${SHARE_FLAGS}\n", "true", True),
-    ("SHARE_FLAGS=yes\nDISCORD_INCLUDE_FLAG=${SHARE_FLAGS}\n", "false", False),
-    ("DISCORD_INCLUDE_FLAG=off\n#" + "x" * (300 * 1024) + "\n", "true", True),
+@pytest.mark.parametrize(("source_setting", "exported_setting"), [
+    ("DISCORD_INCLUDE_FLAG=off\n", "true"),
+    ("", "false"),
+    ("DISCORD_INCLUDE_FLAG=\n", "false"),
+    ("SHARE_FLAGS=no\nDISCORD_INCLUDE_FLAG=${SHARE_FLAGS}\n", "true"),
+    ("SHARE_FLAGS=yes\nDISCORD_INCLUDE_FLAG=${SHARE_FLAGS}\n", "false"),
+    ("DISCORD_INCLUDE_FLAG=off\n#" + "x" * (300 * 1024) + "\n", "true"),
 ], ids=["file-opt-out", "process-opt-out", "blank", "interpolated-opt-out", "interpolated-opt-in", "large"])
 def test_portability_preserves_discord_opt_out_from_environment_without_secrets(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source_setting: str, exported_setting: str, opt_out: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source_setting: str, exported_setting: str,
 ) -> None:
     from ctfshitcli.config_manager import resolve_config
 
@@ -1845,7 +1866,7 @@ def test_portability_preserves_discord_opt_out_from_environment_without_secrets(
         assert config is not None
         content = config.read()
         assert b"ctfd_private_source_fixture" not in content
-        assert json.loads(content).get("discord_include_flag") is (False if opt_out else None)
+        assert json.loads(content)["discord_include_flag"] is False
 
     destination = tmp_path / "destination"
     destination.mkdir()
@@ -1854,9 +1875,66 @@ def test_portability_preserves_discord_opt_out_from_environment_without_secrets(
     dest_env.write_text(dest_env_text, encoding="utf-8")
     assert not import_workspace_bundle(bundle, destination).errors
     monkeypatch.chdir(destination)
-    assert resolve_config().discord_include_flag == (not opt_out)
+    assert resolve_config().discord_include_flag is False
     assert dest_env.read_text(encoding="utf-8") == dest_env_text
     assert source_env.read_text(encoding="utf-8") == source_env_text
+
+
+@requires_live_import
+@pytest.mark.parametrize("legacy_archive", [False, True])
+def test_portability_defaults_to_no_flag_sharing_for_untransferred_watch_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy_archive: bool,
+) -> None:
+    from ctfshitcli.config_manager import resolve_config
+
+    origin = "https://fixture.example.invalid"
+    source = tmp_path / "source"
+    challenge = source / "Web"
+    challenge.mkdir(parents=True)
+    source_config = source / WORKSPACE_CONFIG_FILENAME
+    source_json = {"ctf_url": origin}
+    source_config.write_text(json.dumps({**source_json, "discord_include_flag": True}), encoding="utf-8")
+    omitted_env = challenge / ".env"
+    omitted_env.write_text(
+        f"CTF_URL={origin}\nCTF_TOKEN=synthetic_source_token\nDISCORD_INCLUDE_FLAG=off\n", encoding="utf-8",
+    )
+    assert resolve_config(omitted_env).discord_include_flag is False
+
+    bundle = tmp_path / "share.tar.gz"
+    if legacy_archive:
+        name = f"workspace/{WORKSPACE_CONFIG_FILENAME}"
+        content = json.dumps(source_json).encode("utf-8")
+        manifest = {
+            "format_version": PORTABILITY_FORMAT_VERSION,
+            "files": [{
+                "arcname": name, "size_bytes": len(content),
+                "sha256": hashlib.sha256(content).hexdigest(), "kind": "config",
+            }],
+        }
+        _build_tar(bundle, {"manifest.json": json.dumps(manifest).encode("utf-8"), name: content})
+    else:
+        assert not export_workspace_bundle(source, bundle).errors
+        with tarfile.open(bundle) as archive:
+            assert set(archive.getnames()) == {"manifest.json", f"workspace/{WORKSPACE_CONFIG_FILENAME}"}
+
+    destination = tmp_path / "destination"
+    destination.mkdir()
+    destination_env = destination / ".env"
+    credentials = f"CTF_URL={origin}\nCTF_TOKEN=synthetic_destination_token\nDISCORD_INCLUDE_FLAG=true\n"
+    destination_env.write_text(credentials, encoding="utf-8")
+    assert not import_workspace_bundle(bundle, destination, dry_run=True).errors
+    assert set(destination.iterdir()) == {destination_env}
+    assert not import_workspace_bundle(bundle, destination).errors
+
+    restored_config = json.loads((destination / WORKSPACE_CONFIG_FILENAME).read_bytes())
+    assert restored_config == {**source_json, "discord_include_flag": False}
+    assert destination_env.read_text(encoding="utf-8") == credentials
+    assert not (destination / "Web" / ".env").exists()
+    assert json.loads(source_config.read_bytes())["discord_include_flag"] is True
+    monkeypatch.chdir(destination)
+    restored = resolve_config()
+    assert restored.api_token == "synthetic_destination_token"
+    assert restored.discord_include_flag is False
 
 
 def test_export_checks_discord_privacy_expansion_before_publication(
@@ -2033,11 +2111,15 @@ def test_legacy_export_preserves_config_url_without_granting_challenge_binding(
 
 
 @requires_live_import
-@pytest.mark.parametrize(("source_url", "already_unbound"), [
-    (None, False), ("https://fixture.example.invalid", True), ("https://fixture.example.invalid", False),
+@pytest.mark.parametrize(("source_url", "existing_marker"), [
+    (None, "missing"),
+    ("https://fixture.example.invalid", "unbound"),
+    ("https://fixture.example.invalid", "missing"),
+    ("https://fixture.example.invalid", "foreign"),
+    ("https://fixture.example.invalid", "matching"),
 ])
 def test_restored_ids_require_explicit_selection_even_when_events_match(
-    tmp_path: Path, source_url: str | None, already_unbound: bool
+    tmp_path: Path, source_url: str | None, existing_marker: str,
 ) -> None:
     from ctfshitcli.services.submissions import resolve_submission_target
     from ctfshitcli.workspace_manager import PORTABLE_EVENT_ORIGIN_KEY
@@ -2046,8 +2128,9 @@ def test_restored_ids_require_explicit_selection_even_when_events_match(
     category = source / "Web"
     category.mkdir(parents=True)
     meta: Dict[str, Any] = {"id": 12, "name": "Fixture"}
-    if already_unbound:
-        meta[PORTABLE_EVENT_ORIGIN_KEY] = None
+    if existing_marker != "missing":
+        origins = {"unbound": None, "foreign": "https://third.example.invalid", "matching": source_url}
+        meta[PORTABLE_EVENT_ORIGIN_KEY] = origins[existing_marker]
     (category / CHALLENGE_META_FILENAME).write_text(json.dumps(meta), encoding="utf-8")
     if source_url:
         (source / WORKSPACE_CONFIG_FILENAME).write_text(json.dumps({"ctf_url": source_url}), encoding="utf-8")
@@ -2059,17 +2142,17 @@ def test_restored_ids_require_explicit_selection_even_when_events_match(
 
     restored = json.loads((destination / "Web" / CHALLENGE_META_FILENAME).read_text(encoding="utf-8"))
     assert restored["id"] == 12
-    expected_origin = None if already_unbound else source_url
+    expected_origin = source_url if existing_marker == "matching" else None
     assert restored[PORTABLE_EVENT_ORIGIN_KEY] == expected_origin
     with pytest.raises(ValueError, match="require explicit selection"):
         resolve_submission_target(None, cwd=destination / "Web", event_url="https://other.example.invalid")
     explicit = resolve_submission_target(12, cwd=destination / "Web", event_url="https://other.example.invalid")
     assert not explicit.local_dir_matches
-    if expected_origin:
+    if source_url:
         with pytest.raises(ValueError, match="require explicit selection"):
-            resolve_submission_target(None, cwd=destination / "Web", event_url=f"{expected_origin}:443")
-        matching_explicit = resolve_submission_target(12, cwd=destination / "Web", event_url=f"{expected_origin}:443")
-        assert matching_explicit.local_dir_matches
+            resolve_submission_target(None, cwd=destination / "Web", event_url=f"{source_url}:443")
+        matching_explicit = resolve_submission_target(12, cwd=destination / "Web", event_url=f"{source_url}:443")
+        assert matching_explicit.local_dir_matches is (expected_origin is not None)
 
 
 def test_import_checks_total_size_after_recording_event_binding(

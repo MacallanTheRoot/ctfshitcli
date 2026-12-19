@@ -386,6 +386,59 @@ def test_submit_matches_the_effective_event_in_a_legacy_workspace(
     assert (challenge / ATTEMPTS_FILENAME).exists() is allowed
 
 
+@pytest.mark.parametrize("event_source", ["process", "marker", "conflicting-process", "blank-default"])
+def test_legacy_explicit_submit_uses_independent_event_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, event_source: str,
+) -> None:
+    from contextlib import asynccontextmanager
+
+    from ctfshitcli import cli_context
+    from ctfshitcli.flag_submitter import FlagSubmitter
+    from ctfshitcli.models import FlagSubmissionResult
+    from ctfshitcli.submission_outcomes import SubmissionOutcome
+    from ctfshitcli.workspace_manager import PORTABLE_EVENT_ORIGIN_KEY
+
+    origin = "https://event.example.invalid"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    init_workspace(workspace, origin, "synthetic_fixture", "Fixture")
+    (workspace / ".ctf_config.json").write_text('{"ctf_name":"Legacy fixture"}', encoding="utf-8")
+    challenge = add_challenge("web/fixture", challenge_id=12, workspace_root=workspace)["root"]
+    metadata = challenge / ".challenge.json"
+    if event_source in ("marker", "conflicting-process"):
+        original = json.loads(metadata.read_bytes())
+        metadata.write_text(json.dumps({**original, PORTABLE_EVENT_ORIGIN_KEY: origin}), encoding="utf-8")
+    if event_source != "marker":
+        process_url = "https://different.example.invalid" if event_source == "conflicting-process" else origin
+        monkeypatch.setenv("CTF_URL", process_url)
+    original_meta = metadata.read_bytes()
+    selected = tmp_path / "selected.env"
+    selected.write_text(f"CTF_URL={origin}\nCTF_TOKEN=synthetic_fixture\n", encoding="utf-8")
+    monkeypatch.chdir(challenge)
+    if event_source == "blank-default":
+        (challenge / ".env").write_text("CTF_URL=\n", encoding="utf-8")
+
+    @asynccontextmanager
+    async def fake_client(config: object):
+        yield None
+
+    async def fake_submit(self: FlagSubmitter, challenge_id: int, flag: str) -> FlagSubmissionResult:
+        assert challenge_id == 12
+        return FlagSubmissionResult(challenge_id, "Fixture", flag, success=True, outcome=SubmissionOutcome.CORRECT)
+
+    monkeypatch.setattr(cli_context, "make_client", fake_client)
+    monkeypatch.setattr(FlagSubmitter, "submit_single_flag", fake_submit)
+    options = [] if event_source == "process" else ["--id", "12"]
+    result = CliRunner().invoke(cli, ["--env", str(selected), "submit", "fixture", *options])
+
+    assert result.exit_code == EXIT_OK, result.output
+    writable = event_source in ("process", "marker")
+    assert (challenge / ATTEMPTS_FILENAME).exists() is writable
+    assert json.loads(metadata.read_bytes())["solved"] is writable
+    if not writable:
+        assert metadata.read_bytes() == original_meta
+
+
 def test_submit_rechecks_legacy_default_event_after_remote_result(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -551,73 +551,6 @@ def export_workspace_bundle(
             errors=(f"Workspace directory not found or unsafe: {root}",),
         )
 
-    parent_identity: Optional[os.stat_result] = None
-    if not dry_run:
-        output_name = out_file.name.lower().rstrip(" .")
-        if (
-            output_name in _PROTECTED_EXPORT_FILENAMES
-            or output_name.startswith(".env.")
-            or output_name.endswith(".env")
-        ):
-            return WorkspaceExportResult(
-                bundle_path=out_file,
-                workspace_root=root,
-                format_version=PORTABILITY_FORMAT_VERSION,
-                dry_run=False,
-                errors=(f"Refusing to overwrite protected workspace file: {out_file}",),
-            )
-        if os.path.lexists(out_file):
-            if os.path.islink(out_file) or not overwrite:
-                return WorkspaceExportResult(
-                    bundle_path=out_file,
-                    workspace_root=root,
-                    format_version=PORTABILITY_FORMAT_VERSION,
-                    dry_run=dry_run,
-                    errors=(f"Output bundle already exists (use --overwrite): {out_file}",),
-                )
-        try:
-            parent_identity = out_file.parent.stat()
-            if not stat.S_ISDIR(parent_identity.st_mode):
-                raise NotADirectoryError(out_file.parent)
-        except OSError:
-            return WorkspaceExportResult(
-                bundle_path=out_file,
-                workspace_root=root,
-                format_version=PORTABILITY_FORMAT_VERSION,
-                dry_run=dry_run,
-                errors=(f"Output parent directory does not exist: {out_file.parent}",),
-            )
-        try:
-            registry_path = get_default_profiles_path()
-        except ValueError:
-            # An invalid registry location cannot be selected through profiles.
-            registry_path = None
-        try:
-            if registry_path is not None and out_file.resolve() == registry_path.resolve():
-                return WorkspaceExportResult(
-                    bundle_path=out_file,
-                    workspace_root=root,
-                    format_version=PORTABILITY_FORMAT_VERSION,
-                    dry_run=False,
-                    errors=(f"Refusing to overwrite protected profiles registry: {out_file}",),
-                )
-        except (OSError, RuntimeError, ValueError):
-            return WorkspaceExportResult(
-                bundle_path=out_file,
-                workspace_root=root,
-                format_version=PORTABILITY_FORMAT_VERSION,
-                dry_run=False,
-                errors=(f"Could not verify output destination: {out_file}",),
-            )
-        if overwrite and not output_name.endswith((".tar.gz", ".tgz")):
-            return WorkspaceExportResult(
-                bundle_path=out_file,
-                workspace_root=root,
-                format_version=PORTABILITY_FORMAT_VERSION,
-                dry_run=False,
-                errors=(f"Overwrite requires a .tar.gz or .tgz bundle destination: {out_file}",),
-            )
-
     staged_items: List[Tuple[BundleFileEntry, bytes]] = []
     warnings: List[str] = []
     skipped_entries = 0
@@ -630,6 +563,43 @@ def export_workspace_bundle(
             bundle_path=out_file, workspace_root=root, format_version=PORTABILITY_FORMAT_VERSION,
             dry_run=dry_run, skipped_entries=skipped_entries, warnings=tuple(warnings), errors=(message,),
         )
+
+    output_name = out_file.name.lower().rstrip(" .")
+    if (
+        output_name in _PROTECTED_EXPORT_FILENAMES
+        or output_name.startswith(".env.")
+        or output_name.endswith(".env")
+    ):
+        return _failed(f"Refusing to overwrite protected workspace file: {out_file}")
+    try:
+        target_info = out_file.lstat()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return _failed(f"Could not verify output destination: {out_file}")
+    else:
+        if not overwrite:
+            return _failed(f"Output bundle already exists (use --overwrite): {out_file}")
+        if not stat.S_ISREG(target_info.st_mode):
+            return _failed(f"Refusing unsafe output bundle destination: {out_file}")
+    try:
+        parent_identity = out_file.parent.stat()
+    except OSError:
+        return _failed(f"Output parent directory does not exist: {out_file.parent}")
+    if not stat.S_ISDIR(parent_identity.st_mode):
+        return _failed(f"Output parent directory does not exist: {out_file.parent}")
+    try:
+        registry_path = get_default_profiles_path()
+    except ValueError:
+        # An invalid registry location cannot be selected through profiles.
+        registry_path = None
+    try:
+        if registry_path is not None and out_file.resolve() == registry_path.resolve():
+            return _failed(f"Refusing to overwrite protected profiles registry: {out_file}")
+    except (OSError, RuntimeError, ValueError):
+        return _failed(f"Could not verify output destination: {out_file}")
+    if overwrite and not output_name.endswith((".tar.gz", ".tgz")):
+        return _failed(f"Overwrite requires a .tar.gz or .tgz bundle destination: {out_file}")
 
     cfg_path = source_root / WORKSPACE_CONFIG_FILENAME
     raw_cfg = None
@@ -706,7 +676,7 @@ def export_workspace_bundle(
             config_secrets = _normalize_export_secrets(extra_secrets, budget)
             cfg_payload = {**raw_cfg, "ctf_url": legacy_origin} if legacy_origin is not None else raw_cfg
             cfg_bytes = _sanitize_config_payload(
-                cfg_payload, extra_secrets=config_secrets, omit_discord_flag=omit_discord_flag, budget=budget,
+                cfg_payload, extra_secrets=config_secrets, omit_discord_flag=True, budget=budget,
             )
         except (ValueError, RecursionError) as exc:
             return _failed(f"Failed to read {WORKSPACE_CONFIG_FILENAME}: {exc}")
@@ -924,7 +894,6 @@ def export_workspace_bundle(
             warnings=tuple(warnings),
         )
 
-    assert parent_identity is not None
     errors: List[str] = []
     tmp_path: Optional[Path] = None
     tmp_target: Optional[Path] = None
@@ -1462,6 +1431,9 @@ def import_workspace_bundle(
             )
         if kind in ("config", "challenge_meta"):
             try:
+                installed_limit = MAX_WORKSPACE_CONFIG_BYTES if kind == "config" else MAX_META_JSON_BYTES
+                if len(actual) > installed_limit:
+                    raise ValueError(f"Metadata exceeds installed size limit of {installed_limit} bytes.")
                 metadata = json.loads(actual.decode("utf-8"))
                 restored_legacy_url = False
                 if kind == "config" and isinstance(metadata, dict):
@@ -1472,13 +1444,16 @@ def import_workspace_bundle(
                         metadata["ctf_url"] = portable_url
                 if kind == "config":
                     sanitized = _sanitize_config_payload(metadata, keep_legacy_path=True)
-                    installed_limit = MAX_WORKSPACE_CONFIG_BYTES
                 else:
                     sanitized = _sanitize_challenge_meta_payload(metadata)
-                    installed_limit = MAX_META_JSON_BYTES
                 if metadata != json.loads(sanitized):
                     raise ValueError("Metadata includes fields or values outside the portable format.")
-                if restored_legacy_url:
+                if kind == "config" and metadata.get("discord_include_flag") is not False:
+                    # Older bundles may not carry an opt-out, particularly from an excluded Watch environment.
+                    member_bytes[arcname] = _sanitize_config_payload(
+                        metadata, keep_legacy_path=True, omit_discord_flag=True,
+                    )
+                elif restored_legacy_url:
                     member_bytes[arcname] = sanitized
                 if len(member_bytes[arcname]) > installed_limit:
                     raise ValueError(f"Metadata exceeds installed size limit of {installed_limit} bytes.")
@@ -1552,7 +1527,8 @@ def import_workspace_bundle(
         if entry.kind != "challenge_meta":
             continue
         metadata = json.loads(member_bytes[entry.arcname])
-        metadata[PORTABLE_EVENT_ORIGIN_KEY] = event_url if portable_event_matches(metadata, event_url) else None
+        independently_bound = PORTABLE_EVENT_ORIGIN_KEY in metadata and portable_event_matches(metadata, event_url)
+        metadata[PORTABLE_EVENT_ORIGIN_KEY] = event_url if independently_bound else None
         payload = (json.dumps(metadata, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
         if len(payload) > min(active_limits.max_file_bytes, MAX_META_JSON_BYTES):
             return WorkspaceImportResult(

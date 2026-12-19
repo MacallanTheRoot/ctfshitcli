@@ -54,8 +54,6 @@ def cmd_submit(ctx, flag, challenge_id):
         resolve_submission_target,
         submit_manual_flag,
     )
-    from ctfshitcli.workspace_manager import load_workspace_config
-
     config = cli_context.load_config(ctx.obj)
     cwd = Path.cwd()
 
@@ -73,8 +71,9 @@ def cmd_submit(ctx, flag, challenge_id):
         try:
             if find_workspace_root(cwd) != workspace:
                 return False
-            settings = load_workspace_config(workspace)
-            workspace_url = settings["ctf_url"] if "ctf_url" in settings else resolve_event_url(env_path=cwd / ".env")
+            workspace_url = resolve_event_url(workspace_root=workspace, cwd=cwd)
+            if workspace_url is None:
+                return target.event_binding[0] and target.local_dir_matches
             return workspace_url is not None and parse_http_origin(
                 workspace_url, allow_userinfo=True
             ) == parse_http_origin(

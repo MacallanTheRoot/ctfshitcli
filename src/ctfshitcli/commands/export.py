@@ -43,7 +43,7 @@ def cmd_export_writeups(out):
 
 @cmd_export_group.command("workspace")
 @click.option("--output", "-o", "output_path", required=True, type=click.Path(path_type=Path), help="Destination .tar.gz bundle path.")
-@click.option("--dry-run", is_flag=True, help="Preview included files without writing a bundle.")
+@click.option("--dry-run", is_flag=True, help="Validate the destination and preview included files without writing a bundle.")
 @click.option("--overwrite", is_flag=True, help="Allow overwriting an existing output bundle.")
 @click.option("--json", "json_output", is_flag=True, help="Emit structured JSON output without ANSI formatting.")
 def cmd_export_workspace(
