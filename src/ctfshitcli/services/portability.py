@@ -438,7 +438,7 @@ def _sanitize_config_payload(
 
 def _sanitize_challenge_meta_payload(
     raw: Any, *, extra_secrets: Collection[str] = (), budget: Optional[_ExportRedactionBudget] = None,
-    legacy_origin: Optional[str] = None,
+    workspace_event_url: Optional[str] = None,
 ) -> bytes:
     if not isinstance(raw, dict):
         raise ValueError(f"Invalid {CHALLENGE_META_FILENAME}: expected JSON object.")
@@ -449,7 +449,7 @@ def _sanitize_challenge_meta_payload(
         low = key.lower()
         if any(tok in low for tok in _SECRET_KEY_TOKENS):
             continue
-        if key == PORTABLE_EVENT_ORIGIN_KEY and legacy_origin is not None:
+        if key == PORTABLE_EVENT_ORIGIN_KEY and workspace_event_url is not None:
             continue
         if isinstance(val, str):
             cleaned[key] = _redact_portable_text(val, extra_secrets=extra_secrets, budget=budget)
@@ -463,10 +463,10 @@ def _sanitize_challenge_meta_payload(
                 elif isinstance(item, (bool, int, float)) or item is None:
                     safe_list.append(item)
             cleaned[key] = safe_list
-    if legacy_origin is not None:
-        # The inferred workspace URL supplies event configuration only. A matching existing marker may retain it.
-        verified = PORTABLE_EVENT_ORIGIN_KEY in raw and portable_event_matches(raw, legacy_origin)
-        cleaned[PORTABLE_EVENT_ORIGIN_KEY] = legacy_origin if verified else None
+    if workspace_event_url is not None:
+        # The event URL is already public in the bundle. Keep it only for records with matching provenance.
+        verified = PORTABLE_EVENT_ORIGIN_KEY in raw and portable_event_matches(raw, workspace_event_url)
+        cleaned[PORTABLE_EVENT_ORIGIN_KEY] = workspace_event_url if verified else None
     return (json.dumps(cleaned, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
 
@@ -670,6 +670,7 @@ def export_workspace_bundle(
         )
         return None
 
+    export_event_url = None
     if raw_cfg is not None:
         try:
             _collect_secret_strings_from_obj(raw_cfg, extra_secrets)
@@ -678,6 +679,7 @@ def export_workspace_bundle(
             cfg_bytes = _sanitize_config_payload(
                 cfg_payload, extra_secrets=config_secrets, omit_discord_flag=True, budget=budget,
             )
+            export_event_url = json.loads(cfg_bytes).get("ctf_url")
         except (ValueError, RecursionError) as exc:
             return _failed(f"Failed to read {WORKSPACE_CONFIG_FILENAME}: {exc}")
         err = _add_entry(WORKSPACE_CONFIG_FILENAME, cfg_bytes, "config")
@@ -734,7 +736,7 @@ def export_workspace_bundle(
                     budget.check_secrets(extra_secrets)
                     meta_secrets = _normalize_export_secrets(local_secrets, budget)
                     meta_bytes = _sanitize_challenge_meta_payload(
-                        raw_meta, extra_secrets=meta_secrets, budget=budget, legacy_origin=legacy_origin,
+                        raw_meta, extra_secrets=meta_secrets, budget=budget, workspace_event_url=export_event_url,
                     )
                 except _RedactionWorkLimitError as exc:
                     return _failed(str(exc))
@@ -773,7 +775,7 @@ def export_workspace_bundle(
                     safe_bytes = _sanitize_config_payload(payload, extra_secrets=metadata_secrets, budget=budget)
                 else:
                     safe_bytes = _sanitize_challenge_meta_payload(
-                        payload, extra_secrets=metadata_secrets, budget=budget, legacy_origin=legacy_origin,
+                        payload, extra_secrets=metadata_secrets, budget=budget, workspace_event_url=export_event_url,
                     )
             except _RedactionWorkLimitError as exc:
                 return _failed(str(exc))

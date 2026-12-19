@@ -2134,6 +2134,9 @@ def test_restored_ids_require_explicit_selection_even_when_events_match(
     (category / CHALLENGE_META_FILENAME).write_text(json.dumps(meta), encoding="utf-8")
     if source_url:
         (source / WORKSPACE_CONFIG_FILENAME).write_text(json.dumps({"ctf_url": source_url}), encoding="utf-8")
+        (source / ".env").write_text(
+            f"CTF_URL={source_url}\nCTF_TOKEN=synthetic_source_fixture\n", encoding="utf-8",
+        )
     bundle = tmp_path / "share.tar.gz"
     assert not export_workspace_bundle(source, bundle).errors
     destination = tmp_path / "restored"
