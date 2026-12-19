@@ -16,10 +16,16 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from ctfshitcli.i18n import t
 from ctfshitcli.models import OfflineChallengeListResult
-from ctfshitcli.security import ensure_contained_path, redact_text, sanitize_url, strip_control_chars
+from ctfshitcli.security import (
+    ensure_contained_path,
+    read_safe_json_file,
+    redact_text,
+    sanitize_url,
+    strip_control_chars,
+)
 from ctfshitcli.terminal_theme import THEME_TOKENS, glyphs_for_console
 from ctfshitcli.ui_renderer import _safe_markup_text, console, render_error, render_info, render_warning
-from ctfshitcli.workspace_manager import slugify
+from ctfshitcli.workspace_manager import CHALLENGE_META_FILENAME, MAX_CONFIG_JSON_BYTES, slugify
 
 
 @dataclass(frozen=True)
@@ -62,6 +68,8 @@ class LocalChallengeDetail:
     cache_is_stale: Optional[bool]
     cache_origin_label: str
     cache_team_state: Optional[str] = None
+    local_dir_status: str = "missing"
+    local_dir_conflict_id: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -113,27 +121,90 @@ def compute_local_category_breakdown(
     return tuple(rows)
 
 
-def _check_local_dir_presence(workspace_root: Path, category: Optional[str], name: str) -> Tuple[Optional[str], bool]:
+def _read_local_dir_challenge_id(ch_dir: Path, root_resolved: Path) -> Tuple[str, Optional[int]]:
+    """Read-only, symlink-safe `.challenge.json` ID lookup without retaining secret fields."""
+    try:
+        ensure_contained_path(root_resolved, ch_dir, allow_equal=False)
+        meta_path = ch_dir / CHALLENGE_META_FILENAME
+        st = os.lstat(meta_path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+            return "unverified", None
+        raw = read_safe_json_file(meta_path, max_bytes=MAX_CONFIG_JSON_BYTES)
+    except (OSError, ValueError):
+        return "unverified", None
+    if not isinstance(raw, dict):
+        return "unverified", None
+    raw_id = raw.get("id")
+    if isinstance(raw_id, int) and not isinstance(raw_id, bool) and raw_id > 0:
+        return "found", raw_id
+    if isinstance(raw_id, str):
+        stripped = raw_id.strip()
+        if stripped.isascii() and stripped.isdigit():
+            parsed = int(stripped)
+            if parsed > 0:
+                return "found", parsed
+    return "unverified", None
+
+
+def _check_local_dir_presence(
+    workspace_root: Path,
+    category: Optional[str],
+    name: str,
+    challenge_id: int = 0,
+) -> Tuple[Optional[str], bool, str, Optional[int]]:
     """Read-only contained check for `<workspace>/<slug(category)>/<slug(name)>` without following symlinks."""
     try:
-        effective_cat = "misc" if category is None else category
-        cat_slug = slugify(effective_cat)
-        ch_slug = slugify(name or "challenge")
-        relpath = f"{cat_slug}/{ch_slug}"
-        root_resolved = workspace_root.resolve()
-        cat_dir = workspace_root / cat_slug
-        ch_dir = cat_dir / ch_slug
+        if category is None:
+            candidate_cats: Tuple[str, ...] = ("misc",)
+        elif category == "":
+            # Explicit empty category scaffolds under `challenge/`, whereas OfflineCache
+            # normalizes omitted API `category` to `""` while pull_all_challenges uses `misc/`.
+            candidate_cats = ("challenge", "misc")
+        else:
+            candidate_cats = (category,)
 
-        st_cat = os.lstat(cat_dir)
-        if stat.S_ISLNK(st_cat.st_mode) or not stat.S_ISDIR(st_cat.st_mode):
-            return relpath, False
-        st_ch = os.lstat(ch_dir)
-        if stat.S_ISLNK(st_ch.st_mode) or not stat.S_ISDIR(st_ch.st_mode):
-            return relpath, False
-        ensure_contained_path(root_resolved, ch_dir, allow_equal=False)
-        return relpath, True
+        ch_slug = slugify(name or "challenge")
+        root_resolved = workspace_root.resolve()
+        primary_relpath: Optional[str] = None
+        first_unverified_relpath: Optional[str] = None
+        first_conflict: Optional[Tuple[str, int]] = None
+
+        for cat_candidate in candidate_cats:
+            cat_slug = slugify(cat_candidate)
+            relpath = f"{cat_slug}/{ch_slug}"
+            if primary_relpath is None:
+                primary_relpath = relpath
+
+            cat_dir = workspace_root / cat_slug
+            ch_dir = cat_dir / ch_slug
+            try:
+                st_cat = os.lstat(cat_dir)
+                if stat.S_ISLNK(st_cat.st_mode) or not stat.S_ISDIR(st_cat.st_mode):
+                    continue
+                st_ch = os.lstat(ch_dir)
+                if stat.S_ISLNK(st_ch.st_mode) or not stat.S_ISDIR(st_ch.st_mode):
+                    continue
+                ensure_contained_path(root_resolved, ch_dir, allow_equal=False)
+            except (OSError, ValueError):
+                continue
+
+            id_state, found_id = _read_local_dir_challenge_id(ch_dir, root_resolved)
+            if challenge_id > 0 and id_state == "found" and found_id is not None:
+                if found_id == challenge_id:
+                    return relpath, True, "present", None
+                if first_conflict is None:
+                    first_conflict = (relpath, found_id)
+                continue
+            if first_unverified_relpath is None:
+                first_unverified_relpath = relpath
+
+        if first_unverified_relpath is not None:
+            return first_unverified_relpath, True, "unverified", None
+        if first_conflict is not None:
+            return first_conflict[0], False, "id_mismatch", first_conflict[1]
+        return primary_relpath, False, "missing", None
     except (OSError, ValueError):
-        return None, False
+        return None, False, "missing", None
 
 
 def build_local_challenge_detail(
@@ -157,7 +228,12 @@ def build_local_challenge_detail(
     file_count = len(raw_files) if isinstance(raw_files, list) else 0
 
     dir_cat: Optional[str] = None if raw_category is None else str(raw_category)
-    relpath, exists = _check_local_dir_presence(workspace_root, dir_cat, name)
+    relpath, exists, dir_status, conflict_id = _check_local_dir_presence(
+        workspace_root,
+        dir_cat,
+        name,
+        challenge_id=cid,
+    )
 
     meta = result.cache_meta
     if meta is None:
@@ -190,6 +266,8 @@ def build_local_challenge_detail(
         cache_is_stale=is_stale,
         cache_origin_label=origin_label,
         cache_team_state=team_state,
+        local_dir_status=dir_status,
+        local_dir_conflict_id=conflict_id,
     )
 
 
@@ -296,7 +374,18 @@ def _render_detail_view(detail: LocalChallengeDetail) -> None:
     else:
         team_disp = t("browse.val.unknown")
 
-    if detail.local_dir_exists and detail.local_dir_relpath:
+    if detail.local_dir_status == "id_mismatch" and detail.local_dir_relpath and detail.local_dir_conflict_id is not None:
+        local_dir_disp = t(
+            "browse.detail.local_id_mismatch",
+            relpath=_safe_markup_text(redact_text(detail.local_dir_relpath)),
+            other_id=detail.local_dir_conflict_id,
+        )
+    elif detail.local_dir_status == "unverified" and detail.local_dir_relpath:
+        local_dir_disp = t(
+            "browse.detail.local_unverified",
+            relpath=_safe_markup_text(redact_text(detail.local_dir_relpath)),
+        )
+    elif detail.local_dir_exists and detail.local_dir_relpath:
         local_dir_disp = t("browse.detail.local_present", relpath=_safe_markup_text(redact_text(detail.local_dir_relpath)))
     else:
         local_dir_disp = t("browse.detail.local_missing")
@@ -402,37 +491,37 @@ def run_interactive_browser(
 
     Returns 0 on normal exit/EOF, 1 on non-TTY refusal or safety limit, 130 on Ctrl-C.
     """
-    active_limits = limits or BrowserLimits()
-    tty_ok = is_interactive_terminal() if is_tty is None else bool(is_tty)
-    if not tty_ok:
-        render_error(t("browse.non_tty_title"), t("browse.non_tty_detail"))
-        return 1
-
-    all_challenges = list(result.challenges)
-    if len(all_challenges) > active_limits.max_browsable_records:
-        browsable = all_challenges[: active_limits.max_browsable_records]
-        render_warning(
-            t("alert.warning"),
-            t("browse.truncated_notice", shown=len(browsable), total=len(all_challenges)),
-        )
-    else:
-        browsable = all_challenges
-
-    if not browsable:
-        render_info(t("table.empty_title"), t("table.empty_detail"))
-        return 0
-
-    read_input = input_fn if input_fn is not None else input
-    page_size = active_limits.page_size
-    total_pages = max(1, (len(browsable) + page_size - 1) // page_size)
-    page = 0
-    view = "list"  # "list" | "detail" | "categories"
-    selected_idx = 0
-    invalid_attempts = 0
-    turns = 0
-    cache_notes_line = _format_browser_cache_notes(result)
-
     try:
+        active_limits = limits or BrowserLimits()
+        tty_ok = is_interactive_terminal() if is_tty is None else bool(is_tty)
+        if not tty_ok:
+            render_error(t("browse.non_tty_title"), t("browse.non_tty_detail"))
+            return 1
+
+        all_challenges = list(result.challenges)
+        if len(all_challenges) > active_limits.max_browsable_records:
+            browsable = all_challenges[: active_limits.max_browsable_records]
+            render_warning(
+                t("alert.warning"),
+                t("browse.truncated_notice", shown=len(browsable), total=len(all_challenges)),
+            )
+        else:
+            browsable = all_challenges
+
+        if not browsable:
+            render_info(t("table.empty_title"), t("table.empty_detail"))
+            return 0
+
+        read_input = input_fn if input_fn is not None else input
+        page_size = active_limits.page_size
+        total_pages = max(1, (len(browsable) + page_size - 1) // page_size)
+        page = 0
+        view = "list"  # "list" | "detail" | "categories"
+        selected_idx = 0
+        invalid_attempts = 0
+        turns = 0
+        cache_notes_line = _format_browser_cache_notes(result)
+
         categories_rows = compute_local_category_breakdown(browsable)
 
         while turns < active_limits.max_session_turns:

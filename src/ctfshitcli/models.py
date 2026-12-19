@@ -18,9 +18,12 @@ if TYPE_CHECKING:
     from ctfshitcli.offline_cache import CacheMetadata
 
 __all__ = [
+    "ActivitySummary",
     "BulkPullResult",
     "BulkSubmissionWorkflowResult",
+    "BundleFileEntry",
     "CachedCategoryCount",
+    "CategoryStatsRow",
     "CategorySummaryResult",
     "CategorySummaryRow",
     "ChallengeIdentityResolution",
@@ -36,6 +39,7 @@ __all__ = [
     "ManualSubmissionResult",
     "OfflineChallengeListResult",
     "OnlineChallengeListResult",
+    "PortabilityLimits",
     "ProfileInspection",
     "ProfileLimits",
     "ProfileListResult",
@@ -43,6 +47,9 @@ __all__ = [
     "SinglePullResult",
     "SubmissionHistoryLookupResult",
     "SyncOfflineResult",
+    "WorkspaceExportResult",
+    "WorkspaceImportResult",
+    "WorkspaceStatsReport",
     "WorkspaceStatusLimits",
     "WorkspaceStatusReport",
 ]
@@ -309,6 +316,7 @@ class ChallengeIdentityResolution:
     local_dir_matches: bool
     cwd_challenge_id: Optional[int]
     mismatch_warning: Optional[str] = None
+    event_binding: Tuple[bool, object] = (False, None)
 
 
 @dataclass(frozen=True)
@@ -475,6 +483,7 @@ class WorkspaceStatusReport:
     cache_categories: Tuple[CachedCategoryCount, ...] = ()
     warnings: Tuple[str, ...] = ()
     errors: Tuple[str, ...] = ()
+    cache_errors: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -545,3 +554,137 @@ class ProfileOperationResult:
     workspace_path: Path
     active_profile: Optional[str]
     warnings: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class CategoryStatsRow:
+    """Per-category completion and point summary for local workspace statistics."""
+
+    category: str
+    total: Optional[int]
+    completed: Optional[int]
+    remaining: Optional[int]
+    completion_pct: Optional[float]
+    earned_points: Optional[int] = None
+    total_points: Optional[int] = None
+    local_dirs_total: int = 0
+    local_dirs_solved: int = 0
+    source: str = "unavailable"
+
+
+@dataclass(frozen=True)
+class ActivitySummary:
+    """Read-only summary of local submission history timestamps and counts."""
+
+    available: bool
+    total_attempts: int = 0
+    accepted_attempts: int = 0
+    last_activity_at: Optional[str] = None
+    earliest_activity_at: Optional[str] = None
+    challenges_with_history: int = 0
+    missing_timestamp_count: int = 0
+
+
+@dataclass(frozen=True)
+class WorkspaceStatsReport:
+    """Read-only local workspace and team statistics report (`T7.5`)."""
+
+    generated_at: str
+    workspace_root: Optional[Path]
+    workspace_available: bool
+    event_name: Optional[str]
+    event_origin: Optional[str]
+    data_source: str  # "cache" | "local" | "cache_and_local" | "unavailable"
+    cache_status: str
+    cache_available: bool
+    cache_is_stale: Optional[bool]
+    cache_is_legacy: Optional[bool]
+    cache_last_sync_at: Optional[str]
+    team_state: Optional[str]
+    individual_attribution_available: bool
+    total_challenges: Optional[int]
+    completed_challenges: Optional[int]
+    remaining_challenges: Optional[int]
+    completion_pct: Optional[float]
+    earned_points: Optional[int]
+    total_points: Optional[int]
+    points_pct: Optional[float]
+    points_incomplete: bool
+    local_challenges_total: Optional[int]
+    local_challenges_solved: Optional[int]
+    workspace_coverage_pct: Optional[float]
+    duplicate_records_count: int = 0
+    missing_category_count: int = 0
+    partial_records_count: int = 0
+    categories: Tuple[CategoryStatsRow, ...] = ()
+    activity: ActivitySummary = ActivitySummary(available=False)
+    limitations: Tuple[str, ...] = ()
+    warnings: Tuple[str, ...] = ()
+    errors: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class PortabilityLimits:
+    """Finite resource boundaries for workspace export/import bundles (`T7.6`)."""
+
+    max_files: int = 500
+    max_file_bytes: int = 2 * 1024 * 1024
+    max_total_bytes: int = 20 * 1024 * 1024
+    max_archive_bytes: int = 25 * 1024 * 1024
+    max_path_len: int = 240
+    max_manifest_bytes: int = 1 * 1024 * 1024
+    max_tar_entries: int = 2000
+
+    def __post_init__(self) -> None:
+        for name in (
+            "max_files",
+            "max_file_bytes",
+            "max_total_bytes",
+            "max_archive_bytes",
+            "max_path_len",
+            "max_manifest_bytes",
+            "max_tar_entries",
+        ):
+            val = getattr(self, name)
+            if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+                raise ValueError(f"{name} must be a positive integer, got {val!r}")
+
+
+@dataclass(frozen=True)
+class BundleFileEntry:
+    """Manifest entry for a single allowlisted file in a workspace bundle."""
+
+    arcname: str
+    size_bytes: int
+    sha256: str
+    kind: str  # "config" | "challenge_meta" | "documentation"
+
+
+@dataclass(frozen=True)
+class WorkspaceExportResult:
+    """Result of exporting a local workspace using positive inclusion."""
+
+    bundle_path: Path
+    workspace_root: Path
+    format_version: str
+    dry_run: bool
+    files_included: Tuple[BundleFileEntry, ...] = ()
+    total_bytes: int = 0
+    skipped_entries: int = 0
+    warnings: Tuple[str, ...] = ()
+    errors: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class WorkspaceImportResult:
+    """Result of validating or importing a local workspace bundle."""
+
+    bundle_path: Path
+    destination_root: Path
+    format_version: str
+    dry_run: bool
+    files_planned: Tuple[BundleFileEntry, ...] = ()
+    files_written: int = 0
+    conflicts: Tuple[str, ...] = ()
+    warnings: Tuple[str, ...] = ()
+    errors: Tuple[str, ...] = ()

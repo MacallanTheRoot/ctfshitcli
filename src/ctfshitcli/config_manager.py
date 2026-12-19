@@ -28,6 +28,8 @@ from dotenv import dotenv_values
 from pydantic import BaseModel, Field, field_validator
 
 from ctfshitcli.config_validators import (
+    MAX_ENV_FILE_BYTES as MAX_ENV_FILE_BYTES,
+    MAX_WORKSPACE_CONFIG_BYTES as MAX_WORKSPACE_CONFIG_BYTES,
     _VALID_LOG_LEVELS as _VALID_LOG_LEVELS,
     _has_control_chars as _has_control_chars,
     _parse_config_int as _parse_config_int,
@@ -51,10 +53,6 @@ from ctfshitcli.security import (
 )
 
 logger = logging.getLogger(__name__)
-
-MAX_ENV_FILE_BYTES = 1 * 1024 * 1024
-MAX_WORKSPACE_CONFIG_BYTES = 1 * 1024 * 1024
-
 
 # WorkspaceConfigError is re-exported from ctfshitcli.exceptions
 
@@ -393,8 +391,10 @@ def load_from_workspace(config_path: Path) -> ConfigManager:
     Load and validate configuration from a `.ctf_config.json` workspace file.
     """
     config_path = Path(config_path)
-    raw = _read_workspace_raw_dict(config_path)
+    return _load_workspace_values(_read_workspace_raw_dict(config_path), config_path)
 
+
+def _load_workspace_values(raw: Dict[str, Any], config_path: Path) -> ConfigManager:
     try:
         raw_inc = raw.get("discord_include_flag", True)
         config = CTFdConfig(
@@ -480,7 +480,14 @@ def resolve_config(env_path: Optional[Path] = None) -> ConfigManager:
                 ):
                     raise WorkspaceConfigError(str(exc)) from exc
                 if ws_include_flag is False and env_mgr.discord_include_flag is not False:
-                    raise WorkspaceConfigError(str(exc)) from exc
+                    if "ctf_token" in raw:
+                        raise WorkspaceConfigError(str(exc)) from exc
+                    # A valid portable workspace can use same-event credentials without discarding its veto.
+                    try:
+                        _load_workspace_values({**raw, "ctf_token": env_mgr.api_token}, workspace_config)
+                    except ValueError:
+                        raise WorkspaceConfigError(str(exc)) from exc
+                    env_mgr.config.discord_include_flag = False
                 logger.warning("Workspace config invalid, falling back to .env: %s", redact_text(str(exc)))
                 return env_mgr
         # Valid workspace JSON without `ctf_url`: allow `.env` fallback only if `.env` exists.
@@ -488,6 +495,10 @@ def resolve_config(env_path: Optional[Path] = None) -> ConfigManager:
             "Workspace config %s omits 'ctf_url'; falling back to .env.",
             workspace_config,
         )
+        env_mgr = load_from_env(None)
+        if ws_include_flag is False:
+            env_mgr.config.discord_include_flag = False
+        return env_mgr
 
     return load_from_env(None)
 

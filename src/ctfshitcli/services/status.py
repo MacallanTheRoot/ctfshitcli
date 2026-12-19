@@ -210,6 +210,8 @@ def _scan_local_challenges(
 
             if budget_exhausted:
                 break
+            if depth > 0 and any(entry.name == WORKSPACE_CONFIG_FILENAME for entry in entries):
+                continue
 
             entries.sort(key=lambda e: e.name)
             subdirs: List[Tuple[Path, Tuple[str, ...], int]] = []
@@ -467,9 +469,12 @@ def collect_workspace_status(
     cache_team_state: Optional[str] = None
     cache_cats: Tuple[CachedCategoryCount, ...] = ()
 
+    from ctfshitcli.services.challenges import CACHE_EMPTY_WARNING, CACHE_MISSING_WARNING, build_cache_warnings
+
+    cache_error_start = len(errors)
     db_path = get_cache_path(workspace_root)
     if not os.path.lexists(db_path):
-        warnings.append("Offline cache 'ctf_cache.db' is not present; run 'ctf sync --offline' to populate.")
+        warnings.append(CACHE_MISSING_WARNING)
     else:
         in_query = False
         try:
@@ -512,17 +517,8 @@ def collect_workspace_status(
                 )
 
                 if meta.row_count == 0:
-                    warnings.append("Offline cache exists but contains 0 challenges.")
-                if meta.is_stale:
-                    warnings.append("Offline cache is stale; run 'ctf sync --offline' to refresh.")
-                if meta.is_legacy:
-                    warnings.append("Legacy offline cache detected without verified event provenance.")
-                elif not meta.event_origin:
-                    warnings.append("Offline cache has v1 metadata without a recorded event origin (unverified provenance).")
-                if meta.team_state == "unavailable":
-                    warnings.append("Cached team solves are unavailable (personal solves only).")
-                elif meta.team_state == "retained_stale":
-                    warnings.append("Cached team solves are retained from an older sync.")
+                    warnings.append(CACHE_EMPTY_WARNING)
+                warnings.extend(build_cache_warnings(meta))
         except CacheIdentityMismatchError as exc:
             cache_status = "identity_mismatch"
             errors.append(redact_text(str(exc)))
@@ -599,4 +595,5 @@ def collect_workspace_status(
         cache_categories=cache_cats,
         warnings=tuple(warnings),
         errors=tuple(errors),
+        cache_errors=tuple(errors[cache_error_start:]),
     )

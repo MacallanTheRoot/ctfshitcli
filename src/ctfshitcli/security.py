@@ -22,7 +22,7 @@ import traceback
 import weakref
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Iterator, List, Optional, Set, Tuple
+from typing import Any, Callable, Iterable, Iterator, List, Optional, Set, Tuple
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 try:
@@ -81,8 +81,17 @@ _DISCORD_WEBHOOK_PATH_RE = re.compile(r"^/api(?:/v\d+)?/webhooks/\d+/.+")
 _DISCORD_WEBHOOK_URL_RE = re.compile(
     r"https?://(?:(?:canary|ptb)\.)?discord(?:app)?\.com/api(?:/v\d+)?/webhooks/\d+/[^\s'\"<>()\[\]{}]+"
 )
+# Authorization values end at a line break or a structured log-field delimiter.
+# Match quoted contents only after the full scheme separator to avoid rescanning whitespace.
+_QUOTED_AUTH_HEADER_RE = re.compile(
+    r"""(?i)(['"]?authorization['"]?\s*[:=]\s*)(?P<quote>['"])("""
+    r"""(?:token|bearer|basic)\b\s+(?=\S))(?:\\[^\r\n]|(?!(?P=quote))[^\\\r\n])*(?P=quote)"""
+)
+# A semicolon within a token is part of the value. A separated semicolon ends the field.
+_UNQUOTED_AUTH_CHAR = r"""(?:(?!;(?=\s|$))[^\r\n'",}\]])"""
 _AUTH_HEADER_RE = re.compile(
-    r"(?i)(['\"]?authorization['\"]?\s*[:=]\s*['\"]?(?:token|bearer|basic)\s+)([^\s'\",;}\]]+)"
+    r"(?i)(['\"]?authorization['\"]?\s*[:=]\s*['\"]?(?:token|bearer|basic)\b\s+)"
+    rf"(?:{re.escape(REDACTED_PLACEHOLDER)}{_UNQUOTED_AUTH_CHAR}*|{_UNQUOTED_AUTH_CHAR}+)"
 )
 _AUTH_SCHEME_TOKEN_RE = re.compile(
     r"(?i)\b(token|bearer)\s+((?:ctfd_|aiza)[^\s'\",;}\]]+)"
@@ -95,7 +104,9 @@ _SENSITIVE_QUERY_PARAM_RE = re.compile(
 _URL_USERINFO_RE = re.compile(r"(?i)((?:https?|ftp|ftps|ws|wss)://)([^/\s?#'\"<>]+)@")
 _STRUCTURED_KV_RE = re.compile(
     r"(?i)\b(ctf_token|llm_api_key|discord_webhook_url|api_token|api_key|webhook_url|x-goog-api-key)"
-    r"(\s*[:=]\s*)(?:'[^']*'|\"[^\"]*\"|[^\s,;}\]]+)"
+    r"""(\s*[:=]\s*)(?:'(?:\\[\s\S]|[^'\\])*'|"""
+    r'"(?:\\[\s\S]|[^"\\])*"'
+    rf"|{re.escape(REDACTED_PLACEHOLDER)}[^\s,;}}\]]*|[^\s,;}}\]]+)"
 )
 
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
@@ -200,7 +211,9 @@ def sanitize_url(url: str) -> str:
         return redact_text(_redact_authority_userinfo(raw))
 
 
-def redact_text(text: str, *, extra_secrets: Iterable[str] = ()) -> str:
+def redact_text(
+    text: str, *, extra_secrets: Iterable[str] = (), consume_work: Optional[Callable[[int], None]] = None,
+) -> str:
     """Sanitize known credential formats and explicit secret strings from text."""
     result = str(text)
     if not result:
@@ -208,10 +221,18 @@ def redact_text(text: str, *, extra_secrets: Iterable[str] = ()) -> str:
 
     secrets_list = sorted({s for s in extra_secrets if isinstance(s, str) and s}, key=len, reverse=True)
     for secret in secrets_list:
+        if consume_work is not None:
+            consume_work(len(result))
         if secret in result:
+            if consume_work is not None:
+                consume_work(len(result))
+                matches = result.count(secret)
+                output_size = len(result) + matches * (len(REDACTED_PLACEHOLDER) - len(secret))
+                consume_work(len(result) + output_size)
             result = result.replace(secret, REDACTED_PLACEHOLDER)
 
     result = _DISCORD_WEBHOOK_URL_RE.sub(REDACTED_PLACEHOLDER, result)
+    result = _QUOTED_AUTH_HEADER_RE.sub(rf"\1\2\3{REDACTED_PLACEHOLDER}\2", result)
     result = _AUTH_HEADER_RE.sub(rf"\1{REDACTED_PLACEHOLDER}", result)
     result = _AUTH_SCHEME_TOKEN_RE.sub(rf"\1 {REDACTED_PLACEHOLDER}", result)
     result = _CTFD_TOKEN_RE.sub(REDACTED_PLACEHOLDER, result)
@@ -483,14 +504,16 @@ def _resolve_final_mode(
     return base
 
 
-def _open_temp_file_at_fd(dir_fd: int, filename: str) -> Tuple[int, str]:
+def open_private_temp_file_at_fd(
+    dir_fd: int, *, prefix: str = ".ctf-tmp-", suffix: str = ".tmp"
+) -> Tuple[int, str]:
     """Exclusively create a `0o600` temporary file inside `dir_fd` with bounded collision retries."""
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
     o_nonblock = getattr(os, "O_NONBLOCK", 0)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow | o_nonblock
     last_exc: Optional[OSError] = None
     for _ in range(8):
-        tmp_name = f".ctf-tmp-{secrets.token_hex(8)}.tmp"
+        tmp_name = f"{prefix}{secrets.token_hex(8)}{suffix}"
         try:
             fd = os.open(tmp_name, flags, 0o600, dir_fd=dir_fd)
         except FileExistsError as exc:
@@ -665,13 +688,21 @@ def write_secure_json_file(
     )
 
 
-def _read_json_from_fd(fd: int, label: object, max_bytes: Optional[int]) -> Any:
+def _read_json_from_fd(
+    fd: int,
+    label: object,
+    max_bytes: Optional[int],
+    *,
+    reject_hardlinks: bool = False,
+) -> Any:
     """Read and parse JSON from an already-opened regular file descriptor, always closing it."""
     fd_open = True
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ValueError(f"Refusing to read non-regular file: {label}")
+        if reject_hardlinks and st.st_nlink > 1:
+            raise ValueError(f"Refusing to read hardlinked file: {label}")
         if max_bytes is not None and st.st_size > max_bytes:
             raise ValueError(f"JSON file exceeds size limit ({st.st_size} > {max_bytes} bytes): {label}")
         with os.fdopen(fd, "rb") as handle:
@@ -691,7 +722,9 @@ def _read_json_from_fd(fd: int, label: object, max_bytes: Optional[int]) -> Any:
                 pass
 
 
-def read_safe_json_at_fd(dir_fd: int, filename: str, *, max_bytes: Optional[int] = None) -> Any:
+def read_safe_json_at_fd(
+    dir_fd: int, filename: str, *, max_bytes: Optional[int] = None, reject_hardlinks: bool = False
+) -> Any:
     """Read and parse a regular JSON file inside `dir_fd`, rejecting symlinks and special files."""
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
     o_nonblock = getattr(os, "O_NONBLOCK", 0)
@@ -703,10 +736,15 @@ def read_safe_json_at_fd(dir_fd: int, filename: str, *, max_bytes: Optional[int]
         if exc.errno in (errno.EISDIR, errno.ENXIO):
             raise ValueError(f"Refusing to read non-regular file '{filename}'") from exc
         raise
-    return _read_json_from_fd(fd, filename, max_bytes)
+    return _read_json_from_fd(fd, filename, max_bytes, reject_hardlinks=reject_hardlinks)
 
 
-def read_safe_json_file(target_path: Path, *, max_bytes: Optional[int] = None) -> Any:
+def read_safe_json_file(
+    target_path: Path,
+    *,
+    max_bytes: Optional[int] = None,
+    reject_hardlinks: bool = False,
+) -> Any:
     """Read and parse a regular JSON file, rejecting symlinks and special files."""
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
     o_nonblock = getattr(os, "O_NONBLOCK", 0)
@@ -719,7 +757,7 @@ def read_safe_json_file(target_path: Path, *, max_bytes: Optional[int] = None) -
             if exc.errno in (errno.EISDIR, errno.ENXIO):
                 raise ValueError(f"Refusing to read non-regular file: {target_path}") from exc
             raise
-        return _read_json_from_fd(fd, target_path, max_bytes)
+        return _read_json_from_fd(fd, target_path, max_bytes, reject_hardlinks=reject_hardlinks)
 
     if not os.path.lexists(target_path):
         raise FileNotFoundError(f"File not found: {target_path}")
@@ -728,6 +766,8 @@ def read_safe_json_file(target_path: Path, *, max_bytes: Optional[int] = None) -
         st = os.fstat(handle.fileno())
         if not stat.S_ISREG(st.st_mode):
             raise ValueError(f"Refusing to read non-regular file: {target_path}")
+        if reject_hardlinks and st.st_nlink > 1:
+            raise ValueError(f"Refusing to read hardlinked file: {target_path}")
         if max_bytes is not None and st.st_size > max_bytes:
             raise ValueError(f"JSON file exceeds size limit ({st.st_size} > {max_bytes} bytes): {target_path}")
         raw_bytes = handle.read(max_bytes + 1) if max_bytes is not None else handle.read()
@@ -896,7 +936,7 @@ def write_regular_file_at_fd(
         )
 
         if hasattr(os, "link") and os.link in os.supports_dir_fd:
-            fd, tmp_name = _open_temp_file_at_fd(dir_fd, filename)
+            fd, tmp_name = open_private_temp_file_at_fd(dir_fd)
             tmp_created = True
             fd_open = True
             link_fallback = False
@@ -978,7 +1018,7 @@ def write_regular_file_at_fd(
         mode=mode,
         preserve_existing_mode=preserve_existing_mode,
     )
-    fd, tmp_name = _open_temp_file_at_fd(dir_fd, filename)
+    fd, tmp_name = open_private_temp_file_at_fd(dir_fd)
     tmp_created = True
     fd_open = True
     try:

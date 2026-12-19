@@ -307,9 +307,11 @@ def test_config_validation_rejects_invalid_env_and_workspace_values(
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("workspace_credentials", [{}, {"ctf_token": "ctfd_tok"}], ids=["tokenless", "token"])
 def test_resolve_config_blocks_privacy_downgrade_and_invalid_ws_url_raises_ws_error(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    workspace_credentials: dict[str, str],
 ) -> None:
     """PR #10 CodeRabbit 4905761053 & 4905761050."""
     # 1. Invalid workspace URL raises WorkspaceConfigError (not plain ValueError)
@@ -330,7 +332,7 @@ def test_resolve_config_blocks_privacy_downgrade_and_invalid_ws_url_raises_ws_er
         json.dumps(
             {
                 "ctf_url": "https://ctf.example.invalid",
-                "ctf_token": "ctfd_tok",
+                **workspace_credentials,
                 "flag_format": "BAD",
                 "discord_include_flag": False,
             }

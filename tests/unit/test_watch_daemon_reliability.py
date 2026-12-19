@@ -1230,3 +1230,130 @@ async def test_watcher_keeps_healthy_paths_queued_while_timed_out_read_threads_o
         finally:
             release_slow.set()
             await handler.shutdown(timeout=0.5)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("origin", [None, "https://other.example.invalid", "matching"])
+async def test_watcher_rejects_restored_ids_even_for_the_matching_event(
+    temp_workspace: Path, monkeypatch: pytest.MonkeyPatch, origin: str | None
+) -> None:
+    from ctfshitcli.workspace_manager import PORTABLE_EVENT_ORIGIN_KEY
+
+    monkeypatch.chdir(temp_workspace)
+    challenge = add_challenge("web/fixture", challenge_id=12, workspace_root=temp_workspace)["root"]
+    metadata = challenge / ".challenge.json"
+    original = json.loads(metadata.read_text(encoding="utf-8"))
+    original[PORTABLE_EVENT_ORIGIN_KEY] = resolve_config().ctf_url if origin == "matching" else origin
+    metadata.write_text(json.dumps(original), encoding="utf-8")
+    client = AsyncMock()
+    handler = _make_handler(temp_workspace, client)
+
+    state = await handler._execute_submission(
+        flag_path=challenge / "flag.txt",
+        flag="fixture",
+        challenge_id=12,
+        challenge_name="fixture",
+        category="web",
+        points=100,
+        dedup_key=(handler.event_identity, 12, "fixture"),
+        file_signature=None,
+        observed_at=100.0,
+    )
+    assert state == WatcherSubmissionState.CANCELLED_BEFORE_SUBMISSION
+    assert await handler._submit_async(challenge / "flag.txt", "fixture") is None
+    client.assert_not_awaited()
+    assert json.loads(metadata.read_text(encoding="utf-8")) == original
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("include_setting", ["", "DISCORD_INCLUDE_FLAG=true\n"])
+async def test_watch_start_honors_workspace_opt_out_with_selected_environment(
+    temp_workspace: Path, monkeypatch: pytest.MonkeyPatch, include_setting: str
+) -> None:
+    from ctfshitcli import watch_daemon
+    from ctfshitcli.config_manager import load_from_env
+
+    workspace_config = temp_workspace / ".ctf_config.json"
+    config = json.loads(workspace_config.read_text(encoding="utf-8"))
+    config["discord_include_flag"] = False
+    workspace_config.write_text(json.dumps(config), encoding="utf-8")
+    original = workspace_config.read_bytes()
+    env_file = temp_workspace / "selected.env"
+    env_file.write_text(
+        f"CTF_URL={config['ctf_url']}\nCTF_TOKEN=ctfd_fixture_only\n{include_setting}", encoding="utf-8"
+    )
+    monkeypatch.delenv("DISCORD_INCLUDE_FLAG", raising=False)
+    selected = load_from_env(env_file)
+    assert selected.discord_include_flag is True
+    observer = MagicMock()
+    monkeypatch.setattr(watch_daemon, "Observer", lambda: observer)
+    stop = asyncio.Event()
+    stop.set()
+
+    await watch_daemon.start_watch_daemon(
+        temp_workspace, MagicMock(), selected, workspace_root=temp_workspace, stop_event=stop
+    )
+
+    handler = observer.schedule.call_args.args[0]
+    assert handler.workspace_discord_opt_out is True
+    assert selected.discord_include_flag is True
+    assert workspace_config.read_bytes() == original
+
+
+@pytest.mark.unit
+async def test_watcher_checks_event_binding_under_local_write_locks(
+    temp_workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ctfshitcli.workspace_manager import PORTABLE_EVENT_ORIGIN_KEY
+
+    monkeypatch.chdir(temp_workspace)
+    challenge = add_challenge("web/fixture", challenge_id=12, workspace_root=temp_workspace)["root"]
+    metadata = challenge / ".challenge.json"
+    original = json.loads(metadata.read_text(encoding="utf-8"))
+    replacement = {**original, PORTABLE_EVENT_ORIGIN_KEY: "https://other.example.invalid"}
+
+    async def local_fixture(challenge_id: int, value: str) -> dict[str, Any]:
+        metadata.write_text(json.dumps(replacement), encoding="utf-8")
+        return {"success": True, "data": {"status": "correct", "message": "Synthetic response"}}
+
+    client = AsyncMock(side_effect=local_fixture)
+    handler = _make_handler(temp_workspace, client)
+    await handler._execute_submission(
+        flag_path=challenge / "flag.txt",
+        flag="fixture",
+        challenge_id=12,
+        challenge_name="fixture",
+        category="web",
+        points=100,
+        dedup_key=(handler.event_identity, 12, "fixture"),
+        file_signature=None,
+        observed_at=100.0,
+    )
+    client.assert_awaited_once()
+    assert json.loads(metadata.read_text(encoding="utf-8")) == replacement
+    assert load_attempts_result(challenge).status == "missing"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("bound", [False, True])
+async def test_watcher_rejects_unverified_event_before_queueing(
+    temp_workspace: Path, monkeypatch: pytest.MonkeyPatch, bound: bool,
+) -> None:
+    from ctfshitcli.workspace_manager import PORTABLE_EVENT_ORIGIN_KEY
+
+    monkeypatch.chdir(temp_workspace)
+    challenge = add_challenge("web/fixture", challenge_id=12, workspace_root=temp_workspace)["root"]
+    metadata = challenge / ".challenge.json"
+    original = json.loads(metadata.read_text(encoding="utf-8"))
+    original[PORTABLE_EVENT_ORIGIN_KEY] = resolve_config().ctf_url if bound else None
+    metadata.write_text(json.dumps(original), encoding="utf-8")
+    flag_file = challenge / "flag.txt"
+    flag_file.write_text("flag{fixture}", encoding="utf-8")
+    client = AsyncMock()
+    handler = _make_handler(temp_workspace, client)
+
+    handler._ingest_flag_file(flag_file, 100.0)
+
+    assert not handler._pending_submissions
+    assert not handler._dedup
+    client.assert_not_awaited()

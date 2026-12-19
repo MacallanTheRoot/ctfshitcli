@@ -13,9 +13,12 @@ from ctfshitcli.commands.config import cmd_config, cmd_set
 from ctfshitcli.commands.doctor import cmd_doctor
 from ctfshitcli.commands.export import cmd_export_group
 from ctfshitcli.commands.hints import cmd_hint_group
+from ctfshitcli.commands.portability import cmd_import_group
 from ctfshitcli.commands.profile import cmd_profile_group
+from ctfshitcli.commands.report import cmd_report
 from ctfshitcli.commands.scoreboard import cmd_track
 from ctfshitcli.commands.script import cmd_script_group
+from ctfshitcli.commands.stats import cmd_stats
 from ctfshitcli.commands.status import cmd_status
 from ctfshitcli.commands.submissions import cmd_bulk, cmd_submissions, cmd_submit
 from ctfshitcli.commands.sync import cmd_sync
@@ -37,12 +40,15 @@ TOP_LEVEL_COMMANDS: Tuple[click.Command, ...] = (
     cmd_hint_group,
     cmd_submissions,
     cmd_export_group,
+    cmd_import_group,
     cmd_watch,
     cmd_sync,
     cmd_script_group,
     cmd_ai_group,
     cmd_doctor,
     cmd_status,
+    cmd_stats,
+    cmd_report,
     cmd_profile_group,
     cmd_completion,
 )

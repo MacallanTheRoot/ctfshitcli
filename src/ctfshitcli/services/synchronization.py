@@ -14,7 +14,7 @@ from ctfshitcli.exceptions import (
 from ctfshitcli.models import SyncOfflineResult
 
 if TYPE_CHECKING:
-    from ctfshitcli.api_client import CTFdAPIClient
+    from ctfshitcli.adapters import OfflineSyncPlatformPort
     from ctfshitcli.offline_cache import CacheLimits
 
 
@@ -35,7 +35,7 @@ def parse_team_solve_ids(team_info: Any) -> Optional[Set[int]]:
 
 
 async def sync_offline_cache(
-    api: CTFdAPIClient,
+    api: OfflineSyncPlatformPort,
     *,
     workspace_root: Path,
     ctf_url: str,

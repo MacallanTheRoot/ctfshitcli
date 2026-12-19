@@ -291,3 +291,46 @@ def test_unrecognized_status_and_sensitive_value_redaction() -> None:
     assert echoed_flag not in norm_incorrect.message
     assert echoed_token not in norm_incorrect.message
     assert "[REDACTED]" in norm_incorrect.message
+
+
+@pytest.mark.parametrize("invalid_history", ['{"status": "invalid"}', "{malformed"])
+def test_history_diagnostics_strip_control_characters(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, invalid_history: str
+) -> None:
+    if os.name != "posix":
+        pytest.skip("POSIX filename fixture")
+    challenge = tmp_path / "history\ttest"
+    challenge.mkdir()
+    (challenge / submission_history.ATTEMPTS_FILENAME).write_text(invalid_history, encoding="utf-8")
+
+    result = submission_history.load_attempts_result(challenge)
+
+    assert result.status == "error" and result.error
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("historytest" in message for message in messages)
+    assert all("\t" not in message for message in messages)
+
+
+@pytest.mark.parametrize(
+    ("original", "expected"),
+    [
+        ("Authorization: Bearer\tdummy-history-value", "Authorization: Bearer[REDACTED]"),
+        ("Authorization: Bearer\ndummy-history-value", "Authorization: Bearer[REDACTED]"),
+        ("Authorization:\nBearer dummy-history-value", "Authorization:Bearer [REDACTED]"),
+        ('Authorization: "Bearer     sample;opaque" next=ok',
+         'Authorization: "Bearer     [REDACTED]" next=ok'),
+        ("Authorization: Basic\r\n dummy fragment, next", "Authorization: Basic [REDACTED], next"),
+        ('Authorization: "Bearer sample;opaque,fragment" next=ok',
+         'Authorization: "Bearer [REDACTED]" next=ok'),
+        ("'Authorization'='Basic sample;opaque' next=ok",
+         "'Authorization'='Basic [REDACTED]' next=ok"),
+        ("Authorization: Bearer\tdummy\tfragment; later", "Authorization: Bearer[REDACTED]; later"),
+        ("Authorization: Bearer fixture;opaque; later", "Authorization: Bearer [REDACTED]; later"),
+        (r'api_key="fixture\"opaque" next=ok', 'api_key=[REDACTED] next=ok'),
+        (r"api_key='fixture\'opaque' next=ok", "api_key=[REDACTED] next=ok"),
+        ("Authorization: Basic dummy fragment, next", "Authorization: Basic [REDACTED], next"),
+        ("api_k\tey=dummy-history-value", "api_key=[REDACTED]"),
+    ],
+)
+def test_history_diagnostics_preserve_redaction_when_stripping_controls(original: str, expected: str) -> None:
+    assert submission_history._safe_history_diagnostic(original) == expected
