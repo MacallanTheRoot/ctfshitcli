@@ -53,7 +53,6 @@ from ctfshitcli.workspace_manager import (
     MAX_META_JSON_BYTES,
     WORKSPACE_CONFIG_FILENAME,
     portable_event_binding,
-    portable_event_matches,
     update_challenge_meta,
 )
 
@@ -588,7 +587,6 @@ def _read_flag_ingestion_snapshot(
     watch_root: Optional[Path],
     max_bytes: int,
     extract_flags: Callable[[str], Tuple[List[str], bool]],
-    event_url: str,
 ) -> Optional[_IngestedFlagSnapshot]:
     """Read `flag.txt` and `.challenge.json` off the event loop within finite byte limits."""
     challenge_dir = flag_path.parent
@@ -629,11 +627,11 @@ def _read_flag_ingestion_snapshot(
             meta_missing=True,
         )
 
-    if not portable_event_matches(meta, event_url):
+    if portable_event_binding(meta)[0]:
         return _IngestedFlagSnapshot(
             flag_path=flag_path, observed_at=observed_at, flags=tuple(flags),
             truncated=truncated, file_signature=file_sig,
-            meta_error="Restored challenge event could not be verified.",
+            meta_error="Restored challenge IDs require explicit selection. Skipping automatic submission.",
         )
 
     challenge_id = _parse_valid_challenge_id(meta)
@@ -902,7 +900,6 @@ class FlagFileHandler(FileSystemEventHandler):
                 watch_root=self.watch_root,
                 max_bytes=self.limits.max_flag_file_bytes,
                 extract_flags=self._extract_flags,
-                event_url=self.config.ctf_url,
                 timeout=self.limits.shutdown_timeout_seconds,
             )
         except asyncio.CancelledError:
@@ -942,7 +939,6 @@ class FlagFileHandler(FileSystemEventHandler):
                 watch_root=self.watch_root,
                 max_bytes=self.limits.max_flag_file_bytes,
                 extract_flags=self._extract_flags,
-                event_url=self.config.ctf_url,
             )
         except FileNotFoundError:
             return
@@ -1148,6 +1144,10 @@ class FlagFileHandler(FileSystemEventHandler):
             )
             return None
 
+        if portable_event_binding(meta)[0]:
+            console.print("[yellow]Restored challenge IDs require explicit selection. Skipping automatic submission.[/yellow]")
+            return None
+
         challenge_id = _parse_valid_challenge_id(meta)
         if challenge_id is None:
             console.print(
@@ -1334,8 +1334,8 @@ class FlagFileHandler(FileSystemEventHandler):
                 watch_root=self.watch_root,
                 timeout=self.limits.shutdown_timeout_seconds,
             )
-            pre_id = _parse_valid_challenge_id(pre_meta) if portable_event_matches(pre_meta, self.config.ctf_url) else None
             event_binding = portable_event_binding(pre_meta)
+            pre_id = None if event_binding[0] else _parse_valid_challenge_id(pre_meta)
         except asyncio.CancelledError:
             with self._state_lock:
                 entry = self._dedup.get(dedup_key)

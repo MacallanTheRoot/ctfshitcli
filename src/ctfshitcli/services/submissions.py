@@ -40,6 +40,7 @@ def resolve_submission_target(
     effective_cwd = cwd if cwd is not None else Path.cwd()
     cwd_meta = workspace_manager.detect_challenge_context(effective_cwd)
     valid_cwd_id = _extract_valid_cwd_challenge_id(cwd_meta)
+    event_binding = workspace_manager.portable_event_binding(cwd_meta)
     event_matches = workspace_manager.portable_event_matches(cwd_meta, event_url)
 
     auto_detected = False
@@ -47,7 +48,7 @@ def resolve_submission_target(
     cid = challenge_id
     if cid is None:
         if valid_cwd_id is not None:
-            if not event_matches:
+            if event_binding[0]:
                 raise ValueError(t("challenge.restored_event_id_required"))
             cid = valid_cwd_id
             auto_detected = True
@@ -75,7 +76,7 @@ def resolve_submission_target(
         local_dir_matches=local_dir_matches,
         cwd_challenge_id=valid_cwd_id,
         mismatch_warning=mismatch_warning,
-        event_binding=workspace_manager.portable_event_binding(cwd_meta),
+        event_binding=event_binding,
     )
 
 
@@ -164,8 +165,8 @@ async def submit_manual_flag(
 
     effective_cwd = cwd if cwd is not None else Path.cwd()
     target = resolve_submission_target(challenge_id, cwd=effective_cwd, event_url=event_url)
-    if require_local_match and not target.local_dir_matches:
-        raise ValueError("The inferred local challenge changed. Verify the event and provide --id.")
+    if require_local_match and (not target.local_dir_matches or target.event_binding[0]):
+        raise ValueError(t("submit.inferred_target_changed"))
     formatted_flag, auto_formatted = format_flag(flag, flag_format)
 
     submitter = FlagSubmitter(api)

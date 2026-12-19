@@ -8,7 +8,7 @@ import click
 
 from ctfshitcli import cli_context
 from ctfshitcli.ui_renderer import render_error
-from ctfshitcli.workspace_manager import detect_challenge_context, portable_event_matches
+from ctfshitcli.workspace_manager import detect_challenge_context, portable_event_binding
 
 
 @click.group("hint")
@@ -32,7 +32,7 @@ def cmd_hint_list(ctx, challenge_id):
     if cid is None:
         meta = detect_challenge_context()
         if meta and meta.get("id"):
-            if not portable_event_matches(meta, config.ctf_url):
+            if portable_event_binding(meta)[0]:
                 render_error(t("challenge.id_required_title"), t("challenge.restored_event_id_required"))
                 sys.exit(1)
             cid = int(meta["id"])

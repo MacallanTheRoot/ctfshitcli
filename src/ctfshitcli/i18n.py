@@ -40,9 +40,10 @@ _EN: Dict[str, str] = {
     "challenge.id_required_title": "Challenge ID Required",
     "submit.invalid_id_title": "Invalid Challenge ID",
     "submit.local_challenge_title": "Local Challenge Mismatch",
-    "challenge.restored_event_id_required": "The restored challenge has no verified binding to the selected event. Provide --id.",
+    "challenge.restored_event_id_required": "Restored challenge IDs require explicit selection. Provide --id.",
     "submit.restored_event_local_preserved": "The restored challenge has no verified binding to the selected event. Local files are preserved.",
     "submit.event_binding_changed": "Skipped local updates because the challenge event binding changed.",
+    "submit.inferred_target_changed": "The inferred local challenge changed. Verify the event and provide --id.",
     # Challenge tables & offline list
     "table.available_challenges": "Available Challenges",
     "table.ctf_challenges": "CTF Challenges",
@@ -370,9 +371,10 @@ _TR: Dict[str, str] = {
     "challenge.id_required_title": "Soru Kimliği Gerekli",
     "submit.invalid_id_title": "Geçersiz Soru Kimliği",
     "submit.local_challenge_title": "Yerel Soru Uyuşmazlığı",
-    "challenge.restored_event_id_required": "İçe aktarılan sorunun seçilen etkinlikle bağı doğrulanamadı. --id kullanın.",
+    "challenge.restored_event_id_required": "İçe aktarılan sorunun kimliği açıkça seçilmelidir. --id kullanın.",
     "submit.restored_event_local_preserved": "İçe aktarılan sorunun seçilen etkinlikle bağı doğrulanamadı. Yerel dosyalar korunur.",
     "submit.event_binding_changed": "Sorunun etkinlik bağı değiştiği için yerel kayıtlar güncellenmedi.",
+    "submit.inferred_target_changed": "Otomatik seçilen yerel soru değişti. Etkinliği doğrulayın ve --id kullanın.",
     # Challenge tables & offline list
     "table.available_challenges": "Mevcut Sorular",
     "table.ctf_challenges": "CTF Soruları",

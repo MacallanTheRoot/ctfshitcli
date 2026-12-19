@@ -324,8 +324,9 @@ def test_submit_preserves_nonmatching_local_metadata(
 
 
 @pytest.mark.parametrize("selection", ["default", "same-explicit", "foreign-explicit"])
+@pytest.mark.parametrize("standalone", [False, True])
 def test_submit_matches_the_effective_event_in_a_legacy_workspace(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selection: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selection: str, standalone: bool,
 ) -> None:
     from contextlib import asynccontextmanager
 
@@ -338,7 +339,11 @@ def test_submit_matches_the_effective_event_in_a_legacy_workspace(
     workspace.mkdir()
     init_workspace(workspace, "https://event.example.invalid", "ctfd_synthetic_fixture", "Fixture")
     challenge = add_challenge("web/fixture", challenge_id=12, workspace_root=workspace)["root"]
-    (workspace / ".ctf_config.json").write_text('{"ctf_name":"Legacy fixture"}', encoding="utf-8")
+    workspace_config = workspace / ".ctf_config.json"
+    if standalone:
+        workspace_config.unlink()
+    else:
+        workspace_config.write_text('{"ctf_name":"Legacy fixture"}', encoding="utf-8")
     default_env = challenge / ".env"
     default_env.write_text("CTF_URL=https://event.example.invalid\nCTF_TOKEN=ctfd_synthetic_fixture\n", encoding="utf-8")
     foreign_env = tmp_path / "other.env"
@@ -347,7 +352,7 @@ def test_submit_matches_the_effective_event_in_a_legacy_workspace(
 
     @asynccontextmanager
     async def fake_client(config: object):
-        assert selection != "foreign-explicit"
+        assert selection != "foreign-explicit" or standalone
         yield None
 
     async def fake_submit(self: FlagSubmitter, challenge_id: int, flag: str) -> FlagSubmissionResult:
@@ -362,7 +367,7 @@ def test_submit_matches_the_effective_event_in_a_legacy_workspace(
     result = CliRunner().invoke(cli, [*options, "submit", "fixture"])
     allowed = selection != "foreign-explicit"
 
-    assert result.exit_code == (EXIT_OK if allowed else EXIT_NOT_ACCEPTED), result.output
+    assert result.exit_code == (EXIT_OK if allowed or standalone else EXIT_NOT_ACCEPTED), result.output
     assert json.loads((challenge / ".challenge.json").read_bytes())["solved"] is allowed
     assert (challenge / ATTEMPTS_FILENAME).exists() is allowed
 
@@ -406,12 +411,54 @@ def test_submit_rechecks_event_binding_at_local_write(
     monkeypatch.setattr(cli_context, "make_client", fake_client)
     monkeypatch.setattr(FlagSubmitter, "submit_single_flag", fake_submit)
     monkeypatch.setattr(submissions, "persist_local_submission_result", replace_before_write)
-    result = CliRunner().invoke(cli, ["submit", "fixture"])
+    result = CliRunner().invoke(cli, ["submit", "fixture", "--id", "12"])
 
     assert result.exit_code == EXIT_OK, result.output
     assert metadata.read_text(encoding="utf-8") == replacement
     assert not (challenge / ATTEMPTS_FILENAME).exists()
     assert "event binding changed before local update" in result.output
+
+
+def test_submit_revalidates_inferred_id_against_a_restored_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import asynccontextmanager
+
+    from ctfshitcli import cli_context
+    from ctfshitcli.flag_submitter import FlagSubmitter
+    from ctfshitcli.services import submissions
+    from ctfshitcli.workspace_manager import PORTABLE_EVENT_ORIGIN_KEY
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    origin = "https://event.example.invalid"
+    init_workspace(workspace, origin, "ctfd_synthetic_fixture", "Fixture")
+    challenge = add_challenge("web/fixture", challenge_id=12, workspace_root=workspace)["root"]
+    metadata = challenge / ".challenge.json"
+    replacement = json.dumps({**json.loads(metadata.read_bytes()), PORTABLE_EVENT_ORIGIN_KEY: origin})
+    monkeypatch.chdir(challenge)
+    submit = submissions.submit_manual_flag
+
+    @asynccontextmanager
+    async def inert_client(config: object):
+        yield None
+
+    async def replace_before_revalidation(*args, **kwargs):
+        metadata.write_text(replacement, encoding="utf-8")
+        return await submit(*args, **kwargs)
+
+    async def unexpected_submit(*args, **kwargs):
+        pytest.fail("The restored metadata must be refused before submitting")
+
+    monkeypatch.setattr(cli_context, "make_client", inert_client)
+    monkeypatch.setattr(submissions, "submit_manual_flag", replace_before_revalidation)
+    monkeypatch.setattr(FlagSubmitter, "submit_single_flag", unexpected_submit)
+    result = CliRunner().invoke(cli, ["submit", "fixture"])
+
+    assert result.exit_code == EXIT_NOT_ACCEPTED, result.output
+    assert "inferred local challenge changed" in result.output
+    assert metadata.read_text(encoding="utf-8") == replacement
+    assert not (challenge / ATTEMPTS_FILENAME).exists()
 
 
 @pytest.mark.parametrize("lang", ["en", "tr"])

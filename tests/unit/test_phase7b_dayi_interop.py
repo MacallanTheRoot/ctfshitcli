@@ -140,6 +140,59 @@ def test_dayi_keeps_posix_basename_with_double_slash(tmp_path: Path) -> None:
     assert load_dayi_report_summary(report).target_name == "sample.png"
 
 
+@pytest.mark.parametrize(("path", "name"), [
+    (r"/tmp/a\b.png", r"a\b.png"),
+    ("/tmp/a\udcff.png", r"a\xff.png"),
+])
+def test_dayi_selects_posix_basename_before_display_escaping(tmp_path: Path, path: str, name: str) -> None:
+    payload = _valid_report_v1()
+    payload["meta"]["target_file"] = path
+    report = tmp_path / "report-v1.json"
+    report.write_text(json.dumps(payload), encoding="utf-8")
+
+    assert load_dayi_report_summary(report).target_name == name
+
+
+def test_dayi_can_omit_every_label_without_changing_counts(tmp_path: Path) -> None:
+    report = tmp_path / "report-v1.json"
+    report.write_text(json.dumps(_valid_report_v1()), encoding="utf-8")
+
+    summary = load_dayi_report_summary(report, limits=DayiInteropLimits(max_unique_labels=0))
+
+    assert summary.artifact_kinds == summary.tools_executed == ()
+    assert summary.artifacts_count == summary.tool_results_count == 2
+
+
+def test_dayi_omits_known_flags_and_private_paths_from_summary_metadata(tmp_path: Path) -> None:
+    payload = _valid_report_v1()
+    found = "CTF{tested_found_value}"
+    attributed = "CTF{tested_attribution_value}"
+    payload["all_flags_found"] = [found]
+    payload["flag_attribution"] = {attributed: ["fixture tool"]}
+    payload["meta"].update({
+        "tool": f"Tool with {found}", "target_file": f"/tmp/{found}.png",
+        "started_at": found, "finished_at": attributed,
+        "target_integrity": {"status": attributed, "sha256": "not-a-digest", "size_bytes": 4},
+    })
+    payload["artifacts_found"] = [{"kind": f"label-{found}"}, {"kind": "clean_artifact"}]
+    payload["tool_results"] = [{"tool": f"tool-{attributed}"}, {"tool": "clean_tool"}]
+    private_dir = tmp_path / "private-directory-marker"
+    private_dir.mkdir()
+    report = private_dir / f"{found}.json"
+    report.write_text(json.dumps(payload), encoding="utf-8")
+
+    summary = load_dayi_report_summary(report)
+    data = summary.to_dict()
+    serialized = json.dumps(data)
+
+    assert found not in serialized and attributed not in serialized
+    assert "private-directory-marker" not in serialized
+    assert summary.source_path == "report-v1.json"
+    assert summary.target_sha256 is None
+    assert summary.artifact_kinds == ("clean_artifact",)
+    assert summary.tools_executed == ("clean_tool",)
+
+
 @pytest.mark.parametrize("bad_version", [2, 0, "1", True, None])
 def test_rejects_unsupported_or_invalid_schema_version(tmp_path: Path, bad_version: Any) -> None:
     payload = _valid_report_v1()

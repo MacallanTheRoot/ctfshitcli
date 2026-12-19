@@ -22,7 +22,7 @@ import traceback
 import weakref
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Iterator, List, Optional, Set, Tuple
+from typing import Any, Callable, Iterable, Iterator, List, Optional, Set, Tuple
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 try:
@@ -206,7 +206,9 @@ def sanitize_url(url: str) -> str:
         return redact_text(_redact_authority_userinfo(raw))
 
 
-def redact_text(text: str, *, extra_secrets: Iterable[str] = ()) -> str:
+def redact_text(
+    text: str, *, extra_secrets: Iterable[str] = (), consume_work: Optional[Callable[[int], None]] = None,
+) -> str:
     """Sanitize known credential formats and explicit secret strings from text."""
     result = str(text)
     if not result:
@@ -214,7 +216,14 @@ def redact_text(text: str, *, extra_secrets: Iterable[str] = ()) -> str:
 
     secrets_list = sorted({s for s in extra_secrets if isinstance(s, str) and s}, key=len, reverse=True)
     for secret in secrets_list:
+        if consume_work is not None:
+            consume_work(len(result))
         if secret in result:
+            if consume_work is not None:
+                consume_work(len(result))
+                matches = result.count(secret)
+                output_size = len(result) + matches * (len(REDACTED_PLACEHOLDER) - len(secret))
+                consume_work(len(result) + output_size)
             result = result.replace(secret, REDACTED_PLACEHOLDER)
 
     result = _DISCORD_WEBHOOK_URL_RE.sub(REDACTED_PLACEHOLDER, result)

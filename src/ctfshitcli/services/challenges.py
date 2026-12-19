@@ -24,7 +24,7 @@ from ctfshitcli.models import (
     OnlineChallengeListResult,
     SinglePullResult,
 )
-from ctfshitcli.workspace_manager import add_challenge, detect_challenge_context, portable_event_matches, slugify
+from ctfshitcli.workspace_manager import add_challenge, detect_challenge_context, portable_event_binding, slugify
 
 if TYPE_CHECKING:
     from ctfshitcli.adapters import OfflineSyncPlatformPort
@@ -415,7 +415,6 @@ def resolve_pull_challenge_id(
     challenge_id: Optional[int],
     *,
     cwd: Optional[Path] = None,
-    event_url: Optional[str] = None,
 ) -> Tuple[int, Optional[str]]:
     """Resolve an explicit challenge ID or auto-detect from .challenge.json in cwd."""
     if challenge_id is not None:
@@ -425,7 +424,7 @@ def resolve_pull_challenge_id(
 
     meta = detect_challenge_context(cwd)
     if meta and meta.get("id"):
-        if not portable_event_matches(meta, event_url):
+        if portable_event_binding(meta)[0]:
             from ctfshitcli.i18n import t
 
             raise ValueError(t("challenge.restored_event_id_required"))

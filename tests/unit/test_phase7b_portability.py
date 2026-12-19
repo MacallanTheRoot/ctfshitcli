@@ -1848,11 +1848,84 @@ def test_export_checks_discord_privacy_expansion_before_publication(
         assert env_path.read_text(encoding="utf-8") == env_text
 
 
+def test_export_does_not_silently_lose_privacy_when_source_env_is_excluded(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    config = source / WORKSPACE_CONFIG_FILENAME
+    config.write_text('{"ctf_name":"Fixture"}', encoding="utf-8")
+    linked_env = tmp_path / "original.env"
+    original = "CTF_TOKEN=ctfd_private_source_fixture\nDISCORD_INCLUDE_FLAG=off\n"
+    linked_env.write_text(original, encoding="utf-8")
+    try:
+        os.link(linked_env, source / ".env")
+    except OSError:
+        pytest.skip("Hardlinks unavailable")
+    bundle = tmp_path / "share.tar.gz"
+
+    for dry_run in (True, False):
+        failed = export_workspace_bundle(source, bundle, dry_run=dry_run)
+        assert any("could not be read safely" in error for error in failed.errors)
+        assert not bundle.exists()
+
+    config.write_text('{"ctf_name":"Fixture","discord_include_flag":false}', encoding="utf-8")
+    exported = export_workspace_bundle(source, bundle)
+    assert not exported.errors
+    assert any("could not contribute to masking" in warning for warning in exported.warnings)
+    with tarfile.open(bundle) as archive:
+        config_member = archive.extractfile(f"workspace/{WORKSPACE_CONFIG_FILENAME}")
+        assert config_member is not None and json.load(config_member)["discord_include_flag"] is False
+        assert "workspace/.env" not in archive.getnames()
+    assert (source / ".env").read_text(encoding="utf-8") == linked_env.read_text(encoding="utf-8") == original
+
+
+@pytest.mark.parametrize("key", ["CTF_TOKEN", "LLM_API_KEY", "DISCORD_WEBHOOK_URL"])
+def test_export_redacts_resolved_dotenv_credentials_in_retained_content(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str,
+) -> None:
+    root = tmp_path / "workspace"
+    challenge = root / "Web" / "fixture"
+    challenge.mkdir(parents=True)
+    monkeypatch.delenv("PHASE7_PORTABLE_FIXTURE", raising=False)
+    secret = "private-synthetic-fixture-value"
+    (root / ".env").write_text(f"{key}=${{PHASE7_PORTABLE_FIXTURE:-{secret}}}\n", encoding="utf-8")
+    (challenge / CHALLENGE_META_FILENAME).write_text(json.dumps({"name": secret}), encoding="utf-8")
+    (challenge / "README.md").write_text(f"Note containing {secret}", encoding="utf-8")
+    bundle = tmp_path / "share.tar.gz"
+
+    assert not export_workspace_bundle(root, bundle).errors
+    with tarfile.open(bundle) as archive:
+        for filename in (CHALLENGE_META_FILENAME, "README.md"):
+            member = archive.extractfile(f"workspace/Web/fixture/{filename}")
+            assert member is not None
+            exported = member.read().decode("utf-8")
+            assert secret not in exported
+            assert "[REDACTED]" in exported
+
+
+def test_export_bounds_total_redaction_work_without_publishing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from ctfshitcli.services import portability
+
+    source = tmp_path / "source"
+    challenge = source / "Web"
+    challenge.mkdir(parents=True)
+    (source / ".env").write_text("CTF_TOKEN=fixture-credential-one\nOTHER_TOKEN=fixture-credential-two\n", encoding="utf-8")
+    (challenge / "README.md").write_text("note " * 12, encoding="utf-8")
+    (challenge / "notes.md").write_text("memo " * 12, encoding="utf-8")
+    output = tmp_path / "bundle.tar.gz"
+    output.write_bytes(b"Existing report fixture")
+    monkeypatch.setattr(portability, "_MAX_EXPORT_REDACTION_WORK", 250)
+
+    for dry_run in (True, False):
+        result = export_workspace_bundle(source, output, overwrite=True, dry_run=dry_run)
+        assert any("redaction work limit" in error for error in result.errors)
+        assert output.read_bytes() == b"Existing report fixture"
+
+
 @requires_live_import
 @pytest.mark.parametrize(("source_url", "already_unbound"), [
     (None, False), ("https://fixture.example.invalid", True), ("https://fixture.example.invalid", False),
 ])
-def test_restored_ids_require_their_recorded_event_for_automatic_targeting(
+def test_restored_ids_require_explicit_selection_even_when_events_match(
     tmp_path: Path, source_url: str | None, already_unbound: bool
 ) -> None:
     from ctfshitcli.services.submissions import resolve_submission_target
@@ -1877,13 +1950,15 @@ def test_restored_ids_require_their_recorded_event_for_automatic_targeting(
     assert restored["id"] == 12
     expected_origin = None if already_unbound else source_url
     assert restored[PORTABLE_EVENT_ORIGIN_KEY] == expected_origin
-    with pytest.raises(ValueError, match="verified binding"):
+    with pytest.raises(ValueError, match="require explicit selection"):
         resolve_submission_target(None, cwd=destination / "Web", event_url="https://other.example.invalid")
     explicit = resolve_submission_target(12, cwd=destination / "Web", event_url="https://other.example.invalid")
     assert not explicit.local_dir_matches
     if expected_origin:
-        inferred = resolve_submission_target(None, cwd=destination / "Web", event_url=f"{expected_origin}:443")
-        assert inferred.auto_detected and inferred.local_dir_matches
+        with pytest.raises(ValueError, match="require explicit selection"):
+            resolve_submission_target(None, cwd=destination / "Web", event_url=f"{expected_origin}:443")
+        matching_explicit = resolve_submission_target(12, cwd=destination / "Web", event_url=f"{expected_origin}:443")
+        assert matching_explicit.local_dir_matches
 
 
 def test_import_checks_total_size_after_recording_event_binding(

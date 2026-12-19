@@ -65,8 +65,8 @@ def cmd_submit(ctx, flag, challenge_id):
         render_error(t(title), str(exc))
         sys.exit(1)
 
-    explicit_environment = bool((ctx.obj or {}).get("env"))
-    workspace = find_workspace_root() if explicit_environment else None
+    env_path = (ctx.obj or {}).get("env")
+    workspace = find_workspace_root() if env_path else None
     event_matches = True
     if workspace is not None:
         try:
@@ -80,7 +80,16 @@ def cmd_submit(ctx, flag, challenge_id):
         if not event_matches and target.auto_detected:
             render_error(t("submit.explicit_id_title"), t("submit.explicit_id_event_mismatch"))
             sys.exit(EXIT_NOT_ACCEPTED)
-    detached_without_binding = explicit_environment and workspace is None and not target.event_binding[0]
+    detached_without_binding = False
+    if env_path and workspace is None and not target.event_binding[0]:
+        try:
+            same_default_file = Path(env_path).resolve() == Path(".env").resolve()
+            detached_without_binding = not same_default_file or (
+                parse_http_origin(resolve_config().ctf_url, allow_userinfo=True)
+                != parse_http_origin(config.ctf_url, allow_userinfo=True)
+            )
+        except (OSError, ValueError):
+            detached_without_binding = True
     allow_local_persistence = event_matches and not detached_without_binding
 
     if target.auto_detected:

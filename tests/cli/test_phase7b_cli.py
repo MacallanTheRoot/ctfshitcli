@@ -45,7 +45,8 @@ def _make_workspace(root: Path) -> Path:
 @pytest.mark.parametrize("command", [("pull",), ("hint", "list")])
 @pytest.mark.parametrize(("origin", "explicit_id", "allow"), [
     ("legacy", False, True),
-    ("https://event.example.invalid:443", False, True),
+    ("https://event.example.invalid:443", False, False),
+    ("https://event.example.invalid:443", True, True),
     ("https://another.example.invalid", False, False),
     (None, False, False),
     (None, True, True),
@@ -81,7 +82,7 @@ def test_operational_challenge_inference_checks_restored_event(
     else:
         assert result.exit_code == 1
         assert not isinstance(result.exception, ClientBoundaryReached)
-        assert "verified binding" in result.output
+        assert "require explicit selection" in result.output
 
 
 def test_cli_stats_and_report_en_tr_and_readonly_0o555(tmp_path: Path, monkeypatch) -> None:

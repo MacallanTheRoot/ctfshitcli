@@ -1233,8 +1233,8 @@ async def test_watcher_keeps_healthy_paths_queued_while_timed_out_read_threads_o
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("origin", [None, "https://other.example.invalid"])
-async def test_watcher_rejects_unbound_or_different_restored_event_before_post(
+@pytest.mark.parametrize("origin", [None, "https://other.example.invalid", "matching"])
+async def test_watcher_rejects_restored_ids_even_for_the_matching_event(
     temp_workspace: Path, monkeypatch: pytest.MonkeyPatch, origin: str | None
 ) -> None:
     from ctfshitcli.workspace_manager import PORTABLE_EVENT_ORIGIN_KEY
@@ -1243,7 +1243,7 @@ async def test_watcher_rejects_unbound_or_different_restored_event_before_post(
     challenge = add_challenge("web/fixture", challenge_id=12, workspace_root=temp_workspace)["root"]
     metadata = challenge / ".challenge.json"
     original = json.loads(metadata.read_text(encoding="utf-8"))
-    original[PORTABLE_EVENT_ORIGIN_KEY] = origin
+    original[PORTABLE_EVENT_ORIGIN_KEY] = resolve_config().ctf_url if origin == "matching" else origin
     metadata.write_text(json.dumps(original), encoding="utf-8")
     client = AsyncMock()
     handler = _make_handler(temp_workspace, client)
@@ -1260,6 +1260,7 @@ async def test_watcher_rejects_unbound_or_different_restored_event_before_post(
         observed_at=100.0,
     )
     assert state == WatcherSubmissionState.CANCELLED_BEFORE_SUBMISSION
+    assert await handler._submit_async(challenge / "flag.txt", "fixture") is None
     client.assert_not_awaited()
     assert json.loads(metadata.read_text(encoding="utf-8")) == original
 
@@ -1309,8 +1310,6 @@ async def test_watcher_checks_event_binding_under_local_write_locks(
     challenge = add_challenge("web/fixture", challenge_id=12, workspace_root=temp_workspace)["root"]
     metadata = challenge / ".challenge.json"
     original = json.loads(metadata.read_text(encoding="utf-8"))
-    original[PORTABLE_EVENT_ORIGIN_KEY] = resolve_config().ctf_url
-    metadata.write_text(json.dumps(original), encoding="utf-8")
     replacement = {**original, PORTABLE_EVENT_ORIGIN_KEY: "https://other.example.invalid"}
 
     async def local_fixture(challenge_id: int, value: str) -> dict[str, Any]:
@@ -1336,8 +1335,9 @@ async def test_watcher_checks_event_binding_under_local_write_locks(
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("bound", [False, True])
 async def test_watcher_rejects_unverified_event_before_queueing(
-    temp_workspace: Path, monkeypatch: pytest.MonkeyPatch
+    temp_workspace: Path, monkeypatch: pytest.MonkeyPatch, bound: bool,
 ) -> None:
     from ctfshitcli.workspace_manager import PORTABLE_EVENT_ORIGIN_KEY
 
@@ -1345,7 +1345,7 @@ async def test_watcher_rejects_unverified_event_before_queueing(
     challenge = add_challenge("web/fixture", challenge_id=12, workspace_root=temp_workspace)["root"]
     metadata = challenge / ".challenge.json"
     original = json.loads(metadata.read_text(encoding="utf-8"))
-    original[PORTABLE_EVENT_ORIGIN_KEY] = None
+    original[PORTABLE_EVENT_ORIGIN_KEY] = resolve_config().ctf_url if bound else None
     metadata.write_text(json.dumps(original), encoding="utf-8")
     flag_file = challenge / "flag.txt"
     flag_file.write_text("flag{fixture}", encoding="utf-8")

@@ -15,6 +15,7 @@ import re
 import stat
 import tempfile
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Collection, Dict, Iterator, List, Optional, Set, Tuple, cast
@@ -66,6 +67,8 @@ __all__ = [
 PORTABILITY_FORMAT_VERSION = "1.0"
 _MAX_EVENT_DESTINATION_ENTRIES = 50_000
 _DISCORD_FLAG_ENV_KEY = "DISCORD_INCLUDE_FLAG"
+_EXPORT_CREDENTIAL_ENV_KEYS = frozenset({"CTF_TOKEN", "DISCORD_WEBHOOK_URL", "LLM_API_KEY"})
+_MAX_EXPORT_REDACTION_WORK = 512 * 1024 * 1024
 _IMPORT_SUPPORTS_DIR_FD = (
     supports_dir_fd()
     and os.link in os.supports_dir_fd
@@ -192,19 +195,19 @@ def _collect_secret_strings_from_obj(obj: Any, out: Set[str]) -> None:
             _collect_secret_strings_from_obj(item, out)
 
 
-def _resolve_export_discord_flag_setting(text: str) -> Optional[str]:
-    """Resolve the last privacy assignment with dotenv precedence and a finite expansion budget."""
+def _resolve_export_env_values(text: str, keys: Set[str]) -> Dict[str, Optional[str]]:
+    """Resolve selected final assignments with dotenv precedence and a finite expansion budget."""
     bindings: List[Tuple[str, Optional[str]]] = []
-    last_flag = 0
+    last_selected = 0
     for binding in parse_stream(io.StringIO(text)):
         if binding.key is not None:
             bindings.append((binding.key, binding.value))
-            if binding.key == _DISCORD_FLAG_ENV_KEY:
-                last_flag = len(bindings)
+            if binding.key in keys:
+                last_selected = len(bindings)
 
     settings: Dict[str, Optional[str]] = dict(os.environ)
     remaining = MAX_ENV_FILE_BYTES
-    for key, raw in bindings[:last_flag]:
+    for key, raw in bindings[:last_selected]:
         if raw is None:
             settings[key] = None
             continue
@@ -216,33 +219,47 @@ def _resolve_export_discord_flag_setting(text: str) -> Optional[str]:
                 raise ValueError(f"Expanded .env values exceed the limit of {MAX_ENV_FILE_BYTES} characters.")
             parts.append(part)
         settings[key] = "".join(parts)
-    return settings.get(_DISCORD_FLAG_ENV_KEY)
+    return {key: settings.get(key) for key in keys}
 
 
 def _collect_export_env_settings(
-    env_file: Path, *, dir_fd: Optional[int] = None
+    env_file: Path, *, dir_fd: Optional[int] = None, workspace_opt_out: bool = False,
+    warnings: List[str],
 ) -> Tuple[Set[str], bool]:
     values: Dict[str, Optional[str]] = {}
     text = ""
-    if _is_safe_regular_file(env_file):
+    if os.path.lexists(env_file):
         try:
             raw_bytes, exceeded = _read_bounded_regular_file(
                 env_file, max_bytes=MAX_ENV_FILE_BYTES, dir_fd=dir_fd
             )
-            if not exceeded:
-                text = raw_bytes.decode("utf-8", errors="ignore")
-                values = dotenv_values(stream=io.StringIO(text), interpolate=False)
-        except (OSError, ValueError):
-            pass
+            if exceeded:
+                raise ValueError("Source .env exceeds the configuration file size limit.")
+            text = raw_bytes.decode("utf-8")
+            values = dotenv_values(stream=io.StringIO(text), interpolate=False)
+        except (OSError, ValueError) as exc:
+            if not workspace_opt_out:
+                raise ValueError(
+                    "Source .env could not be read safely. Set discord_include_flag=false in the workspace configuration "
+                    "to preserve the privacy preference without reading the excluded file."
+                ) from exc
+            warnings.append("Source .env was excluded and its values could not contribute to masking.")
     secrets = {
         value.strip()
         for key, value in values.items()
         if value and value.strip()
         and (len(value.strip()) >= 4 or any(part in key.lower() for part in _SECRET_KEY_TOKENS))
     }
-    flag_setting = values.get(_DISCORD_FLAG_ENV_KEY, os.getenv(_DISCORD_FLAG_ENV_KEY))
-    if flag_setting and "${" in flag_setting and _DISCORD_FLAG_ENV_KEY in values:
-        flag_setting = _resolve_export_discord_flag_setting(text)
+    policy_keys = _EXPORT_CREDENTIAL_ENV_KEYS | {_DISCORD_FLAG_ENV_KEY}
+    effective = {key: values.get(key, os.getenv(key)) for key in policy_keys}
+    interpolated = {key for key in policy_keys if "${" in (values.get(key) or "")}
+    if interpolated:
+        effective.update(_resolve_export_env_values(text, interpolated))
+    for key in _EXPORT_CREDENTIAL_ENV_KEYS:
+        value = effective[key]
+        if value and value.strip():
+            secrets.add(value.strip())
+    flag_setting = effective[_DISCORD_FLAG_ENV_KEY]
     try:
         omit_discord_flag = flag_setting is not None and not validate_discord_include_flag_value(flag_setting)
     except ValueError:
@@ -250,19 +267,44 @@ def _collect_export_env_settings(
     return secrets, omit_discord_flag
 
 
+class _RedactionWorkLimitError(ValueError):
+    pass
+
+
+@dataclass
+class _ExportRedactionBudget:
+    remaining: int
+
+    def check_secrets(self, secrets: Collection[str]) -> None:
+        if len(secrets) > 4096 or sum(map(len, secrets)) > 2 * MAX_ENV_FILE_BYTES:
+            raise _RedactionWorkLimitError("Export exceeds the workspace redaction work limit.")
+
+    def consume(self, work: int) -> None:
+        self.remaining -= work
+        if self.remaining < 0:
+            raise _RedactionWorkLimitError("Export exceeds the workspace redaction work limit.")
+
+
 def _redact_portable_text(
-    text: str, *, extra_secrets: Collection[str], preserve_whitespace: bool = False
+    text: str, *, extra_secrets: Collection[str], preserve_whitespace: bool = False,
+    budget: Optional[_ExportRedactionBudget] = None,
 ) -> str:
+    consume_work = budget.consume if budget is not None else None
+    if consume_work is not None:
+        consume_work(len(text) + len(extra_secrets))
     long_secrets = {value for value in extra_secrets if len(value) >= 4}
     short = {value for value in extra_secrets if 0 < len(value) < 4}
-    raw = _mask_short_answers(redact_text(text, extra_secrets=long_secrets), short)
+    raw = _mask_short_answers(redact_text(text, extra_secrets=long_secrets, consume_work=consume_work), short)
     cleaned = strip_control_chars(raw, preserve_whitespace=preserve_whitespace)
     if cleaned == raw:
         return raw
     normalized = {strip_control_chars(value, preserve_whitespace=preserve_whitespace) for value in extra_secrets}
+    if budget is not None:
+        budget.check_secrets(normalized | set(extra_secrets))
+        budget.consume(len(cleaned) + len(normalized))
     long_secrets.update(value for value in normalized if len(value) >= 4)
     short.update(value for value in normalized if 0 < len(value) < 4)
-    return _mask_short_answers(redact_text(cleaned, extra_secrets=long_secrets), short)
+    return _mask_short_answers(redact_text(cleaned, extra_secrets=long_secrets, consume_work=consume_work), short)
 
 
 def _mask_short_answers(text: str, answers: Set[str]) -> str:
@@ -348,7 +390,8 @@ def _portable_ctf_url(value: Any, *, keep_legacy_path: bool = False) -> str:
 
 
 def _sanitize_config_payload(
-    raw: Any, *, extra_secrets: Collection[str] = (), keep_legacy_path: bool = False, omit_discord_flag: bool = False
+    raw: Any, *, extra_secrets: Collection[str] = (), keep_legacy_path: bool = False, omit_discord_flag: bool = False,
+    budget: Optional[_ExportRedactionBudget] = None,
 ) -> bytes:
     if not isinstance(raw, dict):
         raise ValueError(f"Invalid {WORKSPACE_CONFIG_FILENAME}: expected JSON object.")
@@ -363,9 +406,9 @@ def _sanitize_config_payload(
             if not validate_discord_include_flag_value(val):
                 cleaned[key] = False
         elif key == "event_origin" and isinstance(val, str):
-            cleaned[key] = _redact_portable_text(sanitize_url(val), extra_secrets=extra_secrets)
+            cleaned[key] = _redact_portable_text(sanitize_url(val), extra_secrets=extra_secrets, budget=budget)
         elif isinstance(val, str):
-            cleaned[key] = _redact_portable_text(val, extra_secrets=extra_secrets)
+            cleaned[key] = _redact_portable_text(val, extra_secrets=extra_secrets, budget=budget)
         elif isinstance(val, (bool, int)):
             cleaned[key] = val
     if omit_discord_flag:
@@ -373,7 +416,9 @@ def _sanitize_config_payload(
     return (json.dumps(cleaned, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
 
-def _sanitize_challenge_meta_payload(raw: Any, *, extra_secrets: Collection[str] = ()) -> bytes:
+def _sanitize_challenge_meta_payload(
+    raw: Any, *, extra_secrets: Collection[str] = (), budget: Optional[_ExportRedactionBudget] = None,
+) -> bytes:
     if not isinstance(raw, dict):
         raise ValueError(f"Invalid {CHALLENGE_META_FILENAME}: expected JSON object.")
     cleaned: Dict[str, Any] = {}
@@ -384,14 +429,14 @@ def _sanitize_challenge_meta_payload(raw: Any, *, extra_secrets: Collection[str]
         if any(tok in low for tok in _SECRET_KEY_TOKENS):
             continue
         if isinstance(val, str):
-            cleaned[key] = _redact_portable_text(val, extra_secrets=extra_secrets)
+            cleaned[key] = _redact_portable_text(val, extra_secrets=extra_secrets, budget=budget)
         elif isinstance(val, (bool, int, float)) or val is None:
             cleaned[key] = val
         elif isinstance(val, list):
             safe_list: List[Any] = []
             for item in val:
                 if isinstance(item, str):
-                    safe_list.append(_redact_portable_text(item, extra_secrets=extra_secrets))
+                    safe_list.append(_redact_portable_text(item, extra_secrets=extra_secrets, budget=budget))
                 elif isinstance(item, (bool, int, float)) or item is None:
                     safe_list.append(item)
             cleaned[key] = safe_list
@@ -517,19 +562,45 @@ def export_workspace_bundle(
     skipped_entries = 0
     total_bytes = 0
     source_directories = {source_root: source_identity}
+    budget = _ExportRedactionBudget(_MAX_EXPORT_REDACTION_WORK)
+
+    def _failed(message: str) -> WorkspaceExportResult:
+        return WorkspaceExportResult(
+            bundle_path=out_file, workspace_root=root, format_version=PORTABILITY_FORMAT_VERSION,
+            dry_run=dry_run, skipped_entries=skipped_entries, warnings=tuple(warnings), errors=(message,),
+        )
+
+    cfg_path = source_root / WORKSPACE_CONFIG_FILENAME
+    raw_cfg = None
+    workspace_opt_out = False
+    if os.path.lexists(cfg_path):
+        if _is_safe_regular_file(cfg_path):
+            try:
+                raw_cfg = _read_export_json(
+                    cfg_path, source_root, source_directories,
+                    min(active_limits.max_file_bytes, MAX_WORKSPACE_CONFIG_BYTES),
+                )
+                if not isinstance(raw_cfg, dict):
+                    raise ValueError(f"Invalid {WORKSPACE_CONFIG_FILENAME}: expected JSON object.")
+                setting = raw_cfg.get("discord_include_flag")
+                workspace_opt_out = setting is not None and not validate_discord_include_flag_value(setting)
+            except (OSError, ValueError, RecursionError) as exc:
+                return _failed(f"Failed to read {WORKSPACE_CONFIG_FILENAME}: {exc}")
+        else:
+            skipped_entries += 1
+            warnings.append(f"Skipped unsafe {WORKSPACE_CONFIG_FILENAME}.")
+
     try:
         with _export_source_parent(source_root, source_root, source_directories) as source_fd:
             extra_secrets, omit_discord_flag = _collect_export_env_settings(
-                source_root / ".env", dir_fd=source_fd
+                source_root / ".env", dir_fd=source_fd, workspace_opt_out=workspace_opt_out, warnings=warnings,
             )
     except (OSError, ValueError) as exc:
-        return WorkspaceExportResult(
-            bundle_path=out_file,
-            workspace_root=root,
-            format_version=PORTABILITY_FORMAT_VERSION,
-            dry_run=dry_run,
-            errors=(f"Cannot verify export source: {exc}",),
-        )
+        return _failed(f"Cannot verify export source: {exc}")
+    try:
+        budget.check_secrets(extra_secrets)
+    except _RedactionWorkLimitError as exc:
+        return _failed(str(exc))
     pending_docs: List[Tuple[Path, str]] = []
 
     def _add_entry(rel_posix: str, data: bytes, kind: str) -> Optional[str]:
@@ -565,40 +636,18 @@ def export_workspace_bundle(
         )
         return None
 
-    cfg_path = source_root / WORKSPACE_CONFIG_FILENAME
-    if os.path.lexists(cfg_path):
-        if _is_safe_regular_file(cfg_path):
-            try:
-                raw_cfg = _read_export_json(
-                    cfg_path, source_root, source_directories,
-                    min(active_limits.max_file_bytes, MAX_WORKSPACE_CONFIG_BYTES),
-                )
-                _collect_secret_strings_from_obj(raw_cfg, extra_secrets)
-                cfg_bytes = _sanitize_config_payload(
-                    raw_cfg, extra_secrets=extra_secrets, omit_discord_flag=omit_discord_flag
-                )
-                err = _add_entry(WORKSPACE_CONFIG_FILENAME, cfg_bytes, "config")
-                if err:
-                    return WorkspaceExportResult(
-                        bundle_path=out_file,
-                        workspace_root=root,
-                        format_version=PORTABILITY_FORMAT_VERSION,
-                        dry_run=dry_run,
-                        skipped_entries=skipped_entries,
-                        warnings=tuple(warnings),
-                        errors=(err,),
-                    )
-            except (OSError, ValueError, RecursionError) as exc:
-                return WorkspaceExportResult(
-                    bundle_path=out_file,
-                    workspace_root=root,
-                    format_version=PORTABILITY_FORMAT_VERSION,
-                    dry_run=dry_run,
-                    errors=(f"Failed to read {WORKSPACE_CONFIG_FILENAME}: {exc}",),
-                )
-        else:
-            skipped_entries += 1
-            warnings.append(f"Skipped unsafe {WORKSPACE_CONFIG_FILENAME}.")
+    if raw_cfg is not None:
+        try:
+            _collect_secret_strings_from_obj(raw_cfg, extra_secrets)
+            budget.check_secrets(extra_secrets)
+            cfg_bytes = _sanitize_config_payload(
+                raw_cfg, extra_secrets=extra_secrets, omit_discord_flag=omit_discord_flag, budget=budget,
+            )
+        except (ValueError, RecursionError) as exc:
+            return _failed(f"Failed to read {WORKSPACE_CONFIG_FILENAME}: {exc}")
+        err = _add_entry(WORKSPACE_CONFIG_FILENAME, cfg_bytes, "config")
+        if err:
+            return _failed(err)
 
     for cur_root, dirs, files in os.walk(source_root, topdown=True, followlinks=False):
         cur_path = Path(cur_root)
@@ -647,7 +696,10 @@ def export_workspace_bundle(
                     local_secrets: Set[str] = set()
                     _collect_secret_strings_from_obj(raw_meta, local_secrets)
                     extra_secrets.update(local_secrets)
-                    meta_bytes = _sanitize_challenge_meta_payload(raw_meta, extra_secrets=local_secrets)
+                    budget.check_secrets(extra_secrets)
+                    meta_bytes = _sanitize_challenge_meta_payload(raw_meta, extra_secrets=local_secrets, budget=budget)
+                except _RedactionWorkLimitError as exc:
+                    return _failed(str(exc))
                 except (OSError, ValueError, RecursionError) as exc:
                     warnings.append(f"Skipped invalid {rel_posix}: {exc}")
                     skipped_entries += 1
@@ -673,9 +725,16 @@ def export_workspace_bundle(
         pending_metadata, staged_items = staged_items, []
         total_bytes = 0
         metadata_secrets = extra_secrets | {strip_control_chars(value) for value in extra_secrets}
+        try:
+            budget.check_secrets(metadata_secrets)
+        except _RedactionWorkLimitError as exc:
+            return _failed(str(exc))
         for entry, content in pending_metadata:
             sanitize = _sanitize_config_payload if entry.kind == "config" else _sanitize_challenge_meta_payload
-            safe_bytes = sanitize(json.loads(content), extra_secrets=metadata_secrets)
+            try:
+                safe_bytes = sanitize(json.loads(content), extra_secrets=metadata_secrets, budget=budget)
+            except _RedactionWorkLimitError as exc:
+                return _failed(str(exc))
             err = _add_entry(entry.arcname[len("workspace/") :], safe_bytes, entry.kind)
             if err:
                 return WorkspaceExportResult(
@@ -704,9 +763,12 @@ def export_workspace_bundle(
             warnings.append(f"Skipped unreadable or non-UTF-8 documentation file: {rel_posix}")
             skipped_entries += 1
             continue
-        safe_bytes = _redact_portable_text(
-            text, extra_secrets=extra_secrets, preserve_whitespace=True
-        ).encode("utf-8")
+        try:
+            safe_bytes = _redact_portable_text(
+                text, extra_secrets=extra_secrets, preserve_whitespace=True, budget=budget,
+            ).encode("utf-8")
+        except _RedactionWorkLimitError as exc:
+            return _failed(str(exc))
         err = _add_entry(rel_posix, safe_bytes, "documentation")
         if err:
             return WorkspaceExportResult(

@@ -8,12 +8,13 @@ strings, stdout/stderr, or command lines in its returned summary.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from ctfshitcli.output_json import utf8_safe_display
-from ctfshitcli.security import read_safe_json_file, strip_control_chars
+from ctfshitcli.security import read_safe_json_file, redact_text, strip_control_chars
 
 __all__ = [
     "DAYI_INTEROP_CONTRACT",
@@ -60,6 +61,7 @@ _REQUIRED_META_KEYS: Tuple[str, ...] = (
 )
 
 _ALLOWED_SCAN_STATUSES = frozenset({"completed", "early_stopped", "cancelled", "failed"})
+_MAX_SUMMARY_REDACTION_WORK = 128 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -141,7 +143,10 @@ def _extract_unique_labels(
     keys: Tuple[str, ...],
     *,
     limit: int,
+    clean_label: Callable[[Any], str],
 ) -> Tuple[str, ...]:
+    if limit <= 0:
+        return ()
     labels: List[str] = []
     seen = set()
     for item in items:
@@ -151,7 +156,7 @@ def _extract_unique_labels(
         for key in keys:
             raw = item.get(key)
             if isinstance(raw, str) and raw.strip():
-                label = utf8_safe_display(strip_control_chars(raw)).strip()
+                label = clean_label(raw)
                 break
         if label and label not in seen:
             seen.add(label)
@@ -212,7 +217,7 @@ def load_dayi_report_summary(
 
     scan_status = _clean_optional_text(payload["scan_status"])
     if scan_status is not None and scan_status not in _ALLOWED_SCAN_STATUSES:
-        raise ValueError(f"Unsupported DayiStegoSolver scan_status: {scan_status!r}.")
+        raise ValueError("Unsupported DayiStegoSolver scan_status.")
 
     for list_key in ("all_flags_found", "artifacts_found", "analysis_limits", "tool_results"):
         val = payload[list_key]
@@ -226,6 +231,24 @@ def load_dayi_report_summary(
 
     if not isinstance(payload["flag_attribution"], dict):
         raise ValueError("DayiStegoSolver report 'flag_attribution' must be an object.")
+    if len(payload["flag_attribution"]) > active_limits.max_items_per_list:
+        raise ValueError("DayiStegoSolver report 'flag_attribution' exceeds item limit.")
+
+    known_flags = {
+        normalized for value in (*payload["all_flags_found"], *payload["flag_attribution"])
+        if (normalized := _clean_text(value))
+    }
+    remaining_work = _MAX_SUMMARY_REDACTION_WORK
+
+    def clean_metadata(value: Any) -> str:
+        nonlocal remaining_work
+        cleaned = _clean_text(value)
+        remaining_work -= len(cleaned) * len(known_flags)
+        if remaining_work < 0:
+            raise ValueError("DayiStegoSolver summary exceeds the redaction work limit.")
+        if any(flag in cleaned for flag in known_flags):
+            return ""
+        return redact_text(cleaned)
 
     plugins_not_run = payload["plugins_not_run"]
     if plugins_not_run is not None:
@@ -241,43 +264,47 @@ def load_dayi_report_summary(
     if retained_workspace is not None and not isinstance(retained_workspace, str):
         raise ValueError("DayiStegoSolver report 'retained_workspace' must be string or null.")
 
-    raw_target = _clean_text(meta.get("target_file"), default="unknown")
-    windows_target = PureWindowsPath(raw_target)
-    use_windows_path = "\\" in raw_target or bool(windows_target.drive and not raw_target.startswith("/"))
-    target_name = windows_target.name if use_windows_path else PurePosixPath(raw_target).name
-    target_name = strip_control_chars(target_name).strip() or "unknown"
+    raw_target = meta.get("target_file")
+    target_path = strip_control_chars(raw_target).strip() if isinstance(raw_target, str) else ""
+    windows_target = PureWindowsPath(target_path)
+    use_windows_path = not target_path.startswith("/") and ("\\" in target_path or bool(windows_target.drive))
+    target_name = windows_target.name if use_windows_path else PurePosixPath(target_path).name
 
     target_integrity = meta.get("target_integrity")
     integrity_status: Optional[str] = None
     target_sha256: Optional[str] = None
     target_size_bytes: Optional[int] = None
     if isinstance(target_integrity, dict):
-        integrity_status = _clean_optional_text(target_integrity.get("status"))
-        target_sha256 = _clean_optional_text(target_integrity.get("sha256"))
+        integrity_status = clean_metadata(_clean_optional_text(target_integrity.get("status"))) or None
+        candidate_digest = clean_metadata(_clean_optional_text(target_integrity.get("sha256")))
+        if re.fullmatch(r"[0-9A-Fa-f]{64}", candidate_digest):
+            target_sha256 = candidate_digest
         raw_size = target_integrity.get("size_bytes")
         if isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0:
             target_size_bytes = raw_size
 
     return DayiReportSummary(
         schema_version=schema_version,
-        tool_name=_clean_text(meta.get("tool"), default="dayi-stego-solver"),
-        target_name=target_name,
-        scan_status=scan_status,
+        tool_name=clean_metadata(meta.get("tool")) or "dayi-stego-solver",
+        target_name=clean_metadata(target_name) or "unknown",
+        scan_status=clean_metadata(scan_status) or None,
         full_scan=full_scan,
-        started_at=_clean_optional_text(meta.get("started_at")),
-        finished_at=_clean_optional_text(meta.get("finished_at")),
+        started_at=clean_metadata(_clean_optional_text(meta.get("started_at"))) or None,
+        finished_at=clean_metadata(_clean_optional_text(meta.get("finished_at"))) or None,
         flags_found_count=len(payload["all_flags_found"]),
         artifacts_count=len(payload["artifacts_found"]),
         artifact_kinds=_extract_unique_labels(
             payload["artifacts_found"],
             ("kind", "type", "category"),
             limit=active_limits.max_unique_labels,
+            clean_label=clean_metadata,
         ),
         tool_results_count=len(payload["tool_results"]),
         tools_executed=_extract_unique_labels(
             payload["tool_results"],
             ("tool", "name", "plugin"),
             limit=active_limits.max_unique_labels,
+            clean_label=clean_metadata,
         ),
         plugins_not_run_count=len(plugins_not_run) if plugins_not_run is not None else 0,
         analysis_limits_count=len(payload["analysis_limits"]),
@@ -285,5 +312,5 @@ def load_dayi_report_summary(
         target_integrity_status=integrity_status,
         target_sha256=target_sha256,
         target_size_bytes=target_size_bytes,
-        source_path=utf8_safe_display(strip_control_chars(str(report_path))),
+        source_path=clean_metadata(report_path.name) or "report-v1.json",
     )
