@@ -459,7 +459,7 @@ def resolve_config(env_path: Optional[Path] = None) -> ConfigManager:
 
         if ws_url is not None:
             try:
-                mgr = load_from_workspace(workspace_config)
+                mgr = _load_workspace_values(raw, workspace_config)
                 logger.info("Using workspace config: %s", workspace_config)
                 return mgr
             except WorkspaceConfigError:

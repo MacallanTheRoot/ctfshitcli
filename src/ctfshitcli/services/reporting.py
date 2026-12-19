@@ -36,6 +36,7 @@ CSV_REPORT_COLUMNS = (
 )
 
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_MARKDOWN_LITERAL = str.maketrans({character: f"\\{character}" for character in "\\[]<>|"})
 
 
 def csv_safe_cell(value: Any) -> str:
@@ -56,7 +57,7 @@ def _safe_text(value: Optional[str], fallback: str = "-") -> str:
 
 
 def _md_escape(value: str) -> str:
-    return value.replace("|", "\\|").replace("\n", " ").replace("\r", " ")
+    return value.translate(_MARKDOWN_LITERAL).replace("\n", " ").replace("\r", " ")
 
 
 def _render_json_report(

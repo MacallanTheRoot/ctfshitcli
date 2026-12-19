@@ -993,17 +993,27 @@ def test_import_rolls_back_if_interrupted_right_after_link(
 
 
 @pytest.mark.parametrize(
-    ("filename", "kind", "payload"),
+    ("filename", "kind", "payload", "expected"),
     [
-        (WORKSPACE_CONFIG_FILENAME, "config", {"ctf_name": "Synthetic", "poll_interval": 15}),
-        (WORKSPACE_CONFIG_FILENAME, "config", {"ctf_name": "Synthetic", "discord_include_flag": True}),
-        (WORKSPACE_CONFIG_FILENAME, "config", {"ctf_url": 123}),
-        (WORKSPACE_CONFIG_FILENAME, "config", {"ctf_url": "not-an-event-url"}),
-        (f"Web/test/{CHALLENGE_META_FILENAME}", "challenge_meta", {"id": 1, "secret": "fixture"}),
+        (WORKSPACE_CONFIG_FILENAME, "config", {"ctf_name": "Synthetic", "poll_interval": 15}, "outside the portable format"),
+        (
+            WORKSPACE_CONFIG_FILENAME, "config", {"ctf_name": "Synthetic", "discord_include_flag": True},
+            "outside the portable format",
+        ),
+        (
+            WORKSPACE_CONFIG_FILENAME, "config", {"ctf_url": "https://fixture.example.invalid", "ctf_name": 42},
+            "CTF name must be a string",
+        ),
+        (WORKSPACE_CONFIG_FILENAME, "config", {"ctf_url": 123}, "CTF URL"),
+        (WORKSPACE_CONFIG_FILENAME, "config", {"ctf_url": "not-an-event-url"}, "CTF URL"),
+        (
+            f"Web/test/{CHALLENGE_META_FILENAME}", "challenge_meta", {"id": 1, "secret": "fixture"},
+            "outside the portable format",
+        ),
     ],
 )
 def test_import_rejects_metadata_outside_the_portable_format(
-    tmp_path: Path, filename: str, kind: str, payload: dict[str, Any]
+    tmp_path: Path, filename: str, kind: str, payload: dict[str, Any], expected: str,
 ) -> None:
     name = f"workspace/{filename}"
     body = json.dumps(payload).encode("utf-8")
@@ -1017,7 +1027,6 @@ def test_import_rejects_metadata_outside_the_portable_format(
     dest = tmp_path / "restored"
     for dry_run in (True, False):
         result = import_workspace_bundle(bundle, dest, dry_run=dry_run)
-        expected = "CTF URL" if "ctf_url" in payload else "outside the portable format"
         assert any(expected in error for error in result.errors)
         assert not dest.exists()
 
@@ -1420,6 +1429,40 @@ def test_import_rejects_metadata_above_runtime_file_limit(tmp_path: Path, filena
         result = import_workspace_bundle(bundle, restore, dry_run=dry_run)
         assert any("installed size limit" in error for error in result.errors)
         assert not restore.exists()
+
+
+@requires_live_import
+@pytest.mark.parametrize("over_limit", [False, True])
+def test_legacy_config_privacy_stamp_uses_compact_payload_and_respects_file_limit(
+    tmp_path: Path, over_limit: bool,
+) -> None:
+    config = {"ctf_name": "x" * 475}
+    archive_payload = json.dumps(config, separators=(",", ":")).encode("utf-8")
+    updated = {**config, "discord_include_flag": False}
+    expected = (json.dumps(updated, separators=(",", ":")) + "\n").encode("utf-8")
+    limits = PortabilityLimits(max_file_bytes=len(expected) - int(over_limit))
+    name = f"workspace/{WORKSPACE_CONFIG_FILENAME}"
+    manifest = {
+        "format_version": PORTABILITY_FORMAT_VERSION,
+        "files": [{
+            "arcname": name, "size_bytes": len(archive_payload),
+            "sha256": hashlib.sha256(archive_payload).hexdigest(), "kind": "config",
+        }],
+    }
+    bundle = tmp_path / "share.tar.gz"
+    _build_tar(bundle, {"manifest.json": json.dumps(manifest).encode("utf-8"), name: archive_payload})
+    destination = tmp_path / "restored"
+
+    preview = import_workspace_bundle(bundle, destination, dry_run=True, limits=limits)
+    assert not destination.exists()
+    result = import_workspace_bundle(bundle, destination, limits=limits)
+    assert result.errors == preview.errors
+    if over_limit:
+        assert "installed size limit" in result.errors[0]
+        assert not destination.exists()
+    else:
+        assert not result.errors
+        assert (destination / WORKSPACE_CONFIG_FILENAME).read_bytes() == expected
 
 
 def test_import_rejects_paths_under_nested_destination_workspace(tmp_path: Path) -> None:
@@ -2068,11 +2111,11 @@ def test_export_masks_normalized_saved_answers_and_multiline_headers(tmp_path: P
 
 
 @requires_live_import
-@pytest.mark.parametrize(("known_origin", "challenge_env"), [
-    (True, False), (False, False), (False, True),
+@pytest.mark.parametrize(("known_origin", "challenge_env", "process_origin"), [
+    (True, False, False), (False, False, False), (False, True, False), (True, False, True),
 ])
 def test_legacy_export_preserves_config_url_without_granting_challenge_binding(
-    tmp_path: Path, known_origin: bool, challenge_env: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, known_origin: bool, challenge_env: bool, process_origin: bool,
 ) -> None:
     from ctfshitcli.services.submissions import resolve_submission_target
     from ctfshitcli.workspace_manager import PORTABLE_EVENT_ORIGIN_KEY
@@ -2081,11 +2124,13 @@ def test_legacy_export_preserves_config_url_without_granting_challenge_binding(
     challenge = source / "Web"
     challenge.mkdir(parents=True)
     (source / WORKSPACE_CONFIG_FILENAME).write_text('{"ctf_name":"Legacy fixture"}', encoding="utf-8")
-    (source / ".env").write_text(
-        "EVENT_HOST=fixture.example.invalid\nCTF_URL=https://${EVENT_HOST}\nCTF_TOKEN=ctfd_private_fixture\n",
-        encoding="utf-8",
-    )
     origin = "https://fixture.example.invalid"
+    source_env = "CTF_TOKEN=ctfd_private_fixture\n"
+    if process_origin:
+        monkeypatch.setenv("CTF_URL", origin)
+    else:
+        source_env = "EVENT_HOST=fixture.example.invalid\nCTF_URL=https://${EVENT_HOST}\n" + source_env
+    (source / ".env").write_text(source_env, encoding="utf-8")
     metadata: Dict[str, Any] = {"id": 12, "name": "Fixture"}
     if known_origin:
         metadata[PORTABLE_EVENT_ORIGIN_KEY] = origin

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -136,6 +137,20 @@ def test_json_report_is_language_invariant() -> None:
     assert en_json["report_format"] == "json"
     assert en_json["stats"]["summary"]["total_challenges"] == 4
     assert len(en_json["dayi_reports"]) == 1
+
+
+def test_markdown_report_renders_workspace_and_dayi_markup_as_literal_text() -> None:
+    event = "[Example](https://example.invalid/event)"
+    target = "![Example](https://example.invalid/artwork.png) <em>sample</em>"
+    stats = replace(_sample_stats(), event_name=event)
+    dayi = replace(_sample_dayi(), target_name=target)
+
+    markdown = generate_local_report(stats, fmt="markdown", language="en", dayi_summaries=[dayi])
+
+    assert r"\[Example\](https://example.invalid/event)" in markdown
+    assert r"!\[Example\](https://example.invalid/artwork.png) \<em\>sample\</em\>" in markdown
+    assert event not in markdown
+    assert target not in markdown
 
 
 def test_csv_report_columns_and_formula_injection_guard() -> None:

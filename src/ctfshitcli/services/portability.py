@@ -29,6 +29,7 @@ from ctfshitcli import __version__
 from ctfshitcli.config_validators import (
     MAX_ENV_FILE_BYTES,
     MAX_WORKSPACE_CONFIG_BYTES,
+    validate_ctf_name_value,
     validate_ctf_url_value,
     validate_discord_include_flag_value,
 )
@@ -230,6 +231,7 @@ def _collect_export_env_settings(
 ) -> Tuple[Set[str], bool, Optional[str]]:
     values: Dict[str, Optional[str]] = {}
     text = ""
+    source_env_read = False
     if os.path.lexists(env_file):
         try:
             raw_bytes, exceeded = _read_bounded_regular_file(
@@ -239,6 +241,7 @@ def _collect_export_env_settings(
                 raise ValueError("Source .env exceeds the configuration file size limit.")
             text = raw_bytes.decode("utf-8")
             values = dotenv_values(stream=io.StringIO(text), interpolate=False)
+            source_env_read = True
         except (OSError, ValueError) as exc:
             if not workspace_opt_out:
                 raise ValueError(
@@ -253,7 +256,7 @@ def _collect_export_env_settings(
         and (len(value.strip()) >= 4 or any(part in key.lower() for part in _SECRET_KEY_TOKENS))
     }
     policy_keys = _EXPORT_CREDENTIAL_ENV_KEYS | {_DISCORD_FLAG_ENV_KEY}
-    if collect_legacy_origin and "CTF_URL" in values:
+    if collect_legacy_origin and source_env_read:
         policy_keys |= {"CTF_URL"}
     effective = {key: values.get(key, os.getenv(key)) for key in policy_keys}
     interpolated = {key for key in policy_keys if "${" in (values.get(key) or "")}
@@ -415,6 +418,7 @@ def _sanitize_config_payload(
 ) -> bytes:
     if not isinstance(raw, dict):
         raise ValueError(f"Invalid {WORKSPACE_CONFIG_FILENAME}: expected JSON object.")
+    validate_ctf_name_value(raw.get("ctf_name"))
     cleaned: Dict[str, Any] = {}
     for key in sorted(_ALLOWED_CONFIG_KEYS):
         if key not in raw or raw[key] is None:
@@ -1433,7 +1437,8 @@ def import_workspace_bundle(
             )
         if kind in ("config", "challenge_meta"):
             try:
-                installed_limit = MAX_WORKSPACE_CONFIG_BYTES if kind == "config" else MAX_META_JSON_BYTES
+                runtime_limit = MAX_WORKSPACE_CONFIG_BYTES if kind == "config" else MAX_META_JSON_BYTES
+                installed_limit = min(active_limits.max_file_bytes, runtime_limit)
                 if len(actual) > installed_limit:
                     raise ValueError(f"Metadata exceeds installed size limit of {installed_limit} bytes.")
                 metadata = json.loads(actual.decode("utf-8"))
@@ -1450,13 +1455,12 @@ def import_workspace_bundle(
                     sanitized = _sanitize_challenge_meta_payload(metadata)
                 if metadata != json.loads(sanitized):
                     raise ValueError("Metadata includes fields or values outside the portable format.")
-                if kind == "config" and metadata.get("discord_include_flag") is not False:
+                if kind == "config" and (restored_legacy_url or metadata.get("discord_include_flag") is not False):
                     # Older bundles may not carry an opt-out, particularly from an excluded Watch environment.
-                    member_bytes[arcname] = _sanitize_config_payload(
-                        metadata, keep_legacy_path=True, omit_discord_flag=True,
+                    metadata["discord_include_flag"] = False
+                    member_bytes[arcname] = (json.dumps(metadata, ensure_ascii=False, separators=(",", ":")) + "\n").encode(
+                        "utf-8"
                     )
-                elif restored_legacy_url:
-                    member_bytes[arcname] = sanitized
                 if len(member_bytes[arcname]) > installed_limit:
                     raise ValueError(f"Metadata exceeds installed size limit of {installed_limit} bytes.")
             except (ValueError, RecursionError) as exc:

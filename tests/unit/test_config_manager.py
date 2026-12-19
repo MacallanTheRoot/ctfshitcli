@@ -307,6 +307,36 @@ def test_config_validation_rejects_invalid_env_and_workspace_values(
 
 
 @pytest.mark.unit
+def test_tokenless_default_fallback_uses_one_workspace_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ctfshitcli import config_manager
+
+    origin = "https://same.example.invalid"
+    config_path = tmp_path / ".ctf_config.json"
+    config_path.write_text("{}", encoding="utf-8")
+    (tmp_path / ".env").write_text(
+        f"CTF_URL={origin}\nCTF_TOKEN=synthetic_fixture\n", encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    snapshots = [
+        {"ctf_url": origin, "discord_include_flag": False},
+        {"ctf_url": "https://changed.example.invalid", "discord_include_flag": False},
+    ]
+
+    def read_snapshot(path: Path) -> dict[str, str | bool]:
+        assert path == config_path
+        return snapshots.pop(0)
+
+    monkeypatch.setattr(config_manager, "_read_workspace_raw_dict", read_snapshot)
+    result = resolve_config()
+
+    assert len(snapshots) == 1
+    assert result.ctf_url == origin
+    assert result.discord_include_flag is False
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("workspace_credentials", [{}, {"ctf_token": "ctfd_tok"}], ids=["tokenless", "token"])
 def test_resolve_config_blocks_privacy_downgrade_and_invalid_ws_url_raises_ws_error(
     tmp_path: Path,
