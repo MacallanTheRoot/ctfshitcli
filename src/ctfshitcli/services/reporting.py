@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Dict, List, Optional, Sequence
 
 from ctfshitcli import __version__
@@ -36,7 +37,8 @@ CSV_REPORT_COLUMNS = (
 )
 
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
-_MARKDOWN_LITERAL = str.maketrans({character: f"\\{character}" for character in "\\[]<>|"})
+_MARKDOWN_LITERAL = str.maketrans({character: f"\\{character}" for character in "\\`*_~[]<>&"})
+_MARKDOWN_BLOCK_PREFIX = re.compile(r"^(?:[-+#]|[0-9]{1,9}[.)](?= |$))")
 
 
 def csv_safe_cell(value: Any) -> str:
@@ -49,15 +51,28 @@ def csv_safe_cell(value: Any) -> str:
     return text
 
 
-def _safe_text(value: Optional[str], fallback: str = "-") -> str:
+def _safe_text(value: Optional[str], fallback: str = "-", *, preserve_whitespace: bool = False) -> str:
     if not value:
         return fallback
-    cleaned = utf8_safe_display(strip_control_chars(redact_text(value))).strip()
+    redacted = redact_text(value)
+    if preserve_whitespace:
+        redacted = redacted.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = utf8_safe_display(strip_control_chars(redacted, preserve_whitespace=preserve_whitespace)).strip()
     return cleaned or fallback
 
 
-def _md_escape(value: str) -> str:
-    return value.translate(_MARKDOWN_LITERAL).replace("\n", " ").replace("\r", " ")
+def _md_escape(value: str, *, table_cell: bool = False) -> str:
+    text = value.replace("\r\n", "\n").replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    escaped = text.translate(_MARKDOWN_LITERAL)
+    if table_cell:
+        # The table is split before inline parsing. An entity keeps the pipe inside the cell.
+        return escaped.replace("|", "&#124;")
+    # Some metadata starts a list item's content, where block syntax is still recognized.
+    return _MARKDOWN_BLOCK_PREFIX.sub(lambda match: match[0][:-1] + "\\" + match[0][-1], escaped)
+
+
+def _md_metadata(value: Optional[str], fallback: str = "-", *, table_cell: bool = False) -> str:
+    return _md_escape(_safe_text(value, fallback, preserve_whitespace=True), table_cell=table_cell)
 
 
 def _render_json_report(
@@ -116,7 +131,7 @@ def _render_markdown_report(
     stats: WorkspaceStatsReport,
     dayi_summaries: Sequence[DayiReportSummary],
 ) -> str:
-    event_name = _safe_text(stats.event_name, t("report.val.unavailable"))
+    event_name = _md_metadata(stats.event_name, t("report.val.unavailable"))
     origin = sanitize_url(stats.event_origin) if stats.event_origin else t("report.val.unavailable")
     comp_str = (
         f"{stats.completed_challenges}/{stats.total_challenges} ({stats.completion_pct:.2f}%)"
@@ -138,7 +153,7 @@ def _render_markdown_report(
         f"# {t('report.title')}",
         "",
         f"## {t('report.sec.overview')}",
-        f"- **{t('report.lbl.event')}**: {_md_escape(event_name)}",
+        f"- **{t('report.lbl.event')}**: {event_name}",
         f"- **{t('report.lbl.origin')}**: {_md_escape(origin)}",
         f"- **{t('report.lbl.generated_at')}**: {_md_escape(stats.generated_at)}",
         "",
@@ -171,9 +186,8 @@ def _render_markdown_report(
                 else "-"
             )
             loc = f"{row.local_dirs_solved}/{row.local_dirs_total}"
-            lines.append(
-                f"| {_md_escape(_safe_text(row.category))} | {done} | {rem} | {pct} | {pts} | {loc} |"
-            )
+            category = _md_metadata(row.category, table_cell=True)
+            lines.append(f"| {category} | {done} | {rem} | {pct} | {pts} | {loc} |")
     else:
         lines.append(f"- {t('report.val.unavailable')}")
 
@@ -181,13 +195,13 @@ def _render_markdown_report(
         [
             "",
             f"## {t('report.sec.workspace')}",
-            f"- **{t('report.lbl.workspace_root')}**: {_md_escape(_safe_text(str(stats.workspace_root) if stats.workspace_root else None, t('report.val.unavailable')))}",
+            f"- **{t('report.lbl.workspace_root')}**: {_md_metadata(str(stats.workspace_root) if stats.workspace_root else None, t('report.val.unavailable'))}",
             f"- **{t('report.lbl.coverage')}**: {cov_str}",
             "",
             f"## {t('report.sec.freshness')}",
             f"- **{t('report.lbl.data_source')}**: {_md_escape(stats.data_source)}",
             f"- **{t('report.lbl.cache_status')}**: {_md_escape(stats.cache_status)}",
-            f"- **{t('report.lbl.last_sync')}**: {_md_escape(_safe_text(stats.cache_last_sync_at, t('report.val.unavailable')))}",
+            f"- **{t('report.lbl.last_sync')}**: {_md_metadata(stats.cache_last_sync_at, t('report.val.unavailable'))}",
             "",
             f"## {t('report.sec.activity')}",
         ]
@@ -196,8 +210,8 @@ def _render_markdown_report(
         lines.extend(
             [
                 f"- **{t('report.lbl.attempts')}**: {stats.activity.accepted_attempts}/{stats.activity.total_attempts}",
-                f"- **{t('report.lbl.earliest')}**: {_md_escape(_safe_text(stats.activity.earliest_activity_at))}",
-                f"- **{t('report.lbl.latest')}**: {_md_escape(_safe_text(stats.activity.last_activity_at))}",
+                f"- **{t('report.lbl.earliest')}**: {_md_metadata(stats.activity.earliest_activity_at)}",
+                f"- **{t('report.lbl.latest')}**: {_md_metadata(stats.activity.last_activity_at)}",
             ]
         )
     else:
@@ -206,14 +220,14 @@ def _render_markdown_report(
     lines.extend(["", f"## {t('report.sec.limitations')}"])
     if stats.limitations:
         for lim in stats.limitations:
-            lines.append(f"- {_md_escape(_safe_text(localize_limitation(lim)))}")
+            lines.append(f"- {_md_metadata(localize_limitation(lim))}")
     else:
         lines.append(f"- {t('report.val.none')}")
 
     if stats.warnings:
         lines.extend(["", f"## {t('report.sec.warnings')}"])
         for warn in stats.warnings:
-            lines.append(f"- {_md_escape(_safe_text(warn))}")
+            lines.append(f"- {_md_metadata(warn)}")
 
     lines.extend(
         [
@@ -225,7 +239,7 @@ def _render_markdown_report(
     )
     for item in dayi_summaries:
         lines.append(
-            f"  - {_md_escape(_safe_text(item.target_name))} ({_md_escape(_safe_text(item.scan_status, 'unknown'))}, "
+            f"  - {_md_metadata(item.target_name)} ({_md_metadata(item.scan_status, 'unknown')}, "
             f"flags={item.flags_found_count}, artifacts={item.artifacts_count})"
         )
 

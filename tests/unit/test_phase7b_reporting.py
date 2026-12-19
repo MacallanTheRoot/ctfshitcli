@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from html import escape
 from pathlib import Path
 
 import pytest
+from markdown_it import MarkdownIt
 
 from ctfshitcli.i18n import validate_catalogue_completeness
 from ctfshitcli.models import ActivitySummary, CategoryStatsRow, WorkspaceStatsReport
@@ -121,7 +123,7 @@ def test_markdown_report_en_and_tr_sections_and_escaping() -> None:
     assert "## Report Provenance" in md_en
     assert "puzzle.png" in md_en
     assert "user:pass@" not in md_en
-    assert "=SUM(1,1)\\|Web" in md_en
+    assert "<td>=SUM(1,1)|Web</td>" in MarkdownIt("commonmark").enable("table").render(md_en)
 
     md_tr = generate_local_report(stats, fmt="markdown", language="tr")
     assert "# CtfShitCli Yerel Çalışma Alanı Raporu" in md_tr
@@ -139,18 +141,44 @@ def test_json_report_is_language_invariant() -> None:
     assert len(en_json["dayi_reports"]) == 1
 
 
-def test_markdown_report_renders_workspace_and_dayi_markup_as_literal_text() -> None:
-    event = "[Example](https://example.invalid/event)"
-    target = "![Example](https://example.invalid/artwork.png) <em>sample</em>"
-    stats = replace(_sample_stats(), event_name=event)
-    dayi = replace(_sample_dayi(), target_name=target)
+@pytest.mark.parametrize(
+    ("value", "visible"),
+    [
+        ("**Finals** and _eleme_ ~~Tur~~", "**Finals** and _eleme_ ~~Tur~~"),
+        ("`[Web]` then ``[A|B]``", "`[Web]` then ``[A|B]``"),
+        ("[Example](https://example.invalid/event)", "[Example](https://example.invalid/event)"),
+        (
+            "![Example](https://example.invalid/artwork.png) <em>sample</em>",
+            "![Example](https://example.invalid/artwork.png) <em>sample</em>",
+        ),
+        (r"Çözüm \| **İz** &copy; &#42; & <A>", r"Çözüm \| **İz** &copy; &#42; & <A>"),
+        ("İlk\r\n[İkinci]\r_Üçüncü_\nDördüncü\tTürkçe", "İlk [İkinci] _Üçüncü_ Dördüncü Türkçe"),
+        ("1. Sıra", "1. Sıra"),
+        ("# Başlık", "# Başlık"),
+    ],
+)
+def test_markdown_report_renders_workspace_and_dayi_markup_as_literal_text(value: str, visible: str) -> None:
+    stats = _sample_stats()
+    stats = replace(
+        stats,
+        event_name=value,
+        categories=(replace(stats.categories[0], category=value),),
+        warnings=(value,),
+    )
+    dayi = replace(_sample_dayi(), target_name=value)
+    renderer = MarkdownIt("commonmark").enable(["table", "strikethrough"])
 
-    markdown = generate_local_report(stats, fmt="markdown", language="en", dayi_summaries=[dayi])
+    for lang, event_label in (("en", "Event"), ("tr", "Etkinlik")):
+        markdown = generate_local_report(stats, fmt="markdown", language=lang, dayi_summaries=[dayi])
+        rendered = renderer.render(markdown)
+        text = escape(visible, quote=False)
 
-    assert r"\[Example\](https://example.invalid/event)" in markdown
-    assert r"!\[Example\](https://example.invalid/artwork.png) \<em\>sample\</em\>" in markdown
-    assert event not in markdown
-    assert target not in markdown
+        assert f"<li><strong>{event_label}</strong>: {text}</li>" in rendered
+        assert f"<td>{text}</td>" in rendered
+        assert rendered.count("<td") == 6
+        assert f"<li>{text}</li>" in rendered
+        assert f"<li>{text} (completed, flags=1, artifacts=2)</li>" in rendered
+        assert all(tag not in rendered for tag in ("<em>", "<s>", "<code>", "<img", "<a ", "<ol>"))
 
 
 def test_csv_report_columns_and_formula_injection_guard() -> None:
