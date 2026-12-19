@@ -1905,20 +1905,81 @@ def test_export_redacts_resolved_dotenv_credentials_in_retained_content(
 def test_export_bounds_total_redaction_work_without_publishing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from ctfshitcli.services import portability
 
+    for key in ("CTF_TOKEN", "DISCORD_WEBHOOK_URL", "LLM_API_KEY", "DISCORD_INCLUDE_FLAG"):
+        monkeypatch.delenv(key, raising=False)
     source = tmp_path / "source"
     challenge = source / "Web"
     challenge.mkdir(parents=True)
     (source / ".env").write_text("CTF_TOKEN=fixture-credential-one\nOTHER_TOKEN=fixture-credential-two\n", encoding="utf-8")
     (challenge / "README.md").write_text("note " * 12, encoding="utf-8")
-    (challenge / "notes.md").write_text("memo " * 12, encoding="utf-8")
     output = tmp_path / "bundle.tar.gz"
     output.write_bytes(b"Existing report fixture")
-    monkeypatch.setattr(portability, "_MAX_EXPORT_REDACTION_WORK", 250)
+    monkeypatch.setattr(portability, "_MAX_EXPORT_REDACTION_WORK", 350)
+    control = export_workspace_bundle(source, output, overwrite=True, dry_run=True)
+    assert not control.errors and len(control.files_included) == 1
+    (challenge / "notes.md").write_text("memo " * 12, encoding="utf-8")
 
     for dry_run in (True, False):
         result = export_workspace_bundle(source, output, overwrite=True, dry_run=dry_run)
         assert any("redaction work limit" in error for error in result.errors)
         assert output.read_bytes() == b"Existing report fixture"
+
+
+def test_export_rejects_standalone_opt_out_without_a_config(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / ".env").write_text("DISCORD_INCLUDE_FLAG=off\n", encoding="utf-8")
+    output = tmp_path / "bundle.tar.gz"
+
+    for dry_run in (True, False):
+        result = export_workspace_bundle(source, output, dry_run=dry_run)
+        assert any("discord_include_flag=false" in error for error in result.errors)
+        assert not output.exists()
+
+
+def test_export_masks_normalized_saved_answers_and_multiline_headers(tmp_path: Path) -> None:
+    source = tmp_path / "workspace"
+    challenge = source / "Web"
+    challenge.mkdir(parents=True)
+    answer = "fixture\b-answer"
+    (challenge / CHALLENGE_META_FILENAME).write_text(json.dumps({"flag": answer}), encoding="utf-8")
+    (challenge / "README.md").write_text(
+        "Saved fixture-answer\nAuthorization:\nBearer opaque-fixture-value\nNext line\n", encoding="utf-8",
+    )
+    output = tmp_path / "bundle.tar.gz"
+
+    assert not export_workspace_bundle(source, output).errors
+    with tarfile.open(output) as archive:
+        note = archive.extractfile("workspace/Web/README.md")
+        assert note is not None
+        exported = note.read().decode("utf-8")
+    assert exported == "Saved [REDACTED]\nAuthorization:\nBearer [REDACTED]\nNext line\n"
+
+
+@requires_live_import
+def test_legacy_export_preserves_env_origin_for_explicit_local_targeting(tmp_path: Path) -> None:
+    from ctfshitcli.services.submissions import resolve_submission_target
+
+    source = tmp_path / "workspace"
+    challenge = source / "Web"
+    challenge.mkdir(parents=True)
+    (source / WORKSPACE_CONFIG_FILENAME).write_text('{"ctf_name":"Legacy fixture"}', encoding="utf-8")
+    (source / ".env").write_text(
+        "EVENT_HOST=fixture.example.invalid\nCTF_URL=https://${EVENT_HOST}\nCTF_TOKEN=ctfd_private_fixture\n",
+        encoding="utf-8",
+    )
+    (challenge / CHALLENGE_META_FILENAME).write_text('{"id":12,"name":"Fixture"}', encoding="utf-8")
+    output = tmp_path / "bundle.tar.gz"
+    destination = tmp_path / "restored"
+
+    assert not export_workspace_bundle(source, output).errors
+    assert not import_workspace_bundle(output, destination).errors
+    origin = "https://fixture.example.invalid"
+    assert json.loads((destination / WORKSPACE_CONFIG_FILENAME).read_bytes())["ctf_url"] == origin
+    assert not (destination / ".env").exists()
+    with pytest.raises(ValueError, match="require explicit selection"):
+        resolve_submission_target(None, cwd=destination / "Web", event_url=origin)
+    assert resolve_submission_target(12, cwd=destination / "Web", event_url=origin).local_dir_matches
 
 
 @requires_live_import

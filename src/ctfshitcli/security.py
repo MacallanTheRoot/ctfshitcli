@@ -82,12 +82,13 @@ _DISCORD_WEBHOOK_URL_RE = re.compile(
     r"https?://(?:(?:canary|ptb)\.)?discord(?:app)?\.com/api(?:/v\d+)?/webhooks/\d+/[^\s'\"<>()\[\]{}]+"
 )
 # Authorization values end at a line break or a structured log-field delimiter.
+# Match quoted contents only after the full scheme separator to avoid rescanning whitespace.
 _QUOTED_AUTH_HEADER_RE = re.compile(
-    r"""(?i)(['"]?authorization['"]?[^\S\r\n]*[:=][^\S\r\n]*)(?P<quote>['"])("""
-    r"""(?:token|bearer|basic)\b\s+)(?:\\[^\r\n]|(?!(?P=quote))[^\\\r\n])*(?P=quote)"""
+    r"""(?i)(['"]?authorization['"]?\s*[:=]\s*)(?P<quote>['"])("""
+    r"""(?:token|bearer|basic)\b\s+(?=\S))(?:\\[^\r\n]|(?!(?P=quote))[^\\\r\n])*(?P=quote)"""
 )
 _AUTH_HEADER_RE = re.compile(
-    r"(?i)(['\"]?authorization['\"]?[^\S\r\n]*[:=][^\S\r\n]*['\"]?(?:token|bearer|basic)\b\s+)"
+    r"(?i)(['\"]?authorization['\"]?\s*[:=]\s*['\"]?(?:token|bearer|basic)\b\s+)"
     rf"(?:{re.escape(REDACTED_PLACEHOLDER)}[^\r\n'\",;}}\]]*|[^\r\n'\",;}}\]]+)"
 )
 _AUTH_SCHEME_TOKEN_RE = re.compile(

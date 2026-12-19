@@ -224,8 +224,8 @@ def _resolve_export_env_values(text: str, keys: Set[str]) -> Dict[str, Optional[
 
 def _collect_export_env_settings(
     env_file: Path, *, dir_fd: Optional[int] = None, workspace_opt_out: bool = False,
-    warnings: List[str],
-) -> Tuple[Set[str], bool]:
+    collect_legacy_origin: bool = False, warnings: List[str],
+) -> Tuple[Set[str], bool, Optional[str]]:
     values: Dict[str, Optional[str]] = {}
     text = ""
     if os.path.lexists(env_file):
@@ -251,6 +251,8 @@ def _collect_export_env_settings(
         and (len(value.strip()) >= 4 or any(part in key.lower() for part in _SECRET_KEY_TOKENS))
     }
     policy_keys = _EXPORT_CREDENTIAL_ENV_KEYS | {_DISCORD_FLAG_ENV_KEY}
+    if collect_legacy_origin and "CTF_URL" in values:
+        policy_keys |= {"CTF_URL"}
     effective = {key: values.get(key, os.getenv(key)) for key in policy_keys}
     interpolated = {key for key in policy_keys if "${" in (values.get(key) or "")}
     if interpolated:
@@ -264,7 +266,14 @@ def _collect_export_env_settings(
         omit_discord_flag = flag_setting is not None and not validate_discord_include_flag_value(flag_setting)
     except ValueError:
         omit_discord_flag = False
-    return secrets, omit_discord_flag
+    origin = None
+    legacy_url = effective.get("CTF_URL")
+    if legacy_url:
+        try:
+            origin = _portable_ctf_url(legacy_url)
+        except ValueError:
+            warnings.append("Source .env CTF_URL could not establish a portable event origin.")
+    return secrets, omit_discord_flag, origin
 
 
 class _RedactionWorkLimitError(ValueError):
@@ -285,6 +294,19 @@ class _ExportRedactionBudget:
             raise _RedactionWorkLimitError("Export exceeds the workspace redaction work limit.")
 
 
+def _normalize_export_secrets(
+    values: Set[str], budget: _ExportRedactionBudget, *, preserve_whitespace: bool = False,
+) -> Set[str]:
+    budget.consume(sum(map(len, values)))
+    normalized = values | {strip_control_chars(value) for value in values}
+    if preserve_whitespace:
+        budget.consume(sum(map(len, values)))
+        normalized.update(strip_control_chars(value, preserve_whitespace=True) for value in values)
+    normalized.discard("")
+    budget.check_secrets(normalized)
+    return normalized
+
+
 def _redact_portable_text(
     text: str, *, extra_secrets: Collection[str], preserve_whitespace: bool = False,
     budget: Optional[_ExportRedactionBudget] = None,
@@ -298,12 +320,8 @@ def _redact_portable_text(
     cleaned = strip_control_chars(raw, preserve_whitespace=preserve_whitespace)
     if cleaned == raw:
         return raw
-    normalized = {strip_control_chars(value, preserve_whitespace=preserve_whitespace) for value in extra_secrets}
-    if budget is not None:
-        budget.check_secrets(normalized | set(extra_secrets))
-        budget.consume(len(cleaned) + len(normalized))
-    long_secrets.update(value for value in normalized if len(value) >= 4)
-    short.update(value for value in normalized if 0 < len(value) < 4)
+    if consume_work is not None:
+        consume_work(len(cleaned))
     return _mask_short_answers(redact_text(cleaned, extra_secrets=long_secrets, consume_work=consume_work), short)
 
 
@@ -592,8 +610,9 @@ def export_workspace_bundle(
 
     try:
         with _export_source_parent(source_root, source_root, source_directories) as source_fd:
-            extra_secrets, omit_discord_flag = _collect_export_env_settings(
-                source_root / ".env", dir_fd=source_fd, workspace_opt_out=workspace_opt_out, warnings=warnings,
+            extra_secrets, omit_discord_flag, legacy_origin = _collect_export_env_settings(
+                source_root / ".env", dir_fd=source_fd, workspace_opt_out=workspace_opt_out,
+                collect_legacy_origin=raw_cfg is not None and "ctf_url" not in raw_cfg, warnings=warnings,
             )
     except (OSError, ValueError) as exc:
         return _failed(f"Cannot verify export source: {exc}")
@@ -601,6 +620,8 @@ def export_workspace_bundle(
         budget.check_secrets(extra_secrets)
     except _RedactionWorkLimitError as exc:
         return _failed(str(exc))
+    if omit_discord_flag and raw_cfg is None:
+        return _failed("Add discord_include_flag=false to the source workspace configuration before exporting the opt-out.")
     pending_docs: List[Tuple[Path, str]] = []
 
     def _add_entry(rel_posix: str, data: bytes, kind: str) -> Optional[str]:
@@ -639,9 +660,10 @@ def export_workspace_bundle(
     if raw_cfg is not None:
         try:
             _collect_secret_strings_from_obj(raw_cfg, extra_secrets)
-            budget.check_secrets(extra_secrets)
+            config_secrets = _normalize_export_secrets(extra_secrets, budget)
+            cfg_payload = {**raw_cfg, "ctf_url": legacy_origin} if legacy_origin is not None else raw_cfg
             cfg_bytes = _sanitize_config_payload(
-                raw_cfg, extra_secrets=extra_secrets, omit_discord_flag=omit_discord_flag, budget=budget,
+                cfg_payload, extra_secrets=config_secrets, omit_discord_flag=omit_discord_flag, budget=budget,
             )
         except (ValueError, RecursionError) as exc:
             return _failed(f"Failed to read {WORKSPACE_CONFIG_FILENAME}: {exc}")
@@ -697,7 +719,8 @@ def export_workspace_bundle(
                     _collect_secret_strings_from_obj(raw_meta, local_secrets)
                     extra_secrets.update(local_secrets)
                     budget.check_secrets(extra_secrets)
-                    meta_bytes = _sanitize_challenge_meta_payload(raw_meta, extra_secrets=local_secrets, budget=budget)
+                    meta_secrets = _normalize_export_secrets(local_secrets, budget)
+                    meta_bytes = _sanitize_challenge_meta_payload(raw_meta, extra_secrets=meta_secrets, budget=budget)
                 except _RedactionWorkLimitError as exc:
                     return _failed(str(exc))
                 except (OSError, ValueError, RecursionError) as exc:
@@ -724,9 +747,8 @@ def export_workspace_bundle(
         # Apply secrets from all discovered metadata to the already bounded JSON entries.
         pending_metadata, staged_items = staged_items, []
         total_bytes = 0
-        metadata_secrets = extra_secrets | {strip_control_chars(value) for value in extra_secrets}
         try:
-            budget.check_secrets(metadata_secrets)
+            metadata_secrets = _normalize_export_secrets(extra_secrets, budget)
         except _RedactionWorkLimitError as exc:
             return _failed(str(exc))
         for entry, content in pending_metadata:
@@ -748,6 +770,11 @@ def export_workspace_bundle(
                 )
         pending_metadata.clear()
 
+    try:
+        doc_secrets = _normalize_export_secrets(extra_secrets, budget, preserve_whitespace=True) if pending_docs else set()
+    except _RedactionWorkLimitError as exc:
+        return _failed(str(exc))
+
     for fpath, rel_posix in pending_docs:
         try:
             with _export_source_parent(fpath.parent, source_root, source_directories) as source_fd:
@@ -765,7 +792,7 @@ def export_workspace_bundle(
             continue
         try:
             safe_bytes = _redact_portable_text(
-                text, extra_secrets=extra_secrets, preserve_whitespace=True, budget=budget,
+                text, extra_secrets=doc_secrets, preserve_whitespace=True, budget=budget,
             ).encode("utf-8")
         except _RedactionWorkLimitError as exc:
             return _failed(str(exc))
