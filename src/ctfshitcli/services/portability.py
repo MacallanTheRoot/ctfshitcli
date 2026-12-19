@@ -21,6 +21,8 @@ from typing import Any, BinaryIO, Callable, Collection, Dict, Iterator, List, Op
 from urllib.parse import urlsplit, urlunsplit
 
 from dotenv import dotenv_values
+from dotenv.parser import parse_stream
+from dotenv.variables import parse_variables
 
 from ctfshitcli import __version__
 from ctfshitcli.config_validators import (
@@ -63,6 +65,7 @@ __all__ = [
 
 PORTABILITY_FORMAT_VERSION = "1.0"
 _MAX_EVENT_DESTINATION_ENTRIES = 50_000
+_DISCORD_FLAG_ENV_KEY = "DISCORD_INCLUDE_FLAG"
 _IMPORT_SUPPORTS_DIR_FD = (
     supports_dir_fd()
     and os.link in os.supports_dir_fd
@@ -189,6 +192,33 @@ def _collect_secret_strings_from_obj(obj: Any, out: Set[str]) -> None:
             _collect_secret_strings_from_obj(item, out)
 
 
+def _resolve_export_discord_flag_setting(text: str) -> Optional[str]:
+    """Resolve the last privacy assignment with dotenv precedence and a finite expansion budget."""
+    bindings: List[Tuple[str, Optional[str]]] = []
+    last_flag = 0
+    for binding in parse_stream(io.StringIO(text)):
+        if binding.key is not None:
+            bindings.append((binding.key, binding.value))
+            if binding.key == _DISCORD_FLAG_ENV_KEY:
+                last_flag = len(bindings)
+
+    settings: Dict[str, Optional[str]] = dict(os.environ)
+    remaining = MAX_ENV_FILE_BYTES
+    for key, raw in bindings[:last_flag]:
+        if raw is None:
+            settings[key] = None
+            continue
+        parts: List[str] = []
+        for atom in parse_variables(raw):
+            part = atom.resolve(settings)
+            remaining -= len(part)
+            if remaining < 0:
+                raise ValueError(f"Expanded .env values exceed the limit of {MAX_ENV_FILE_BYTES} characters.")
+            parts.append(part)
+        settings[key] = "".join(parts)
+    return settings.get(_DISCORD_FLAG_ENV_KEY)
+
+
 def _collect_export_env_settings(
     env_file: Path, *, dir_fd: Optional[int] = None
 ) -> Tuple[Set[str], bool]:
@@ -210,9 +240,9 @@ def _collect_export_env_settings(
         if value and value.strip()
         and (len(value.strip()) >= 4 or any(part in key.lower() for part in _SECRET_KEY_TOKENS))
     }
-    flag_setting = values.get("DISCORD_INCLUDE_FLAG", os.getenv("DISCORD_INCLUDE_FLAG"))
-    if flag_setting and "${" in flag_setting and "DISCORD_INCLUDE_FLAG" in values:
-        flag_setting = dotenv_values(stream=io.StringIO(text)).get("DISCORD_INCLUDE_FLAG")
+    flag_setting = values.get(_DISCORD_FLAG_ENV_KEY, os.getenv(_DISCORD_FLAG_ENV_KEY))
+    if flag_setting and "${" in flag_setting and _DISCORD_FLAG_ENV_KEY in values:
+        flag_setting = _resolve_export_discord_flag_setting(text)
     try:
         omit_discord_flag = flag_setting is not None and not validate_discord_include_flag_value(flag_setting)
     except ValueError:

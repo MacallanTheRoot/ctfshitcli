@@ -1826,6 +1826,28 @@ def test_portability_preserves_discord_opt_out_from_environment_without_secrets(
     assert source_env.read_text(encoding="utf-8") == source_env_text
 
 
+def test_export_checks_discord_privacy_expansion_before_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ctfshitcli.services import portability
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / WORKSPACE_CONFIG_FILENAME).write_text('{"ctf_name":"Fixture"}', encoding="utf-8")
+    env_path = source / ".env"
+    env_text = 'PREFERENCE="' + " " * 85 + 'off"\nDISCORD_INCLUDE_FLAG=${PREFERENCE}\n'
+    env_path.write_text(env_text, encoding="utf-8")
+    monkeypatch.setattr(portability, "MAX_ENV_FILE_BYTES", 150)
+    assert env_path.stat().st_size < portability.MAX_ENV_FILE_BYTES
+    output = tmp_path / "bundle.tar.gz"
+
+    for dry_run in (True, False):
+        result = export_workspace_bundle(source, output, dry_run=dry_run)
+        assert any("Expanded .env values exceed the limit" in error for error in result.errors)
+        assert not output.exists()
+        assert env_path.read_text(encoding="utf-8") == env_text
+
+
 @requires_live_import
 @pytest.mark.parametrize(("source_url", "already_unbound"), [
     (None, False), ("https://fixture.example.invalid", True), ("https://fixture.example.invalid", False),
