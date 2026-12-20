@@ -60,12 +60,15 @@ def test_phase4_entrypoints_commands_and_banner_compatibility(
         "hint",
         "submissions",
         "export",
+        "import",
         "watch",
         "sync",
         "script",
         "ai",
         "doctor",
         "status",
+        "stats",
+        "report",
         "profile",
         "completion",
     ]
@@ -78,7 +81,8 @@ def test_phase4_entrypoints_commands_and_banner_compatibility(
     }
     assert nested == {
         "hint": ["list", "unlock"],
-        "export": ["writeups"],
+        "export": ["writeups", "workspace"],
+        "import": ["workspace"],
         "script": ["list", "generate"],
         "ai": ["analyze"],
         "profile": ["list", "show", "add", "use", "remove"],

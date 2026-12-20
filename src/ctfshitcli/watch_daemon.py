@@ -29,6 +29,7 @@ from watchdog.observers import Observer
 
 from ctfshitcli.api_client import CTFdAPIClient
 from ctfshitcli.config_manager import ConfigManager
+from ctfshitcli.config_validators import validate_discord_include_flag_value
 from ctfshitcli.discord_notifier import send_flag_notification
 from ctfshitcli.security import (
     ensure_contained_path,
@@ -51,6 +52,7 @@ from ctfshitcli.workspace_manager import (
     MAX_CONFIG_JSON_BYTES,
     MAX_META_JSON_BYTES,
     WORKSPACE_CONFIG_FILENAME,
+    portable_event_binding,
     update_challenge_meta,
 )
 
@@ -183,13 +185,20 @@ def validate_watch_workspace_config(
     Compute event identity and verify workspace `.ctf_config.json` does not
     conflict with the active `ConfigManager` event origin (preserving `--env`).
     """
+    event_identity, _ = _read_watch_workspace_config(config, workspace_root)
+    return event_identity
+
+
+def _read_watch_workspace_config(
+    config: ConfigManager, workspace_root: Optional[Path]
+) -> Tuple[str, Dict[str, Any]]:
     active_identity = compute_event_identity(config.ctf_url)
     if workspace_root is None:
-        return active_identity
+        return active_identity, {}
 
     cfg_path = Path(workspace_root) / WORKSPACE_CONFIG_FILENAME
     if not os.path.lexists(cfg_path):
-        return active_identity
+        return active_identity, {}
 
     try:
         raw = read_safe_json_file(cfg_path, max_bytes=MAX_CONFIG_JSON_BYTES)
@@ -210,7 +219,7 @@ def validate_watch_workspace_config(
                 f"workspace {WORKSPACE_CONFIG_FILENAME} ({ws_identity}). "
                 "Run inside the matching workspace or align --env."
             )
-    return active_identity
+    return active_identity, raw
 
 
 def _flag_digest(flag: str) -> str:
@@ -618,6 +627,13 @@ def _read_flag_ingestion_snapshot(
             meta_missing=True,
         )
 
+    if portable_event_binding(meta)[0]:
+        return _IngestedFlagSnapshot(
+            flag_path=flag_path, observed_at=observed_at, flags=tuple(flags),
+            truncated=truncated, file_signature=file_sig,
+            meta_error="Restored challenge IDs require explicit selection. Skipping automatic submission.",
+        )
+
     challenge_id = _parse_valid_challenge_id(meta)
     return _IngestedFlagSnapshot(
         flag_path=flag_path,
@@ -651,6 +667,7 @@ class FlagFileHandler(FileSystemEventHandler):
         watch_root: Optional[Path] = None,
         limits: Optional[WatcherLimits] = None,
         event_identity: Optional[str] = None,
+        workspace_discord_opt_out: bool = False,
         clock: Callable[[], float] = time.monotonic,
     ):
         super().__init__()
@@ -660,6 +677,7 @@ class FlagFileHandler(FileSystemEventHandler):
         self.limits = limits or WatcherLimits()
         self.watch_root = Path(watch_root).resolve() if watch_root is not None else None
         self.event_identity = event_identity or compute_event_identity(config.ctf_url)
+        self.workspace_discord_opt_out = workspace_discord_opt_out
         self._clock = clock
 
         self.display_pattern, self._extract_flags = compile_flag_extractor(
@@ -1126,6 +1144,10 @@ class FlagFileHandler(FileSystemEventHandler):
             )
             return None
 
+        if portable_event_binding(meta)[0]:
+            console.print("[yellow]Restored challenge IDs require explicit selection. Skipping automatic submission.[/yellow]")
+            return None
+
         challenge_id = _parse_valid_challenge_id(meta)
         if challenge_id is None:
             console.print(
@@ -1312,7 +1334,8 @@ class FlagFileHandler(FileSystemEventHandler):
                 watch_root=self.watch_root,
                 timeout=self.limits.shutdown_timeout_seconds,
             )
-            pre_id = _parse_valid_challenge_id(pre_meta)
+            event_binding = portable_event_binding(pre_meta)
+            pre_id = None if event_binding[0] else _parse_valid_challenge_id(pre_meta)
         except asyncio.CancelledError:
             with self._state_lock:
                 entry = self._dedup.get(dedup_key)
@@ -1321,6 +1344,7 @@ class FlagFileHandler(FileSystemEventHandler):
             raise
         except (json.JSONDecodeError, OSError, ValueError, TimeoutError):
             pre_id = None
+            event_binding = (False, None)
         if pre_id != challenge_id:
             with self._state_lock:
                 entry = self._dedup.get(dedup_key)
@@ -1401,6 +1425,7 @@ class FlagFileHandler(FileSystemEventHandler):
                         update_challenge_meta,
                         challenge_dir,
                         expected_challenge_id=challenge_id,
+                        expected_event_binding=event_binding,
                         lock_timeout=persist_timeout,
                         timeout=persist_timeout,
                         solved=True,
@@ -1422,6 +1447,7 @@ class FlagFileHandler(FileSystemEventHandler):
                         update_challenge_meta,
                         challenge_dir,
                         expected_challenge_id=challenge_id,
+                        expected_event_binding=event_binding,
                         lock_timeout=persist_timeout,
                         timeout=persist_timeout,
                         solved=True,
@@ -1456,6 +1482,7 @@ class FlagFileHandler(FileSystemEventHandler):
                     message=normalized.message or normalized.error or "",
                     source="watch",
                     expected_challenge_id=challenge_id,
+                    expected_event_binding=event_binding,
                     lock_timeout=persist_timeout,
                     timeout=persist_timeout,
                 )
@@ -1540,7 +1567,7 @@ class FlagFileHandler(FileSystemEventHandler):
                         points=points,
                         flag=flag,
                         source="watch",
-                        include_flag=self.config.discord_include_flag,
+                        include_flag=self.config.discord_include_flag and not self.workspace_discord_opt_out,
                     )
                 except asyncio.CancelledError:
                     raise
@@ -1730,7 +1757,9 @@ async def start_watch_daemon(
         console.print(f"[red]Error:[/red] '{_safe_markup_text(resolved_target)}' is not a valid directory.")
         return
 
-    event_identity = validate_watch_workspace_config(config, workspace_root)
+    event_identity, workspace_config = _read_watch_workspace_config(config, workspace_root)
+    include_flag = workspace_config.get("discord_include_flag")
+    workspace_discord_opt_out = include_flag is not None and not validate_discord_include_flag_value(include_flag)
     effective_limits = limits or WatcherLimits()
 
     loop = asyncio.get_running_loop()
@@ -1742,6 +1771,7 @@ async def start_watch_daemon(
         watch_root=resolved_target,
         limits=effective_limits,
         event_identity=event_identity,
+        workspace_discord_opt_out=workspace_discord_opt_out,
     )
 
     observer = Observer()

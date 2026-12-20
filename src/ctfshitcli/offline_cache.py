@@ -7,11 +7,13 @@ tracking, freshness/team-state semantics, and finite resource limits.
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
 import sqlite3
 import stat
+import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -208,6 +210,10 @@ def _is_corrupt_error(exc: BaseException) -> bool:
     )
 
 
+_CacheFileIdentity = Tuple[int, int, int, int, int]
+_CacheSnapshotState = Tuple[_CacheFileIdentity, Optional[_CacheFileIdentity]]
+
+
 def _sidecar_paths(db_path: Path) -> Tuple[Path, ...]:
     base = str(db_path)
     return (
@@ -348,6 +354,8 @@ class OfflineCache:
         self.limits = limits or CacheLimits()
         self.expected_origin = expected_origin
         self._conn: Optional[sqlite3.Connection] = None
+        self._temp_snapshot_dir: Optional[Any] = None
+        self._snapshot_stat: Optional[_CacheSnapshotState] = None
 
     # ── Context Manager ───────────────────────────────────────────────────────
 
@@ -377,8 +385,16 @@ class OfflineCache:
         conn: Optional[sqlite3.Connection] = None
         try:
             if self.read_only:
-                uri = f"{self.db_path.resolve().as_uri()}?mode=ro"
-                conn = sqlite3.connect(uri, uri=True, isolation_level=None)
+                conn = self._open_private_snapshot()
+                conn.row_factory = sqlite3.Row
+                conn.execute(f"PRAGMA busy_timeout = {self.limits.busy_timeout_ms};")
+                conn.execute("PRAGMA query_only = ON;")
+                try:
+                    self._validate_existing_schema(conn)
+                except sqlite3.OperationalError as exc:
+                    if "readonly" in str(exc).lower() and self._snapshot_stat and self._snapshot_stat[1]:
+                        raise CacheLockedError("Offline cache requires rollback journal recovery.") from exc
+                    raise
             else:
                 if not existed_before:
                     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
@@ -404,13 +420,8 @@ class OfflineCache:
                     except OSError:
                         pass
 
-            conn.row_factory = sqlite3.Row
-            conn.execute(f"PRAGMA busy_timeout = {self.limits.busy_timeout_ms};")
-
-            if self.read_only:
-                conn.execute("PRAGMA query_only = ON;")
-                self._validate_existing_schema(conn)
-            else:
+                conn.row_factory = sqlite3.Row
+                conn.execute(f"PRAGMA busy_timeout = {self.limits.busy_timeout_ms};")
                 conn.execute("PRAGMA journal_mode=WAL;")
                 if existed_before:
                     self._validate_existing_schema(conn)
@@ -453,6 +464,13 @@ class OfflineCache:
                         self.db_path.unlink()
                 except OSError:
                     pass
+            if self._temp_snapshot_dir is not None:
+                try:
+                    self._temp_snapshot_dir.cleanup()
+                except OSError:
+                    pass
+                finally:
+                    self._temp_snapshot_dir = None
             if isinstance(exc, OfflineCacheError):
                 raise
             if isinstance(exc, sqlite3.OperationalError) and _is_locked_error(exc):
@@ -461,24 +479,142 @@ class OfflineCache:
                 raise CacheCorruptError(f"Offline cache database is corrupt: {exc}") from exc
             raise
 
+    @staticmethod
+    def _file_identity(st: os.stat_result) -> _CacheFileIdentity:
+        return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+    def _snapshot_source_state(self) -> _CacheSnapshotState:
+        db, wal, shm, journal = _sidecar_paths(self.db_path)
+        if os.path.lexists(wal) or os.path.lexists(shm):
+            raise CacheLockedError(
+                "Offline cache has active or uncheckpointed WAL sidecars; retry after the writer closes."
+            )
+        db_stamp = self._file_identity(db.lstat())
+        try:
+            journal_stamp = self._file_identity(journal.lstat())
+        except FileNotFoundError:
+            journal_stamp = None
+        return db_stamp, journal_stamp
+
+    def _copy_snapshot_file(
+        self, source: Path, target: Path, expected: _CacheFileIdentity
+    ) -> bytes:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(source, flags), "rb") as handle, target.open("xb") as out:
+            st = os.fstat(handle.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+                raise CacheValidationError("Unsafe cache snapshot source.", reason="unsafe_path")
+            if self._file_identity(st) != expected:
+                raise CacheLockedError("Offline cache changed while reading its snapshot.")
+            header = handle.read(min(20, st.st_size))
+            out.write(header)
+            remaining = st.st_size - len(header)
+            while remaining:
+                chunk = handle.read(min(65536, remaining))
+                if not chunk:
+                    raise CacheLockedError("Offline cache changed while reading its snapshot.")
+                out.write(chunk)
+                remaining -= len(chunk)
+        return header
+
+    def _open_private_snapshot(self) -> sqlite3.Connection:
+        """Keep SQLite file operations in private storage, including for legacy databases."""
+        _validate_cache_paths(self.db_path, self.limits.max_db_storage_bytes)
+        db_stamp, journal_stamp = state = self._snapshot_source_state()
+        total = db_stamp[2] + (journal_stamp[2] if journal_stamp is not None else 0)
+        if total > self.limits.max_db_storage_bytes:
+            raise CacheResourceLimitError("Cache snapshot exceeds the storage limit.")
+
+        try:
+            temp_dir = tempfile.TemporaryDirectory(prefix="ctf_cache_ro_")
+        except OSError as exc:
+            raise OSError(
+                exc.errno, "Read-only cache access requires writable temporary storage for its private snapshot."
+            ) from exc
+        try:
+            snap_path = Path(temp_dir.name) / CACHE_DB_FILENAME
+            header = self._copy_snapshot_file(self.db_path, snap_path, db_stamp)
+            if journal_stamp is not None:
+                if header[18:20] == b"\x02\x02":
+                    raise CacheLockedError("Offline cache has a rollback journal and may require recovery.")
+                self._copy_snapshot_file(
+                    Path(f"{self.db_path}-journal"), Path(f"{snap_path}-journal"), journal_stamp
+                )
+            if self._snapshot_source_state() != state:
+                raise CacheLockedError("Offline cache changed while reading its snapshot.")
+            uri = f"{snap_path.as_uri()}?mode=ro"
+            if journal_stamp is None:
+                uri += "&immutable=1"
+            conn = sqlite3.connect(uri, uri=True, isolation_level=None)
+        except BaseException as exc:
+            try:
+                temp_dir.cleanup()
+            except OSError:
+                pass
+            if isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, errno.EROFS, errno.EDQUOT):
+                raise OSError(
+                    exc.errno,
+                    "Could not write the private cache snapshot. Check temporary storage space and permissions.",
+                ) from exc
+            raise
+        self._temp_snapshot_dir = temp_dir
+        self._snapshot_stat = state
+        return conn
+
     def close(self) -> None:
         """Roll back any uncommitted transaction and close the database connection."""
-        if self._conn is not None:
+        try:
+            if self._conn is not None:
+                try:
+                    if self._conn.in_transaction:
+                        self._conn.execute("ROLLBACK;")
+                except sqlite3.Error:
+                    pass
+                finally:
+                    try:
+                        self._conn.close()
+                    finally:
+                        self._conn = None
+                logger.debug("Offline cache closed")
+        finally:
+            self._snapshot_stat = None
+            if self._temp_snapshot_dir is not None:
+                try:
+                    self._temp_snapshot_dir.cleanup()
+                except OSError:
+                    pass
+                finally:
+                    self._temp_snapshot_dir = None
+
+    def _refresh_snapshot_if_stale(self) -> None:
+        """Reload a read-only snapshot if its source database or journal changed."""
+        if self._temp_snapshot_dir is None or self._snapshot_stat is None:
+            return
+        if self._snapshot_source_state() == self._snapshot_stat:
+            return
+        old_conn = self._conn
+        self._conn = None
+        if old_conn is not None:
             try:
-                if self._conn.in_transaction:
-                    self._conn.execute("ROLLBACK;")
+                old_conn.close()
             except sqlite3.Error:
                 pass
+        if self._temp_snapshot_dir is not None:
+            try:
+                self._temp_snapshot_dir.cleanup()
+            except OSError:
+                pass
             finally:
-                try:
-                    self._conn.close()
-                finally:
-                    self._conn = None
-            logger.debug("Offline cache closed")
+                self._temp_snapshot_dir = None
+        self._snapshot_stat = None
+        self.open()
 
     def _require_open(self) -> sqlite3.Connection:
         if self._conn is None:
             raise RuntimeError("Cache is not open. Use as context manager.")
+        if not self._conn.in_transaction:
+            self._refresh_snapshot_if_stale()
+        assert self._conn is not None
         return self._conn
 
     def _validate_existing_schema(self, conn: sqlite3.Connection) -> None:
@@ -813,8 +949,12 @@ class OfflineCache:
         row_count: Optional[int] = None,
     ) -> CacheMetadata:
         is_legacy = not bool(meta)
-        resolved_count = row_count if row_count is not None else self.count()
-        last_sync = meta.get("last_sync_at") or self.get_last_sync_time()
+        if row_count is None:
+            row_count = int(conn.execute("SELECT COUNT(*) AS n FROM challenges;").fetchone()["n"])
+        last_sync = meta.get("last_sync_at")
+        if not last_sync:
+            row = conn.execute("SELECT MAX(synced_at) AS last_sync FROM challenges;").fetchone()
+            last_sync = row["last_sync"] if row else None
         parsed_sync = _parse_iso_timestamp(last_sync)
         is_stale = True
         if parsed_sync is not None:
@@ -830,7 +970,7 @@ class OfflineCache:
             team_synced_at=meta.get("team_synced_at"),
             is_legacy=is_legacy,
             is_stale=is_stale,
-            row_count=resolved_count,
+            row_count=row_count,
             schema_version=meta.get("schema_version"),
         )
 

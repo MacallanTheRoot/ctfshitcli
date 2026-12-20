@@ -40,12 +40,14 @@ from ctfshitcli.security import (
     read_safe_json_at_fd,
     read_safe_json_file,
     redact_text,
+    strip_control_chars,
     supports_dir_fd,
     write_regular_file_at_fd,
     write_text_file_atomic,
 )
 from ctfshitcli.submission_outcomes import SubmissionOutcome
 from ctfshitcli.ui_renderer import _safe_markup_text, console, render_info
+from ctfshitcli.workspace_manager import portable_event_binding
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +92,7 @@ def log_attempt(
     source: str = "submit",
     *,
     expected_challenge_id: Optional[int] = None,
+    expected_event_binding: Optional[tuple[bool, object]] = None,
     lock_timeout: Optional[float] = None,
 ) -> bool:
     """
@@ -152,10 +155,10 @@ def log_attempt(
             dir_fd = os.open(chal_dir.resolve(), os.O_RDONLY | o_dir | o_nofollow)
             try:
                 with directory_write_lock(chal_dir, dir_fd=dir_fd, timeout=lock_timeout):
-                    if expected_challenge_id is not None:
+                    if expected_challenge_id is not None or expected_event_binding is not None:
                         meta = read_safe_json_at_fd(dir_fd, ".challenge.json", max_bytes=MAX_META_JSON_BYTES)
                         actual_id = meta.get("id") if isinstance(meta, dict) else None
-                        if (
+                        if expected_challenge_id is not None and (
                             not isinstance(meta, dict)
                             or not isinstance(actual_id, int)
                             or isinstance(actual_id, bool)
@@ -167,6 +170,9 @@ def log_attempt(
                                 ATTEMPTS_FILENAME,
                                 chal_dir,
                             )
+                            return False
+                        if expected_event_binding is not None and portable_event_binding(meta) != expected_event_binding:
+                            logger.warning("Skipping %s write: challenge event binding changed", ATTEMPTS_FILENAME)
                             return False
                     try:
                         attempts = read_safe_json_at_fd(dir_fd, ATTEMPTS_FILENAME, max_bytes=MAX_ATTEMPTS_JSON_BYTES)
@@ -202,10 +208,10 @@ def log_attempt(
                 os.close(dir_fd)
         else:
             with directory_write_lock(chal_dir, timeout=lock_timeout):
-                if expected_challenge_id is not None:
+                if expected_challenge_id is not None or expected_event_binding is not None:
                     meta = read_safe_json_file(chal_dir / ".challenge.json", max_bytes=MAX_META_JSON_BYTES)
                     actual_id = meta.get("id") if isinstance(meta, dict) else None
-                    if (
+                    if expected_challenge_id is not None and (
                         not isinstance(meta, dict)
                         or not isinstance(actual_id, int)
                         or isinstance(actual_id, bool)
@@ -217,6 +223,9 @@ def log_attempt(
                             ATTEMPTS_FILENAME,
                             chal_dir,
                         )
+                        return False
+                    if expected_event_binding is not None and portable_event_binding(meta) != expected_event_binding:
+                        logger.warning("Skipping %s write: challenge event binding changed", ATTEMPTS_FILENAME)
                         return False
                 try:
                     attempts = read_safe_json_file(attempts_path, max_bytes=MAX_ATTEMPTS_JSON_BYTES)
@@ -255,6 +264,11 @@ def log_attempt(
 
 # ── Read ──────────────────────────────────────────────────────────────────────
 
+def _safe_history_diagnostic(text: str) -> str:
+    """Redact before and after removing controls that can separate credential fields."""
+    return redact_text(strip_control_chars(redact_text(text)))
+
+
 def load_attempts_result(challenge_dir: Path) -> HistoryLoadResult:
     """
     Load submission attempts from <challenge_dir>/attempts.json with explicit status.
@@ -268,13 +282,14 @@ def load_attempts_result(challenge_dir: Path) -> HistoryLoadResult:
     try:
         data = read_safe_json_file(attempts_path, max_bytes=MAX_ATTEMPTS_JSON_BYTES)
     except (json.JSONDecodeError, OSError, ValueError) as exc:
-        err_msg = f"Could not read {attempts_path.name}: {redact_text(str(exc))}"
-        logger.error("Could not read %s: %s", attempts_path, redact_text(str(exc)))
+        detail = _safe_history_diagnostic(str(exc))
+        err_msg = f"Could not read {attempts_path.name}: {detail}"
+        logger.error("Could not read %s: %s", _safe_history_diagnostic(str(attempts_path)), detail)
         return HistoryLoadResult(attempts=[], status="error", error=err_msg, path=attempts_path)
 
     if not isinstance(data, list):
         err_msg = f"Invalid format in {attempts_path.name}: expected JSON array."
-        logger.warning("Unexpected format in %s", attempts_path)
+        logger.warning("Unexpected format in %s", _safe_history_diagnostic(str(attempts_path)))
         return HistoryLoadResult(attempts=[], status="error", error=err_msg, path=attempts_path)
 
     if len(data) > MAX_ATTEMPTS_RECORDS:
@@ -433,6 +448,38 @@ def _format_history_timestamp(raw: Any) -> str:
     return cleaned[:22]
 
 
+def history_record_outcome(entry: Dict[str, Any]) -> str:
+    """Resolve canonical and legacy outcome fields without reading flag text."""
+    canon_res = _normalize_status_token(entry.get("result"))
+    legacy_status = _normalize_status_token(entry.get("status"))
+    legacy_correct = entry.get("correct") if isinstance(entry.get("correct"), bool) else None
+
+    if canon_res is not None:
+        resolved = canon_res
+    elif legacy_status is not None:
+        resolved = legacy_status
+    elif legacy_correct is True:
+        resolved = SubmissionOutcome.CORRECT.value
+    elif legacy_correct is False:
+        resolved = SubmissionOutcome.INCORRECT.value
+    else:
+        resolved = SubmissionOutcome.UNKNOWN.value
+
+    claims_correct = (
+        canon_res == SubmissionOutcome.CORRECT.value
+        or legacy_status == SubmissionOutcome.CORRECT.value
+        or legacy_correct is True
+    )
+    claims_non_correct = (
+        (canon_res is not None and canon_res != SubmissionOutcome.CORRECT.value)
+        or (legacy_status is not None and legacy_status != SubmissionOutcome.CORRECT.value)
+        or legacy_correct is False
+    )
+    if claims_correct and claims_non_correct:
+        return SubmissionOutcome.UNKNOWN.value
+    return resolved
+
+
 def normalize_history_record(entry: Any) -> Dict[str, Any]:
     """
     Normalize a canonical or legacy attempt record for rendering.
@@ -452,34 +499,7 @@ def normalize_history_record(entry: Any) -> Dict[str, Any]:
             "malformed": True,
         }
 
-    canon_res = _normalize_status_token(entry.get("result"))
-    legacy_status = _normalize_status_token(entry.get("status"))
-    legacy_correct = entry.get("correct") if isinstance(entry.get("correct"), bool) else None
-
-    if canon_res is not None:
-        resolved = canon_res
-    elif legacy_status is not None:
-        resolved = legacy_status
-    elif legacy_correct is True:
-        resolved = SubmissionOutcome.CORRECT.value
-    elif legacy_correct is False:
-        resolved = SubmissionOutcome.INCORRECT.value
-    else:
-        resolved = SubmissionOutcome.UNKNOWN.value
-
-    # Conflict guard: never allow conflicting fields to produce a false 'correct'
-    claims_correct = (
-        canon_res == SubmissionOutcome.CORRECT.value
-        or legacy_status == SubmissionOutcome.CORRECT.value
-        or legacy_correct is True
-    )
-    claims_non_correct = (
-        (canon_res is not None and canon_res != SubmissionOutcome.CORRECT.value)
-        or (legacy_status is not None and legacy_status != SubmissionOutcome.CORRECT.value)
-        or legacy_correct is False
-    )
-    if claims_correct and claims_non_correct:
-        resolved = SubmissionOutcome.UNKNOWN.value
+    resolved = history_record_outcome(entry)
 
     raw_ts = entry.get("submitted_at")
     if not (isinstance(raw_ts, str) and raw_ts.strip()):

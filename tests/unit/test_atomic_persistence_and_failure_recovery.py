@@ -9,6 +9,7 @@ import os
 import stat
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -285,7 +286,8 @@ def test_concurrent_rmw_with_directory_write_lock_preserves_all_updates(tmp_path
     chal_dir = add_challenge("web/conc", challenge_id=88, points=100, workspace_root=ws)["root"]
 
     def _meta_worker(idx: int) -> None:
-        update_challenge_meta(chal_dir, **{f"k_{idx}": idx})
+        fields: dict[str, Any] = {f"k_{idx}": idx}
+        update_challenge_meta(chal_dir, **fields)
 
     def _history_worker(idx: int) -> bool:
         return log_attempt(chal_dir, 88, "conc", f"flag{{{idx}}}", "incorrect", f"msg-{idx}")

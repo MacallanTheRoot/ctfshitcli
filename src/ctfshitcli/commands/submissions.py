@@ -45,21 +45,58 @@ def cmd_submit(ctx, flag, challenge_id):
     """
     import asyncio
 
+    from ctfshitcli.config_manager import resolve_config, resolve_event_url
     from ctfshitcli.flag_submitter import FlagSubmitter
+    from ctfshitcli.i18n import t
+    from ctfshitcli.security import parse_http_origin
     from ctfshitcli.services.submissions import (
         format_flag,
         resolve_submission_target,
         submit_manual_flag,
     )
-
     config = cli_context.load_config(ctx.obj)
+    cwd = Path.cwd()
 
     try:
-        target = resolve_submission_target(challenge_id, cwd=Path.cwd())
+        target = resolve_submission_target(challenge_id, cwd=cwd, event_url=config.ctf_url)
     except ValueError as exc:
-        title = "Challenge ID Required" if challenge_id is None else "Invalid Challenge ID"
-        render_error(title, str(exc))
+        title = "challenge.id_required_title" if challenge_id is None else "submit.invalid_id_title"
+        render_error(t(title), str(exc))
         sys.exit(1)
+
+    env_path = (ctx.obj or {}).get("env")
+    workspace = find_workspace_root(cwd) if env_path else None
+
+    def workspace_event_matches() -> bool:
+        try:
+            if find_workspace_root(cwd) != workspace:
+                return False
+            workspace_url = resolve_event_url(workspace_root=workspace, cwd=cwd)
+            if workspace_url is None:
+                return target.event_binding[0] and target.local_dir_matches
+            return workspace_url is not None and parse_http_origin(
+                workspace_url, allow_userinfo=True
+            ) == parse_http_origin(
+                config.ctf_url, allow_userinfo=True
+            )
+        except (OSError, ValueError):
+            return False
+
+    event_matches = workspace_event_matches() if workspace is not None else True
+    if not event_matches and target.auto_detected:
+        render_error(t("submit.explicit_id_title"), t("submit.explicit_id_event_mismatch"))
+        sys.exit(EXIT_NOT_ACCEPTED)
+    detached_without_binding = False
+    if env_path and workspace is None and not target.event_binding[0]:
+        try:
+            same_default_file = Path(env_path).resolve() == Path(".env").resolve()
+            detached_without_binding = not same_default_file or (
+                parse_http_origin(resolve_config().ctf_url, allow_userinfo=True)
+                != parse_http_origin(config.ctf_url, allow_userinfo=True)
+            )
+        except (OSError, ValueError):
+            detached_without_binding = True
+    allow_local_persistence = event_matches and not detached_without_binding
 
     if target.auto_detected:
         console.print(
@@ -68,7 +105,11 @@ def cmd_submit(ctx, flag, challenge_id):
         )
 
     if target.mismatch_warning:
-        render_warning("Local Challenge Mismatch", target.mismatch_warning)
+        render_warning(t("submit.local_challenge_title"), target.mismatch_warning)
+    elif target.local_dir_matches and detached_without_binding:
+        render_warning(t("submit.local_event_title"), t("submit.local_event_unverified"))
+    elif target.local_dir_matches and not event_matches:
+        render_warning(t("submit.local_event_title"), t("submit.local_event_mismatch"))
 
     formatted_flag, auto_formatted = format_flag(flag, config.flag_format)
     if auto_formatted:
@@ -95,10 +136,18 @@ def cmd_submit(ctx, flag, challenge_id):
                     api,
                     flag,
                     challenge_id=target.challenge_id,
-                    cwd=Path.cwd(),
+                    cwd=cwd,
                     flag_format=config.flag_format,
+                    event_url=config.ctf_url,
+                    allow_local_persistence=allow_local_persistence,
+                    require_local_match=target.auto_detected,
+                    expected_event_binding=target.event_binding,
+                    recheck_local_event=workspace_event_matches if workspace is not None else None,
                     on_remote_result=_on_remote_result,
                 )
+            except ValueError as exc:
+                render_error(t("submit.explicit_id_title"), str(exc))
+                return EXIT_NOT_ACCEPTED
             finally:
                 if not status_closed:
                     status_ctx.__exit__(None, None, None)
@@ -109,6 +158,9 @@ def cmd_submit(ctx, flag, challenge_id):
                 render_warning("History Warning", warn)
             else:
                 render_warning("Metadata Warning", warn)
+
+        if result.mismatch_warning and result.mismatch_warning != target.mismatch_warning:
+            render_warning(t("submit.local_challenge_title"), result.mismatch_warning)
 
         if result.local_metadata_persisted:
             console.print("[dim green]  ↳ .challenge.json marked solved[/dim green]")

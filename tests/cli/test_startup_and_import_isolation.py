@@ -50,7 +50,7 @@ def test_cli_import_defers_heavy_runtime_dependencies(tmp_path: Path, optimize: 
 def test_services_lazy_exports_preserve_identity_and_dir() -> None:
     """ctfshitcli.services PEP 562 __getattr__ preserves __all__, dir(), identity, and errors."""
     exported_names = list(services_pkg.__all__)
-    assert len(exported_names) == 28
+    assert len(exported_names) == 33
     dir_names = set(dir(services_pkg))
     assert set(exported_names).issubset(dir_names)
 
@@ -83,8 +83,8 @@ def test_entrypoint_and_command_registration_contracts() -> None:
     assert root_main.cli is cli_module.cli
     assert root_main.main is cli_module.main
 
-    assert len(TOP_LEVEL_COMMANDS) == 22
-    assert len(cli_module.cli.commands) == 22
+    assert len(TOP_LEVEL_COMMANDS) == 25
+    assert len(cli_module.cli.commands) == 25
     assert cli_module.cli.commands["scrape"].hidden is True
 
     nested_counts = {
@@ -92,7 +92,7 @@ def test_entrypoint_and_command_registration_contracts() -> None:
         for grp, cmd in cli_module.cli.commands.items()
         if isinstance(cmd, click.Group)
     }
-    assert nested_counts == {"hint": 2, "export": 1, "script": 2, "ai": 1, "profile": 5}
+    assert nested_counts == {"hint": 2, "export": 2, "import": 1, "script": 2, "ai": 1, "profile": 5}
 
     fresh = click.Group()
     fresh.add_command(click.Command("sync"))
