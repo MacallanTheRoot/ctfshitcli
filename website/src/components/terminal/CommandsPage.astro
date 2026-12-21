@@ -1,0 +1,25 @@
+---
+import { COPY, type Locale } from "../../data/i18n";
+import { withBase } from "../../lib/utils";
+import { CommandFilter } from "./CommandFilter";
+
+interface Props {
+  locale: Locale;
+}
+
+const { locale } = Astro.props;
+const t = COPY[locale];
+const homeHref = locale === "en" ? withBase("/") : withBase("/tr/");
+---
+
+<section class="pt-28 pb-20 safe-px mx-auto max-w-[1360px]">
+  <a href={homeHref} class="font-mono text-xs text-[#FF8B42] hover:underline inline-block mb-6">
+    &lt;- {t.subpages.backHome}
+  </a>
+  <h1 class="text-[clamp(2rem,4vw,3rem)] font-semibold tracking-[-0.03em] text-[#EAEAEA] mb-3">
+    {t.subpages.commandsTitle}
+  </h1>
+  <p class="text-base text-[#A1A1AA] max-w-[720px] mb-8">{t.subpages.commandsLead}</p>
+
+  <CommandFilter client:load locale={locale} />
+</section>

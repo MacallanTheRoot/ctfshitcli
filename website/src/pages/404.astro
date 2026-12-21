@@ -1,0 +1,35 @@
+---
+import BaseLayout from "../layouts/BaseLayout.astro";
+import { COPY } from "../data/i18n";
+import { withBase } from "../lib/utils";
+
+const t = COPY.en;
+---
+
+<BaseLayout
+  locale="en"
+  title="404 — Page not found — CtfShitCli"
+  description={t.subpages.notFoundBody}
+>
+  <section class="pt-36 pb-28 safe-px mx-auto max-w-[780px]">
+    <p class="font-mono text-xs text-[#FF8B42] mb-3">HTTP 404</p>
+    <h1 class="text-[clamp(2rem,4vw,3rem)] font-semibold tracking-[-0.03em] text-[#EAEAEA] mb-4">
+      {t.subpages.notFoundTitle}
+    </h1>
+    <p class="text-base text-[#A1A1AA] mb-8">{t.subpages.notFoundBody}</p>
+    <div class="flex flex-wrap gap-3">
+      <a
+        href={withBase("/")}
+        class="min-h-11 px-6 inline-flex items-center bg-[#FF5A1F] hover:bg-[#FF8B42] text-[#0C0C0C] font-semibold text-sm rounded-[2px] transition-colors"
+      >
+        {t.subpages.notFoundCta}
+      </a>
+      <a
+        href={withBase("/tr/")}
+        class="min-h-11 px-5 inline-flex items-center border border-[rgba(234,234,234,0.16)] bg-[#141414] hover:bg-[#191919] text-[#EAEAEA] text-sm rounded-[2px] transition-colors"
+      >
+        Türkçe Ana Sayfa
+      </a>
+    </div>
+  </section>
+</BaseLayout>

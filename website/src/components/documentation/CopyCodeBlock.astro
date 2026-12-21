@@ -1,0 +1,78 @@
+---
+interface Props {
+  code: string;
+  copyLabel: string;
+  copiedLabel: string;
+  copyFailedLabel: string;
+  caption?: string;
+}
+
+const { code, copyLabel, copiedLabel, copyFailedLabel, caption = "ctfshitcli" } = Astro.props;
+---
+
+<div class="border border-[rgba(234,234,234,0.12)] bg-[#141414]" data-copy-code-block>
+  <div class="border-b border-[rgba(234,234,234,0.08)] bg-[#191919] px-3.5 py-2 flex items-center justify-between gap-3">
+    <span class="font-mono text-[11px] text-[#8E8E98]">{caption}</span>
+    <button
+      type="button"
+      data-copy-code-btn
+      data-copy-text={code}
+      data-copy-label={copyLabel}
+      data-copied-label={copiedLabel}
+      data-failed-label={copyFailedLabel}
+      class="min-h-8 px-2.5 font-mono text-[11px] border border-[rgba(234,234,234,0.14)] bg-[#141414] text-[#EAEAEA] hover:border-[rgba(255,90,31,0.45)] inline-flex items-center gap-1.5 rounded-[2px] cursor-pointer transition-colors"
+    >
+      <svg data-copy-icon class="size-3.5 text-[#A1A1AA]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+        <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+      </svg>
+      <svg data-check-icon class="size-3.5 text-[#34D399] hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M20 6 9 17l-5-5" />
+      </svg>
+      <span data-copy-btn-text>{copyLabel}</span>
+    </button>
+  </div>
+  <pre class="p-4 font-mono text-[13px] leading-[1.65] text-[#EAEAEA] whitespace-pre-wrap wrap-anywhere m-0"><code>{code}</code></pre>
+  <p data-copy-status class="sr-only" aria-live="polite"></p>
+</div>
+
+<script>
+  const win = window as unknown as { __ctfCopyBound?: boolean };
+  if (!win.__ctfCopyBound) {
+    win.__ctfCopyBound = true;
+    document.addEventListener("click", async (event) => {
+      const btn = (event.target as Element | null)?.closest<HTMLButtonElement>("[data-copy-code-btn]");
+      if (!btn) return;
+      const root = btn.closest("[data-copy-code-block]");
+      const copyIcon = btn.querySelector("[data-copy-icon]");
+      const checkIcon = btn.querySelector("[data-check-icon]");
+      const btnText = btn.querySelector("[data-copy-btn-text]");
+      const status = root?.querySelector<HTMLElement>("[data-copy-status]");
+      const text = btn.dataset.copyText || "";
+      try {
+        await navigator.clipboard.writeText(text);
+        copyIcon?.classList.add("hidden");
+        checkIcon?.classList.remove("hidden");
+        if (btnText) {
+          btnText.textContent = btn.dataset.copiedLabel || "";
+          btnText.classList.add("text-[#34D399]");
+        }
+        if (status) {
+          status.className = "sr-only";
+          status.textContent = btn.dataset.copiedLabel || "";
+        }
+      } catch {
+        copyIcon?.classList.remove("hidden");
+        checkIcon?.classList.add("hidden");
+        if (btnText) {
+          btnText.textContent = btn.dataset.copyLabel || "";
+          btnText.classList.remove("text-[#34D399]");
+        }
+        if (status) {
+          status.className = "text-xs text-[#FF8B42] px-4 pb-3";
+          status.textContent = btn.dataset.failedLabel || "";
+        }
+      }
+    });
+  }
+</script>

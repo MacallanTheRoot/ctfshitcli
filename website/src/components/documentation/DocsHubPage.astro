@@ -1,0 +1,55 @@
+---
+import { COPY, type Locale } from "../../data/i18n";
+import { DOC_PAGES } from "../../data/docs";
+import { withBase } from "../../lib/utils";
+import DocsSidebar from "./DocsSidebar.astro";
+import { DocsSearch } from "./DocsSearch";
+
+interface Props {
+  locale: Locale;
+}
+
+const { locale } = Astro.props;
+const t = COPY[locale];
+const homeHref = locale === "en" ? withBase("/") : withBase("/tr/");
+const docsPrefix = locale === "en" ? "/docs" : "/tr/docs";
+---
+
+<section class="pt-28 pb-20 safe-px mx-auto max-w-[1360px]">
+  <a href={homeHref} class="font-mono text-xs text-[#FF8B42] hover:underline inline-block mb-6">
+    &lt;- {t.subpages.backHome}
+  </a>
+
+  <div class="flex flex-col lg:flex-row gap-10 items-start">
+    <DocsSidebar locale={locale} />
+
+    <div class="flex-1 min-w-0 w-full">
+      <h1 class="text-[clamp(2rem,4vw,3rem)] font-semibold tracking-[-0.03em] text-[#EAEAEA] mb-3">
+        {t.subpages.docsTitle}
+      </h1>
+      <p class="text-base text-[#A1A1AA] max-w-[680px] mb-8">{t.subpages.docsLead}</p>
+
+      <DocsSearch client:load locale={locale} />
+
+      <div class="grid grid-cols-1 md:grid-cols-2 border-t border-l border-[rgba(234,234,234,0.10)]">
+        {
+          DOC_PAGES.map((doc, i) => (
+            <a
+              href={withBase(`${docsPrefix}/${doc.slug}/`)}
+              class="border-r border-b border-[rgba(234,234,234,0.10)] bg-[#141414]/75 hover:bg-[#191919] p-6 transition-colors flex flex-col justify-between gap-3"
+            >
+              <div>
+                <div class="font-mono text-[11px] text-[#FF8B42] mb-1.5">
+                  0{i + 1} // {doc.slug}
+                </div>
+                <h2 class="text-lg font-semibold text-[#EAEAEA] mb-1.5">{doc.title[locale]}</h2>
+                <p class="text-sm text-[#A1A1AA]">{doc.summary[locale]}</p>
+              </div>
+              <span class="font-mono text-xs text-[#8E8E98]">-&gt;</span>
+            </a>
+          ))
+        }
+      </div>
+    </div>
+  </div>
+</section>

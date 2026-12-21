@@ -1,0 +1,162 @@
+@import "tailwindcss";
+
+@theme {
+  --color-obsidian: #0C0C0C;
+  --color-surface: #141414;
+  --color-graphite: #191919;
+  --color-text-primary: #EAEAEA;
+  --color-text-secondary: #A1A1AA;
+  --color-text-muted: #8E8E98;
+  --color-ember: #FF5A1F;
+  --color-warm-glow: #FF8B42;
+  --color-status-ok: #34D399;
+  --color-status-err: #F87171;
+  --font-sans: "Space Grotesk", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+@layer base {
+  html {
+    background-color: #0C0C0C;
+    color: #EAEAEA;
+    font-family: var(--font-sans);
+    overflow-x: clip;
+    overflow-wrap: anywhere;
+    scroll-behavior: auto;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100dvh;
+    background-color: #0C0C0C;
+    color: #EAEAEA;
+    overflow-x: clip;
+  }
+
+  :focus-visible {
+    outline: 2px solid #FF8B42;
+    outline-offset: 3px;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.hairline-border {
+  border-color: rgba(234, 234, 234, 0.10);
+}
+
+.hairline-copper {
+  border-color: rgba(255, 90, 31, 0.38);
+}
+
+.skip-link {
+  position: fixed;
+  top: -120px;
+  left: 16px;
+  z-index: 100;
+  background: #FF5A1F;
+  color: #0C0C0C;
+  font-weight: 600;
+  padding: 10px 16px;
+  border-radius: 2px;
+  text-decoration: none;
+  transition: top 120ms ease-out;
+}
+
+.skip-link:focus {
+  top: 16px;
+}
+
+/* Safe-area support for mobile notches */
+.safe-px {
+  padding-inline: max(1.25rem, env(safe-area-inset-left), env(safe-area-inset-right));
+}
+
+@keyframes terminal-cursor-blink {
+  0%, 49% { opacity: 1; }
+  50%, 100% { opacity: 0; }
+}
+
+.terminal-cursor {
+  display: inline-block;
+  width: 8px;
+  height: 15px;
+  background-color: #FF5A1F;
+  vertical-align: middle;
+  animation: terminal-cursor-blink 1.1s step-end infinite;
+}
+
+@keyframes monitor-wake-sweep {
+  0% { opacity: 0; transform: scaleX(0.2); }
+  40% { opacity: 1; transform: scaleX(1); }
+  100% { opacity: 0; transform: scaleX(1); }
+}
+
+.monitor-wake-line {
+  animation: monitor-wake-sweep 260ms ease-out forwards;
+}
+
+@keyframes dialog-fade-in {
+  from { opacity: 0; transform: scale(0.985); }
+  to { opacity: 1; transform: scale(1); }
+}
+
+.dialog-enter {
+  animation: dialog-fade-in 160ms ease-out forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* Desktop stage-mode layout rules (keeps mobile < 1024px independent of React hydration) */
+@media (min-width: 1024px) {
+  #experience-root[data-stage-mode="webgl2"] [data-framed-terminal-wrap],
+  #experience-root[data-stage-mode="pending"] [data-framed-terminal-wrap] {
+    display: none;
+  }
+
+  #experience-root:not([data-stage-mode="webgl2"]):not([data-stage-mode="pending"]) [data-desktop-open-terminal] {
+    display: none;
+  }
+
+  #experience-root[data-stage-mode="static-fallback"] [data-desktop-stage-wrap],
+  #experience-root[data-stage-mode="reduced-motion"] [data-desktop-stage-wrap],
+  #experience-root[data-stage-mode="asset-error"] [data-desktop-stage-wrap],
+  #experience-root[data-stage-mode="mobile-static"] [data-desktop-stage-wrap] {
+    position: relative;
+    top: auto;
+  }
+
+  #experience-root[data-stage-mode="static-fallback"] #workbench,
+  #experience-root[data-stage-mode="reduced-motion"] #workbench,
+  #experience-root[data-stage-mode="asset-error"] #workbench,
+  #experience-root[data-stage-mode="mobile-static"] #workbench {
+    min-height: 0;
+    padding-block: 2.5rem;
+    background-color: #0C0C0C;
+  }
+
+  #experience-root[data-stage-mode="static-fallback"] [data-desktop-bottom-spacer],
+  #experience-root[data-stage-mode="reduced-motion"] [data-desktop-bottom-spacer],
+  #experience-root[data-stage-mode="asset-error"] [data-desktop-bottom-spacer],
+  #experience-root[data-stage-mode="mobile-static"] [data-desktop-bottom-spacer] {
+    display: none;
+  }
+
+  #experience-root[data-stage-mode="context-lost"] [data-workbench-inner] {
+    position: sticky;
+    top: 5rem;
+    padding-top: 0;
+  }
+}

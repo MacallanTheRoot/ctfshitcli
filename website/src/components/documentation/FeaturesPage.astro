@@ -1,0 +1,56 @@
+---
+import { COPY, type Locale } from "../../data/i18n";
+import { FEATURES } from "../../data/features";
+import { withBase } from "../../lib/utils";
+
+interface Props {
+  locale: Locale;
+}
+
+const { locale } = Astro.props;
+const t = COPY[locale];
+const homeHref = locale === "en" ? withBase("/") : withBase("/tr/");
+const docsPrefix = locale === "en" ? "/docs" : "/tr/docs";
+---
+
+<section class="pt-28 pb-20 safe-px mx-auto max-w-[1360px]">
+  <a href={homeHref} class="font-mono text-xs text-[#FF8B42] hover:underline inline-block mb-6">
+    &lt;- {t.subpages.backHome}
+  </a>
+  <h1 class="text-[clamp(2rem,4vw,3rem)] font-semibold tracking-[-0.03em] text-[#EAEAEA] mb-3">
+    {t.subpages.featuresTitle}
+  </h1>
+  <p class="text-base text-[#A1A1AA] max-w-[680px] mb-10">{t.subpages.featuresLead}</p>
+
+  <div class="grid grid-cols-1 md:grid-cols-2 border-t border-l border-[rgba(234,234,234,0.10)]">
+    {
+      FEATURES.map((f) => (
+        <article class="border-r border-b border-[rgba(234,234,234,0.10)] bg-[#141414]/75 p-6 md:p-8 flex flex-col justify-between gap-6">
+          <div>
+            <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 mb-2.5">
+              <span class="font-mono text-[11px] text-[#FF8B42]">{f.tag[locale]}</span>
+              <span class="font-mono text-[11px] text-[#8E8E98]">{f.moduleRef}</span>
+            </div>
+            <h2 class="text-xl font-semibold text-[#EAEAEA] mb-2.5 tracking-[-0.015em]">
+              {f.title[locale]}
+            </h2>
+            <p class="text-sm text-[#A1A1AA] leading-relaxed wrap-anywhere">{f.summary[locale]}</p>
+          </div>
+
+          <div class="flex flex-col gap-3">
+            <div class="border border-[rgba(234,234,234,0.10)] bg-[#0C0C0C] px-3.5 py-2.5 font-mono text-xs text-[#EAEAEA] whitespace-pre-wrap wrap-anywhere">
+              <span class="text-[#FF5A1F] mr-2">$</span>
+              {f.commandSnippet}
+            </div>
+            <a
+              href={withBase(`${docsPrefix}/${f.docSlug}/`)}
+              class="font-mono text-xs text-[#FF8B42] hover:underline self-start"
+            >
+              {t.nav.docs} -&gt;
+            </a>
+          </div>
+        </article>
+      ))
+    }
+  </div>
+</section>

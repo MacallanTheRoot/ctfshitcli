@@ -1,0 +1,1148 @@
+{
+  "package": "csl-ctfshitcli",
+  "version": "3.0.0",
+  "entrypoint": "ctf",
+  "public_count": 22,
+  "root_params": [
+    {
+      "name": "env",
+      "opts": [
+        "--env",
+        "-e"
+      ],
+      "kind": "option",
+      "required": false,
+      "value": "PATH",
+      "choices": [],
+      "multiple": false
+    },
+    {
+      "name": "log_level",
+      "opts": [
+        "--log-level",
+        "-l"
+      ],
+      "kind": "option",
+      "required": false,
+      "value": "CHOICE",
+      "choices": [
+        "DEBUG",
+        "INFO",
+        "WARNING",
+        "ERROR"
+      ],
+      "multiple": false
+    },
+    {
+      "name": "lang",
+      "opts": [
+        "--lang"
+      ],
+      "kind": "option",
+      "required": false,
+      "value": "CHOICE",
+      "choices": [
+        "en",
+        "tr"
+      ],
+      "multiple": false
+    }
+  ],
+  "commands": [
+    {
+      "name": "add",
+      "short_name": "add",
+      "hidden": false,
+      "help": "Create a challenge directory with a description and metadata.",
+      "params": [
+        {
+          "name": "challenge_path",
+          "opts": [],
+          "kind": "argument",
+          "required": true,
+          "value": "CHALLENGE_PATH",
+          "choices": [],
+          "multiple": false
+        },
+        {
+          "name": "challenge_id",
+          "opts": [
+            "--id",
+            "-i"
+          ],
+          "kind": "option",
+          "required": false,
+          "value": "INTEGER",
+          "choices": [],
+          "multiple": false
+        },
+        {
+          "name": "points",
+          "opts": [
+            "--points",
+            "-p"
+          ],
+          "kind": "option",
+          "required": false,
+          "value": "INTEGER",
+          "choices": [],
+          "multiple": false
+        },
+        {
+          "name": "desc",
+          "opts": [
+            "--desc",
+            "-d"
+          ],
+          "kind": "option",
+          "required": false,
+          "value": "TEXT",
+          "choices": [],
+          "multiple": false
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "name": "bulk",
+      "short_name": "bulk",
+      "hidden": false,
+      "help": "Bulk-submit flags from a CSV file.",
+      "params": [
+        {
+          "name": "csv_file",
+          "opts": [],
+          "kind": "argument",
+          "required": true,
+          "value": "CSV_FILE",
+          "choices": [],
+          "multiple": false
+        },
+        {
+          "name": "details",
+          "opts": [
+            "--details",
+            "-d"
+          ],
+          "kind": "option",
+          "required": false,
+          "value": "",
+          "choices": [],
+          "multiple": false
+        },
+        {
+          "name": "no_jitter",
+          "opts": [
+            "--no-jitter"
+          ],
+          "kind": "option",
+          "required": false,
+          "value": "",
+          "choices": [],
+          "multiple": false
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "name": "categories",
+      "short_name": "categories",
+      "hidden": false,
+      "help": "List all challenge categories with solve statistics.",
+      "params": [],
+      "subcommands": []
+    },
+    {
+      "name": "completion",
+      "short_name": "completion",
+      "hidden": false,
+      "help": "Output a static shell autocompletion script for Bash, Zsh, or Fish.",
+      "params": [
+        {
+          "name": "shell",
+          "opts": [],
+          "kind": "argument",
+          "required": true,
+          "value": "SHELL",
+          "choices": [
+            "bash",
+            "zsh",
+            "fish"
+          ],
+          "multiple": false
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "name": "config",
+      "short_name": "config",
+      "hidden": false,
+      "help": "Display and validate current configuration.",
+      "params": [],
+      "subcommands": []
+    },
+    {
+      "name": "doctor",
+      "short_name": "doctor",
+      "hidden": false,
+      "help": "Run read-only local environment, configuration, and cache diagnostics.",
+      "params": [
+        {
+          "name": "as_json",
+          "opts": [
+            "--json"
+          ],
+          "kind": "option",
+          "required": false,
+          "value": "",
+          "choices": [],
+          "multiple": false
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "name": "export",
+      "short_name": "export",
+      "hidden": false,
+      "help": "Export workspace data.",
+      "params": [],
+      "subcommands": [
+        {
+          "name": "export workspace",
+          "short_name": "workspace",
+          "hidden": false,
+          "help": "Export selected workspace metadata and documentation to a .tar.gz bundle.",
+          "params": [
+            {
+              "name": "output_path",
+              "opts": [
+                "--output",
+                "-o"
+              ],
+              "kind": "option",
+              "required": true,
+              "value": "PATH",
+              "choices": [],
+              "multiple": false
+            },
+            {
+              "name": "dry_run",
+              "opts": [
+                "--dry-run"
+              ],
+              "kind": "option",
+              "required": false,
+              "value": "",
+              "choices": [],
+              "multiple": false
+            },
+            {
+              "name": "overwrite",
+              "opts": [
+                "--overwrite"
+              ],
+              "kind": "option",
+              "required": false,
+              "value": "",
+              "choices": [],
+              "multiple": false
+            },
+            {
+              "name": "json_output",
+              "opts": [
+                "--json"
+              ],
+              "kind": "option",
+              "required": false,
+              "value": "",
+              "choices": [],
+              "multiple": false
+            }
+          ],
+          "subcommands": []
+        },
+        {
+          "name": "export writeups",
+          "short_name": "writeups",
+          "hidden": false,
+          "help": "Export solved challenges to a Markdown writeup.",
+          "params": [
+            {
+              "name": "out",
+              "opts": [
+                "--out",
+                "-o"
+              ],
+              "kind": "option",
+              "required": false,
+              "value": "TEXT",
+              "choices": [],
+              "multiple": false
+            }
+          ],
+          "subcommands": []
+        }
+      ]
+    },
+    {
+      "name": "hint",
+      "short_name": "hint",
+      "hidden": false,
+      "help": "Manage challenge hints.",
+      "params": [],
+      "subcommands": [
+        {
+          "name": "hint list",
+          "short_name": "list",
+          "hidden": false,
+          "help": "List hints for a challenge.",
+          "params": [
+            {
+              "name": "challenge_id",
+              "opts": [
+                "--id",
+                "-i"
+              ],
+              "kind": "option",
+              "required": false,
+              "value": "INTEGER",
+              "choices": [],
+              "multiple": false
+            }
+          ],
+          "subcommands": []
+        },
+        {
+          "name": "hint unlock",
+          "short_name": "unlock",
+          "hidden": false,
+          "help": "Unlock a specific hint.",
+          "params": [
+            {
+              "name": "hint_id",
+              "opts": [
+                "--id",
+                "-i"
+              ],
+              "kind": "option",
+              "required": true,
+              "value": "INTEGER",
+              "choices": [],
+              "multiple": false
+            },
+            {
+              "name": "yes",
+              "opts": [
+                "--yes",
+                "-y"
+              ],
+              "kind": "option",
+              "required": false,
+              "value": "",
+              "choices": [],
+              "multiple": false
+            }
+          ],
+          "subcommands": []
+        }
+      ]
+    },
+    {
+      "name": "import",
+      "short_name": "import",
+      "hidden": false,
+      "help": "Import portable workspace bundles.",
+      "params": [],
+      "subcommands": [
+        {
+          "name": "import workspace",
+          "short_name": "workspace",
+          "hidden": false,
+          "help": "Validate and import a positive-inclusion workspace bundle.",
+          "params": [
+            {
+              "name": "bundle_path",
+              "opts": [
+                "--input"
+              ],
+              "kind": "option",
+              "required": true,
+              "value": "PATH",
+              "choices": [],
+              "multiple": false
+            },
+            {
+              "name": "dest_path",
+              "opts": [
+                "--dest"
+              ],
+              "kind": "option",
+              "required": false,
+              "value": "PATH",
+              "choices": [],
+              "multiple": false
+            },
+            {
+              "name": "dry_run",
+              "opts": [
+                "--dry-run"
+              ],
+              "kind": "option",
+              "required": false,
+              "value": "",
+              "choices": [],
+              "multiple": false
+            },
+            {
+              "name": "json_output",
+              "opts": [
+                "--json"
+              ],
+              "kind": "option",
+              "required": false,
+              "value": "",
+              "choices": [],
+              "multiple": false
+            }
+          ],
+          "subcommands": []
+        }
+      ]
+    },
+    {
+      "name": "init",
+      "short_name": "init",
+      "hidden": false,
+      "help": "Initialize a CTF workspace directory.",
+      "params": [
+        {
+          "name": "ctf_url",
+          "opts": [],
+          "kind": "argument",
+          "required": true,
+          "value": "CTF_URL",
+          "choices": [],
+          "multiple": false
+        },
+        {
+          "name": "token",
+          "opts": [
+            "--token",
+            "-t"
+          ],
+          "kind": "option",
+          "required": false,
+          "value": "TEXT",
+          "choices": [],
+          "multiple": false
+        },
+        {
+          "name": "name",
+          "opts": [
+            "--name",
+            "-n"
+          ],
+          "kind": "option",
+          "required": false,
+          "value": "TEXT",
+          "choices": [],
+          "multiple": false
+        },
+        {
+          "name": "force",
+          "opts": [
+            "--force",
+            "-f"
+          ],
+          "kind": "option",
+          "required": false,
+          "value": "",
+          "choices": [],
+          "multiple": false
+        },
+        {
+          "name": "path",
+          "opts": [
+            "--path",
+            "-p"
+          ],
+          "kind": "option",
+          "required": false,
+          "value": "DIRECTORY",
+          "choices": [],
+          "multiple": false
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "name": "list",
+      "short_name": "list",
+      "hidden": false,
+      "help": "List challenges, grouped by category.",
+      "params": [
+        {
+          "name": "category",
+          "opts": [
+            "--category",
+            "-c"
+          ],
+          "kind": "option",
+          "required": false,
+          "value": "TEXT",
+          "choices": [],
+          "multiple": false
+        },
+        {
+          "name": "search",
+          "opts": [
+            "--search",
+            "-s"
+          ],
+          "kind": "option",
+          "required": false,
+          "value": "TEXT",
+          "choices": [],
+          "multiple": false
+        },
+        {
+          "name": "solved_only",
+          "opts": [
+            "--solved"
+          ],
+          "kind": "option",
+          "required": false,
+          "value": "",
+          "choices": [],
+          "multiple": false
+        },
+        {
+          "name": "unsolved_only",
+          "opts": [
+            "--unsolved"
+          ],
+          "kind": "option",
+          "required": false,
+          "value": "",
+          "choices": [],
+          "multiple": false
+        },
+        {
+          "name": "flat",
+          "opts": [
+            "--flat",
+            "-f"
+          ],
+          "kind": "option",
+          "required": false,
+          "value": "",
+          "choices": [],
+          "multiple": false
+        },
+        {
+          "name": "no_cache",
+          "opts": [
+            "--no-cache"
+          ],
+          "kind": "option",
+          "required": false,
+          "value": "",
+          "choices": [],
+          "multiple": false
+        },
+        {
+          "name": "offline",
+          "opts": [
+            "--offline"
+          ],
+          "kind": "option",
+          "required": false,
+          "value": "",
+          "choices": [],
+          "multiple": false
+        },
+        {
+          "name": "as_json",
+          "opts": [
+            "--json"
+          ],
+          "kind": "option",
+          "required": false,
+          "value": "",
+          "choices": [],
+          "multiple": false
+        },
+        {
+          "name": "profile",
+          "opts": [
+            "--profile"
+          ],
+          "kind": "option",
+          "required": false,
+          "value": "TEXT",
+          "choices": [],
+          "multiple": false
+        },
+        {
+          "name": "interactive",
+          "opts": [
+            "--interactive",
+            "-i"
+          ],
+          "kind": "option",
+          "required": false,
+          "value": "",
+          "choices": [],
+          "multiple": false
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "name": "profile",
+      "short_name": "profile",
+      "hidden": false,
+      "help": "Organize named local CTF workspace references (no credential copying).",
+      "params": [],
+      "subcommands": [
+        {
+          "name": "profile add",
+          "short_name": "add",
+          "hidden": false,
+          "help": "Register a local workspace under a profile name.",
+          "params": [
+            {
+              "name": "name",
+              "opts": [],
+              "kind": "argument",
+              "required": true,
+              "value": "NAME",
+              "choices": [],
+              "multiple": false
+            },
+            {
+              "name": "workspace",
+              "opts": [
+                "--workspace",
+                "-w"
+              ],
+              "kind": "option",
+              "required": false,
+              "value": "PATH",
+              "choices": [],
+              "multiple": false
+            },
+            {
+              "name": "description",
+              "opts": [
+                "--description",
+                "-d"
+              ],
+              "kind": "option",
+              "required": false,
+              "value": "TEXT",
+              "choices": [],
+              "multiple": false
+            },
+            {
+              "name": "default_flat",
+              "opts": [
+                "--flat"
+              ],
+              "kind": "option",
+              "required": false,
+              "value": "",
+              "choices": [],
+              "multiple": false
+            },
+            {
+              "name": "force",
+              "opts": [
+                "--force"
+              ],
+              "kind": "option",
+              "required": false,
+              "value": "",
+              "choices": [],
+              "multiple": false
+            },
+            {
+              "name": "activate",
+              "opts": [
+                "--use"
+              ],
+              "kind": "option",
+              "required": false,
+              "value": "",
+              "choices": [],
+              "multiple": false
+            }
+          ],
+          "subcommands": []
+        },
+        {
+          "name": "profile list",
+          "short_name": "list",
+          "hidden": false,
+          "help": "List registered local workspace profiles.",
+          "params": [],
+          "subcommands": []
+        },
+        {
+          "name": "profile remove",
+          "short_name": "remove",
+          "hidden": false,
+          "help": "Remove a profile entry from the local registry (never deletes workspace files).",
+          "params": [
+            {
+              "name": "name",
+              "opts": [],
+              "kind": "argument",
+              "required": true,
+              "value": "NAME",
+              "choices": [],
+              "multiple": false
+            }
+          ],
+          "subcommands": []
+        },
+        {
+          "name": "profile show",
+          "short_name": "show",
+          "hidden": false,
+          "help": "Inspect a named local profile (or the active profile).",
+          "params": [
+            {
+              "name": "name",
+              "opts": [],
+              "kind": "argument",
+              "required": false,
+              "value": "NAME",
+              "choices": [],
+              "multiple": false
+            }
+          ],
+          "subcommands": []
+        },
+        {
+          "name": "profile use",
+          "short_name": "use",
+          "hidden": false,
+          "help": "Set the active local profile (validates workspace without network calls).",
+          "params": [
+            {
+              "name": "name",
+              "opts": [],
+              "kind": "argument",
+              "required": true,
+              "value": "NAME",
+              "choices": [],
+              "multiple": false
+            }
+          ],
+          "subcommands": []
+        }
+      ]
+    },
+    {
+      "name": "pull",
+      "short_name": "pull",
+      "hidden": false,
+      "help": "Download challenge file attachments.",
+      "params": [
+        {
+          "name": "challenge_id",
+          "opts": [
+            "--id",
+            "-i"
+          ],
+          "kind": "option",
+          "required": false,
+          "value": "INTEGER",
+          "choices": [],
+          "multiple": false
+        },
+        {
+          "name": "out",
+          "opts": [
+            "--out",
+            "-o"
+          ],
+          "kind": "option",
+          "required": false,
+          "value": "DIRECTORY",
+          "choices": [],
+          "multiple": false
+        },
+        {
+          "name": "overwrite",
+          "opts": [
+            "--overwrite",
+            "-f"
+          ],
+          "kind": "option",
+          "required": false,
+          "value": "",
+          "choices": [],
+          "multiple": false
+        },
+        {
+          "name": "pull_all",
+          "opts": [
+            "--all",
+            "-a"
+          ],
+          "kind": "option",
+          "required": false,
+          "value": "",
+          "choices": [],
+          "multiple": false
+        },
+        {
+          "name": "extract",
+          "opts": [
+            "--extract",
+            "-e"
+          ],
+          "kind": "option",
+          "required": false,
+          "value": "",
+          "choices": [],
+          "multiple": false
+        },
+        {
+          "name": "delete_archive",
+          "opts": [
+            "--delete-archive"
+          ],
+          "kind": "option",
+          "required": false,
+          "value": "",
+          "choices": [],
+          "multiple": false
+        },
+        {
+          "name": "max_file_mb",
+          "opts": [
+            "--max-file-mb"
+          ],
+          "kind": "option",
+          "required": false,
+          "value": "INTEGER RANGE",
+          "choices": [],
+          "multiple": false
+        },
+        {
+          "name": "max_total_mb",
+          "opts": [
+            "--max-total-mb"
+          ],
+          "kind": "option",
+          "required": false,
+          "value": "INTEGER RANGE",
+          "choices": [],
+          "multiple": false
+        },
+        {
+          "name": "max_extract_mb",
+          "opts": [
+            "--max-extract-mb"
+          ],
+          "kind": "option",
+          "required": false,
+          "value": "INTEGER RANGE",
+          "choices": [],
+          "multiple": false
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "name": "report",
+      "short_name": "report",
+      "hidden": false,
+      "help": "Generate a structured read-only local workspace report.",
+      "params": [
+        {
+          "name": "fmt",
+          "opts": [
+            "--format"
+          ],
+          "kind": "option",
+          "required": false,
+          "value": "CHOICE",
+          "choices": [
+            "markdown",
+            "json",
+            "csv",
+            "html"
+          ],
+          "multiple": false
+        },
+        {
+          "name": "output_path",
+          "opts": [
+            "--output",
+            "-o"
+          ],
+          "kind": "option",
+          "required": false,
+          "value": "PATH",
+          "choices": [],
+          "multiple": false
+        },
+        {
+          "name": "profile_name",
+          "opts": [
+            "--profile"
+          ],
+          "kind": "option",
+          "required": false,
+          "value": "TEXT",
+          "choices": [],
+          "multiple": false
+        },
+        {
+          "name": "dayi_reports",
+          "opts": [
+            "--dayi-report"
+          ],
+          "kind": "option",
+          "required": false,
+          "value": "PATH",
+          "choices": [],
+          "multiple": true
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "name": "set",
+      "short_name": "set",
+      "hidden": false,
+      "help": "Update a single config value in the workspace .ctf_config.json.",
+      "params": [
+        {
+          "name": "key",
+          "opts": [],
+          "kind": "argument",
+          "required": true,
+          "value": "KEY",
+          "choices": [],
+          "multiple": false
+        },
+        {
+          "name": "value",
+          "opts": [],
+          "kind": "argument",
+          "required": false,
+          "value": "VALUE",
+          "choices": [],
+          "multiple": false
+        },
+        {
+          "name": "prompt",
+          "opts": [
+            "--prompt",
+            "-p"
+          ],
+          "kind": "option",
+          "required": false,
+          "value": "",
+          "choices": [],
+          "multiple": false
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "name": "stats",
+      "short_name": "stats",
+      "hidden": false,
+      "help": "Show read-only local workspace and team statistics.",
+      "params": [
+        {
+          "name": "json_output",
+          "opts": [
+            "--json"
+          ],
+          "kind": "option",
+          "required": false,
+          "value": "",
+          "choices": [],
+          "multiple": false
+        },
+        {
+          "name": "profile_name",
+          "opts": [
+            "--profile"
+          ],
+          "kind": "option",
+          "required": false,
+          "value": "TEXT",
+          "choices": [],
+          "multiple": false
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "name": "status",
+      "short_name": "status",
+      "hidden": false,
+      "help": "Display a read-only summary of the current local workspace and offline cache.",
+      "params": [
+        {
+          "name": "as_json",
+          "opts": [
+            "--json"
+          ],
+          "kind": "option",
+          "required": false,
+          "value": "",
+          "choices": [],
+          "multiple": false
+        },
+        {
+          "name": "profile",
+          "opts": [
+            "--profile"
+          ],
+          "kind": "option",
+          "required": false,
+          "value": "TEXT",
+          "choices": [],
+          "multiple": false
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "name": "submissions",
+      "short_name": "submissions",
+      "hidden": false,
+      "help": "View local submission history for a challenge.",
+      "params": [
+        {
+          "name": "challenge_id",
+          "opts": [
+            "--id",
+            "-i"
+          ],
+          "kind": "option",
+          "required": false,
+          "value": "INTEGER",
+          "choices": [],
+          "multiple": false
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "name": "submit",
+      "short_name": "submit",
+      "hidden": false,
+      "help": "Submit a flag for a challenge.",
+      "params": [
+        {
+          "name": "flag",
+          "opts": [],
+          "kind": "argument",
+          "required": true,
+          "value": "FLAG",
+          "choices": [],
+          "multiple": false
+        },
+        {
+          "name": "challenge_id",
+          "opts": [
+            "--id",
+            "-i"
+          ],
+          "kind": "option",
+          "required": false,
+          "value": "INTEGER",
+          "choices": [],
+          "multiple": false
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "name": "sync",
+      "short_name": "sync",
+      "hidden": false,
+      "help": "Sync workspace data.",
+      "params": [
+        {
+          "name": "offline",
+          "opts": [
+            "--offline"
+          ],
+          "kind": "option",
+          "required": false,
+          "value": "",
+          "choices": [],
+          "multiple": false
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "name": "track",
+      "short_name": "track",
+      "hidden": false,
+      "help": "Real-time scoreboard tracking. Press Ctrl+C to stop.",
+      "params": [
+        {
+          "name": "teams",
+          "opts": [
+            "--teams",
+            "-t"
+          ],
+          "kind": "option",
+          "required": false,
+          "value": "TEXT",
+          "choices": [],
+          "multiple": true
+        },
+        {
+          "name": "limit",
+          "opts": [
+            "--limit",
+            "-n"
+          ],
+          "kind": "option",
+          "required": false,
+          "value": "INTEGER",
+          "choices": [],
+          "multiple": false
+        }
+      ],
+      "subcommands": []
+    },
+    {
+      "name": "watch",
+      "short_name": "watch",
+      "hidden": false,
+      "help": "Watch for flag.txt changes and auto-submit.",
+      "params": [
+        {
+          "name": "watch_all",
+          "opts": [
+            "--all",
+            "-a"
+          ],
+          "kind": "option",
+          "required": false,
+          "value": "",
+          "choices": [],
+          "multiple": false
+        }
+      ],
+      "subcommands": []
+    }
+  ]
+}

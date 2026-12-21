@@ -1,0 +1,501 @@
+---
+import { COPY, type Locale } from "../../data/i18n";
+import { ARCHITECTURE_LAYERS } from "../../data/architectureLayers";
+import { cn, withBase } from "../../lib/utils";
+import { ExperienceShell } from "./ExperienceShell";
+import FramedTerminal from "../terminal/FramedTerminal.astro";
+import InstallCopyBlock from "../documentation/InstallCopyBlock.astro";
+
+interface Props {
+  locale: Locale;
+}
+
+const { locale } = Astro.props;
+const t = COPY[locale];
+const docsPath = locale === "en" ? withBase("/docs/") : withBase("/tr/docs/");
+const commandsPath =
+  locale === "en" ? withBase("/commands/") : withBase("/tr/commands/");
+const installPath =
+  locale === "en" ? withBase("/install/") : withBase("/tr/install/");
+const switchLocaleHref = withBase(locale === "en" ? "/tr/#workbench" : "/#workbench");
+const activeLayerSpec = ARCHITECTURE_LAYERS[0];
+
+const hero800 = withBase("/images/fallback_hero_800.webp");
+const hero1280 = withBase("/images/fallback_hero.webp");
+const heroSrcSet = `${hero800} 800w, ${hero1280} 1280w`;
+const exploded800 = withBase("/images/fallback_exploded_800.webp");
+const exploded1280 = withBase("/images/fallback_exploded.webp");
+const explodedSrcSet = `${exploded800} 800w, ${exploded1280} 1280w`;
+---
+
+<div id="experience-root" data-stage-mode="pending" class="relative bg-[#0C0C0C]">
+  <div class="relative experience-scroll-track">
+    <!-- Sticky edge-to-edge full-viewport 3D canvas (Desktop WebGL2 >= 1024px) -->
+    <div
+      data-desktop-stage-wrap
+      class="hidden lg:block h-[100dvh] w-full overflow-hidden z-0 lg:sticky lg:top-0"
+    >
+      <ExperienceShell client:media="(min-width: 1024px)" locale={locale} />
+    </div>
+
+    <!-- Overlaid semantic narrative bands -->
+    <div class="relative z-10 lg:-mt-[100dvh] lg:pointer-events-none">
+      <!-- SCENE 01 & 02: SINGLE SHARED HERO (ONE <h1> FOR ALL VIEWPORTS) -->
+      <section
+        aria-label={t.nav.ariaHero}
+        class="pt-20 pb-8 lg:pt-16 lg:pb-0 lg:min-h-[100dvh] flex items-center border-b lg:border-b-0 border-[rgba(234,234,234,0.10)]"
+      >
+        <div class="mx-auto max-w-[1360px] w-full safe-px lg:py-12">
+          <div class="max-w-[540px] pointer-events-auto">
+            <p class="font-mono text-[11px] lg:text-xs text-[#FF8B42] tracking-[0.04em] mb-3 lg:mb-4 flex items-center gap-2">
+              <span class="size-1.5 bg-[#FF5A1F] inline-block" aria-hidden="true"></span>
+              {t.hero.eyebrow}
+            </p>
+
+            <h1 class="text-[clamp(2rem,8.5vw,2.75rem)] lg:text-[clamp(2.5rem,4.5vw,3.9rem)] font-semibold leading-[1.06] lg:leading-[1.03] tracking-[-0.03em] text-[#EAEAEA] mb-4 lg:mb-5">
+              {t.hero.headline}
+            </h1>
+
+            <p class="text-[15px] lg:text-base leading-[1.6] text-[#A1A1AA] mb-6 lg:mb-7 max-w-[490px]">
+              {t.hero.subhead}
+            </p>
+
+            <div class="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2.5 lg:gap-3 mb-5 lg:mb-6">
+              <a
+                href="#install"
+                class="inline-flex items-center justify-center gap-2 min-h-11 px-6 bg-[#FF5A1F] hover:bg-[#FF8B42] text-[#0C0C0C] font-semibold text-sm rounded-[2px] transition-colors"
+              >
+                {t.hero.primaryCta}
+                <svg class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M5 12h14" />
+                  <path d="m12 5 7 7-7 7" />
+                </svg>
+              </a>
+              <a
+                href="#workbench"
+                data-try-terminal
+                class="inline-flex items-center justify-center min-h-11 px-5 border border-[rgba(234,234,234,0.18)] bg-[#141414]/90 hover:bg-[#191919] hover:border-[rgba(255,90,31,0.40)] text-[#EAEAEA] font-medium text-sm rounded-[2px] transition-colors"
+              >
+                {t.hero.secondaryCta}
+              </a>
+            </div>
+
+            <!-- Copyable verified GitHub source install bar -->
+            <div class="border border-[rgba(234,234,234,0.12)] bg-[#141414]/95 hidden sm:flex items-center justify-between gap-2 pl-3 pr-1.5 py-1.5 rounded-[2px]">
+              <code class="font-mono text-[11px] text-[#EAEAEA] min-w-0 wrap-anywhere">
+                <span class="text-[#FF5A1F] mr-1.5">$</span>
+                {t.hero.installHint}
+              </code>
+              <button
+                type="button"
+                data-hero-copy
+                data-copy-text={t.hero.installHint}
+                data-copy-label={t.hero.copyCmd}
+                data-copied-label={t.hero.copied}
+                data-copied-status={t.hero.copiedStatus}
+                class="shrink-0 min-h-8 px-3 font-mono text-[11px] text-[#A1A1AA] hover:text-[#EAEAEA] border border-[rgba(234,234,234,0.12)] bg-[#191919] rounded-[2px] inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+              >
+                <svg data-hero-copy-icon class="size-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+                  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+                </svg>
+                <svg data-hero-check-icon class="size-3.5 text-[#34D399] hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M20 6 9 17l-5-5" />
+                </svg>
+                <span data-hero-copy-label>{t.hero.copyCmd}</span>
+              </button>
+              <span data-hero-copy-live class="sr-only" aria-live="polite"></span>
+            </div>
+
+            <p class="hidden lg:block mt-8 font-mono text-[11px] text-[#8E8E98]">
+              {t.hero.scrollCue}
+            </p>
+          </div>
+
+          <!-- Mobile Hero Visual (< 1024px) -->
+          <div class="lg:hidden mt-6 -mx-5 sm:mx-0 border-y sm:border border-[rgba(234,234,234,0.10)] bg-[#0C0C0C]">
+            <img
+              src={hero1280}
+              srcset={heroSrcSet}
+              sizes="(max-width: 1023px) 100vw, 64vw"
+              alt={t.hero.altHeroImage}
+              width="1280"
+              height="800"
+              fetchpriority="high"
+              decoding="sync"
+              class="w-full aspect-[16/10] object-cover block"
+            />
+          </div>
+        </div>
+      </section>
+
+      <div class="hidden lg:block">
+        <!-- SCENE 03: PRODUCT REVEAL -->
+        <section class="min-h-[80dvh] flex items-center">
+          <div class="mx-auto max-w-[1360px] w-full safe-px py-16">
+            <div class="max-w-[440px] border border-[rgba(234,234,234,0.12)] bg-[#0C0C0C]/85 backdrop-blur-md p-6 pointer-events-auto">
+              <p class="font-mono text-xs text-[#FF8B42] mb-2">{t.reveal.eyebrow}</p>
+              <h2 class="text-2xl font-semibold tracking-[-0.025em] text-[#EAEAEA] mb-3">
+                {t.reveal.headline}
+              </h2>
+              <p class="text-sm leading-relaxed text-[#A1A1AA] mb-5">
+                {t.reveal.body}
+              </p>
+              <div class="grid grid-cols-2 border-t border-l border-[rgba(234,234,234,0.10)]">
+                {t.reveal.metrics.map((m) => (
+                  <div class="border-r border-b border-[rgba(234,234,234,0.10)] p-3 bg-[#141414]/80">
+                    <div class="font-mono text-sm font-semibold text-[#EAEAEA] tabular-nums">
+                      {m.value}
+                    </div>
+                    <div class="font-mono text-[11px] text-[#8E8E98] mt-0.5">
+                      {m.label}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- SCENE 04: INSIDE THE TERMINAL -->
+        <section class="min-h-[82dvh] flex items-center">
+          <div class="mx-auto max-w-[1360px] w-full safe-px py-12">
+            <div class="max-w-[430px] border border-[rgba(234,234,234,0.14)] bg-[#0C0C0C]/92 p-5 pointer-events-auto">
+              <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+                <p class="font-mono text-xs text-[#FF8B42]">{t.inside.eyebrow}</p>
+                <span class="inline-flex items-center gap-1.5 font-mono text-[11px] font-medium tracking-[0.04em] px-2.5 py-1 rounded-[2px] border border-[rgba(255,90,31,0.40)] bg-[rgba(255,90,31,0.12)] text-[#FF8B42] transition-colors">
+                  {t.inside.badge}
+                </span>
+              </div>
+              <h2 class="text-xl font-semibold tracking-[-0.025em] text-[#EAEAEA] mb-2">
+                {t.inside.headline}
+              </h2>
+              <p class="text-xs leading-relaxed text-[#A1A1AA] mb-4">{t.inside.body}</p>
+              <div class="grid grid-cols-1 gap-px bg-[rgba(234,234,234,0.10)] border border-[rgba(234,234,234,0.10)]">
+                {t.inside.items.map((item) => (
+                  <div class="bg-[#141414] px-3 py-2.5">
+                    <code class="font-mono text-xs text-[#EAEAEA] block mb-0.5">
+                      <span class="text-[#FF5A1F] mr-1.5">$</span>
+                      {item.cmd}
+                    </code>
+                    <p class="text-[11px] text-[#8E8E98]">{item.note}</p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- SCENE 05: ARCHITECTURE (DIRECTION B EXPLODED STACK) -->
+        <section id="architecture" class="min-h-[105dvh] flex items-center">
+          <div class="mx-auto max-w-[1360px] w-full safe-px py-16">
+            <div class="max-w-[470px] border border-[rgba(234,234,234,0.14)] bg-[#0C0C0C]/92 backdrop-blur-md p-6 pointer-events-auto">
+              <div class="flex items-center justify-between gap-3 mb-2">
+                <p class="font-mono text-xs text-[#FF8B42]">{t.architecture.eyebrow}</p>
+                <button
+                  type="button"
+                  data-arch-explode
+                  class="inline-flex items-center justify-center gap-2 whitespace-nowrap text-xs font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-[#FF8B42] focus-visible:outline-offset-[3px] cursor-pointer rounded-[2px] bg-[#191919] text-[#EAEAEA] border border-[rgba(234,234,234,0.12)] hover:border-[rgba(255,90,31,0.40)] hover:bg-[#1F1F23] min-h-8 px-3"
+                >
+                  <svg class="size-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z" />
+                    <path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65" />
+                    <path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65" />
+                  </svg>
+                  <span data-arch-explode-label>{t.architecture.toggleAssembled}</span>
+                </button>
+              </div>
+
+              <h2 class="text-2xl font-semibold tracking-[-0.025em] text-[#EAEAEA] mb-2">
+                {t.architecture.headline}
+              </h2>
+              <p class="text-sm text-[#A1A1AA] mb-4">{t.architecture.body}</p>
+
+              <div class="flex flex-col border border-[rgba(234,234,234,0.10)] divide-y divide-[rgba(234,234,234,0.10)] mb-4">
+                {ARCHITECTURE_LAYERS.map((layer, idx) => {
+                  const active = idx === 0;
+                  return (
+                    <button
+                      type="button"
+                      data-arch-layer={idx}
+                      aria-pressed={active ? "true" : "false"}
+                      class={cn(
+                        "text-left px-3.5 py-3 flex items-center justify-between gap-3 transition-colors cursor-pointer",
+                        active
+                          ? "bg-[rgba(255,90,31,0.12)] text-[#EAEAEA]"
+                          : "bg-[#141414] text-[#A1A1AA] hover:bg-[#191919] hover:text-[#EAEAEA]"
+                      )}
+                    >
+                      <div class="flex items-center gap-3 min-w-0">
+                        <span
+                          data-arch-layer-index
+                          class={cn(
+                            "font-mono text-xs px-1.5 py-0.5 border rounded-[2px]",
+                            active
+                              ? "border-[#FF5A1F] text-[#FF8B42]"
+                              : "border-[rgba(234,234,234,0.14)] text-[#8E8E98]"
+                          )}
+                        >
+                          {layer.index}
+                        </span>
+                        <span class="text-sm font-medium truncate">
+                          {layer.title[locale]}
+                        </span>
+                      </div>
+                      <span class="font-mono text-[11px] text-[#8E8E98] shrink-0">
+                        {layer.modulePaths[0].split("/").pop()}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div class="border border-[rgba(255,90,31,0.30)] bg-[#141414] p-3.5">
+                <div data-arch-detail-title class="font-mono text-xs text-[#FF8B42] mb-1">
+                  {activeLayerSpec.index} · {activeLayerSpec.title[locale]}
+                </div>
+                <p data-arch-detail-summary class="text-xs text-[#EAEAEA] leading-relaxed mb-2">
+                  {activeLayerSpec.summary[locale]}
+                </p>
+                <p data-arch-detail-invariant class="font-mono text-[11px] text-[#34D399]">
+                  {activeLayerSpec.invariant[locale]}
+                </p>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- SCENE 06 / SCENE A: REASSEMBLY & RETURN -->
+        <section class="min-h-[60dvh] flex items-center">
+          <div class="mx-auto max-w-[1360px] w-full safe-px py-12">
+            <div class="max-w-[460px] border border-[rgba(234,234,234,0.12)] bg-[#0C0C0C]/88 backdrop-blur-md p-6 pointer-events-auto">
+              <p class="font-mono text-xs text-[#FF8B42] mb-2">{t.reassembly.eyebrow}</p>
+              <h2 class="text-2xl font-semibold tracking-[-0.025em] text-[#EAEAEA] mb-2">
+                {t.reassembly.headline}
+              </h2>
+              <p class="text-sm text-[#A1A1AA] leading-relaxed">{t.reassembly.body}</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- SCENE B: APPROACH TRANSITION -->
+        <div class="min-h-[45dvh]" aria-hidden="true"></div>
+      </div>
+
+      <div class="lg:hidden">
+        <!-- Mobile Metrics & Inside Terminal -->
+        <section class="safe-px py-10 border-b border-[rgba(234,234,234,0.10)]">
+          <p class="font-mono text-xs text-[#FF8B42] mb-2">{t.reveal.eyebrow}</p>
+          <h2 class="text-xl font-semibold tracking-[-0.02em] text-[#EAEAEA] mb-3">
+            {t.reveal.headline}
+          </h2>
+          <p class="text-sm text-[#A1A1AA] mb-5">{t.reveal.body}</p>
+          <div class="grid grid-cols-2 border-t border-l border-[rgba(234,234,234,0.10)]">
+            {t.reveal.metrics.map((m) => (
+              <div class="border-r border-b border-[rgba(234,234,234,0.10)] p-3 bg-[#141414]">
+                <div class="font-mono text-sm font-semibold text-[#EAEAEA] tabular-nums">
+                  {m.value}
+                </div>
+                <div class="font-mono text-[11px] text-[#8E8E98] mt-0.5">{m.label}</div>
+              </div>
+            ))}
+          </div>
+        </section>
+
+        <!-- Mobile Architecture -->
+        <section id="architecture-mobile" class="safe-px py-10 border-b border-[rgba(234,234,234,0.10)]">
+          <div class="flex items-center justify-between gap-2 mb-2">
+            <p class="font-mono text-xs text-[#FF8B42]">{t.architecture.eyebrow}</p>
+            <button
+              type="button"
+              data-mobile-arch-toggle
+              data-label-assembled={t.architecture.toggleAssembled}
+              data-label-exploded={t.architecture.toggleExploded}
+              class="inline-flex items-center justify-center gap-2 whitespace-nowrap text-xs font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-[#FF8B42] focus-visible:outline-offset-[3px] cursor-pointer rounded-[2px] bg-[#191919] text-[#EAEAEA] border border-[rgba(234,234,234,0.12)] hover:border-[rgba(255,90,31,0.40)] hover:bg-[#1F1F23] min-h-8 px-3"
+            >
+              <svg class="size-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z" />
+                <path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65" />
+                <path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65" />
+              </svg>
+              <span data-mobile-arch-label>{t.architecture.toggleAssembled}</span>
+            </button>
+          </div>
+          <h2 class="text-xl font-semibold tracking-[-0.02em] text-[#EAEAEA] mb-3">
+            {t.architecture.headline}
+          </h2>
+          <p class="text-sm text-[#A1A1AA] mb-5">{t.architecture.body}</p>
+
+          <div class="border border-[rgba(234,234,234,0.10)] mb-5 bg-[#0C0C0C]">
+            <img
+              data-mobile-arch-img
+              src={exploded1280}
+              srcset={explodedSrcSet}
+              sizes="(max-width: 1023px) 100vw, 64vw"
+              data-exploded-src={exploded1280}
+              data-exploded-srcset={explodedSrcSet}
+              data-exploded-alt={t.architecture.altExploded}
+              data-hero-src={hero1280}
+              data-hero-srcset={heroSrcSet}
+              data-hero-alt={t.architecture.altAssembled}
+              alt={t.architecture.altExploded}
+              width="1280"
+              height="800"
+              loading="lazy"
+              decoding="async"
+              class="w-full aspect-[16/10] object-cover block"
+            />
+          </div>
+
+          <div class="flex flex-col border border-[rgba(234,234,234,0.10)] divide-y divide-[rgba(234,234,234,0.10)]">
+            {ARCHITECTURE_LAYERS.map((layer) => (
+              <div class="p-3.5 bg-[#141414]">
+                <div class="flex items-center gap-2 mb-1">
+                  <span class="font-mono text-[11px] text-[#FF8B42] border border-[rgba(255,90,31,0.38)] px-1.5 py-0.5">
+                    {layer.index}
+                  </span>
+                  <span class="text-sm font-medium text-[#EAEAEA]">
+                    {layer.title[locale]}
+                  </span>
+                </div>
+                <p class="text-xs text-[#A1A1AA] mb-1.5">{layer.summary[locale]}</p>
+                <p class="font-mono text-[11px] text-[#34D399]">{layer.invariant[locale]}</p>
+              </div>
+            ))}
+          </div>
+        </section>
+      </div>
+
+      <section
+        id="workbench"
+        class="scroll-mt-20 safe-px py-12 border-y border-white/10 lg:border-0 lg:py-0 lg:min-h-[155dvh]"
+      >
+        <div data-workbench-inner class="mx-auto max-w-[1360px] w-full lg:pb-6 lg:pt-20">
+          <div class="w-fit max-w-[540px] lg:border-l-2 lg:border-l-[#FF5A1F] lg:pl-4 lg:bg-[#0C0C0C]/90 lg:py-2 lg:pr-4">
+            <p class="font-mono text-xs text-[#FF8B42] mb-1">{t.workbench.eyebrow}</p>
+            <h2 class="text-[clamp(1.5rem,2.5vw,2.1rem)] font-semibold tracking-[-0.025em] text-[#EAEAEA] mb-1.5">
+              {t.workbench.headline}
+            </h2>
+            <p class="text-sm text-[#A1A1AA] leading-relaxed">{t.workbench.body}</p>
+            <div class="mt-2 flex items-center flex-wrap gap-x-4">
+              <a href={switchLocaleHref} hreflang={locale === "en" ? "tr" : "en"} aria-label={t.nav.ariaSwitchLang} class="pointer-events-auto inline-flex items-center min-h-9 text-xs text-[#FF8B42] underline underline-offset-4">
+                {t.langLabel}
+              </a>
+              <button type="button" data-desktop-open-terminal class="pointer-events-auto hidden lg:inline-flex items-center min-h-9 text-xs text-[#FF8B42] underline underline-offset-4 cursor-pointer">
+                {t.workbench.openTerminal}
+              </button>
+            </div>
+          </div>
+
+          <div data-framed-terminal-wrap class="pointer-events-auto mt-4">
+            <FramedTerminal locale={locale} />
+          </div>
+
+          <noscript>
+            <p class="mt-4 text-sm text-[#A1A1AA]">
+              {locale === "tr" ? "Etkileşimli demo için JavaScript gerekir." : "The interactive demo requires JavaScript."}
+            </p>
+          </noscript>
+        </div>
+      </section>
+
+      <div data-desktop-bottom-spacer class="hidden lg:block min-h-[95dvh]" aria-hidden="true"></div>
+    </div>
+  </div>
+</div>
+
+<!-- LOWER SECTION: SHARP HAIRLINE ARCHITECTURAL CAPABILITIES GRID -->
+<section
+  id="capabilities"
+  class="border-t border-[rgba(234,234,234,0.10)] bg-[#0C0C0C] py-20 md:py-24"
+>
+  <div class="mx-auto max-w-[1360px] safe-px">
+    <div class="max-w-[640px] mb-10">
+      <p class="font-mono text-xs text-[#FF8B42] mb-2">{t.capabilities.eyebrow}</p>
+      <h2 class="text-[clamp(1.625rem,3vw,2.375rem)] font-semibold tracking-[-0.025em] text-[#EAEAEA]">
+        {t.capabilities.headline}
+      </h2>
+    </div>
+
+    <div class="grid grid-cols-1 md:grid-cols-2 border-t border-l border-[rgba(234,234,234,0.10)]">
+      {
+        t.capabilities.cards.map((card) => (
+          <article class="border-r border-b border-[rgba(234,234,234,0.10)] bg-[#141414]/70 p-6 md:p-8 flex flex-col justify-between gap-6">
+            <div>
+              <p class="font-mono text-[11px] text-[#FF8B42] mb-2.5">{card.tag}</p>
+              <h3 class="text-lg font-semibold text-[#EAEAEA] mb-2.5 tracking-[-0.015em]">
+                {card.title}
+              </h3>
+              <p class="text-sm text-[#A1A1AA] leading-relaxed">{card.body}</p>
+            </div>
+            <div class="border border-[rgba(234,234,234,0.10)] bg-[#0C0C0C] px-3.5 py-2.5 font-mono text-xs text-[#EAEAEA] wrap-anywhere">
+              <span class="text-[#FF5A1F] mr-2">$</span>
+              {card.code}
+            </div>
+          </article>
+        ))
+      }
+    </div>
+  </div>
+</section>
+
+<!-- SCENE 08: NEXT ACTION (INSTALLATION, DOCUMENTATION, GITHUB, COMMAND REFERENCE) -->
+<section
+  id="install"
+  class="border-t border-[rgba(234,234,234,0.10)] bg-[#0C0C0C] py-20 md:py-24"
+>
+  <div class="mx-auto max-w-[1360px] safe-px">
+    <div class="grid grid-cols-1 lg:grid-cols-[1fr_1.15fr] gap-10 lg:gap-14 items-start">
+      <div>
+        <p class="font-mono text-xs text-[#FF8B42] mb-2">{t.nextAction.eyebrow}</p>
+        <h2 class="text-[clamp(1.625rem,3vw,2.375rem)] font-semibold tracking-[-0.025em] text-[#EAEAEA] mb-3">
+          {t.nextAction.headline}
+        </h2>
+        <p class="text-base text-[#A1A1AA] leading-relaxed mb-7">{t.nextAction.body}</p>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 border-t border-l border-[rgba(234,234,234,0.10)]">
+          <a
+            href={docsPath}
+            class="border-r border-b border-[rgba(234,234,234,0.10)] bg-[#141414] hover:bg-[#191919] p-4 flex items-center justify-between text-sm font-medium text-[#EAEAEA] transition-colors"
+          >
+            <span>{t.nextAction.links.docs}</span>
+            <span class="font-mono text-xs text-[#FF8B42]">-&gt;</span>
+          </a>
+          <a
+            href={commandsPath}
+            class="border-r border-b border-[rgba(234,234,234,0.10)] bg-[#141414] hover:bg-[#191919] p-4 flex items-center justify-between text-sm font-medium text-[#EAEAEA] transition-colors"
+          >
+            <span>{t.nextAction.links.commands}</span>
+            <span class="font-mono text-xs text-[#FF8B42]">-&gt;</span>
+          </a>
+          <a
+            href="https://github.com/MacallanTheRoot/ctfshitcli"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="border-r border-b border-[rgba(234,234,234,0.10)] bg-[#141414] hover:bg-[#191919] p-4 flex items-center justify-between text-sm font-medium text-[#EAEAEA] transition-colors"
+          >
+            <span>{t.nextAction.links.github}</span>
+            <span class="font-mono text-xs text-[#FF8B42]">↗</span>
+          </a>
+          <a
+            href={installPath}
+            class="border-r border-b border-[rgba(234,234,234,0.10)] bg-[rgba(255,90,31,0.12)] hover:bg-[rgba(255,90,31,0.20)] p-4 flex items-center justify-between text-sm font-semibold text-[#EAEAEA] transition-colors"
+          >
+            <span>{t.nextAction.links.install}</span>
+            <span class="font-mono text-xs text-[#FF5A1F]" aria-hidden="true">-&gt;</span>
+          </a>
+        </div>
+      </div>
+
+      <div>
+        <h3 class="font-mono text-xs text-[#A1A1AA] mb-3">{t.nextAction.installTitle}</h3>
+        <InstallCopyBlock
+          steps={t.nextAction.installSteps}
+          copyLabel={t.nextAction.copyAll}
+          copiedLabel={t.nextAction.copied}
+          copyFailedLabel={t.workbench.copyFailed}
+        />
+      </div>
+    </div>
+  </div>
+</section>

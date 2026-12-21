@@ -1,0 +1,123 @@
+---
+import { COPY, type Locale } from "../../data/i18n";
+import { DOC_PAGES, type DocPageSpec } from "../../data/docs";
+import { withBase } from "../../lib/utils";
+import DocsSidebar from "./DocsSidebar.astro";
+import { DocsSearch } from "./DocsSearch";
+import CopyCodeBlock from "./CopyCodeBlock.astro";
+
+interface Props {
+  locale: Locale;
+  doc: DocPageSpec;
+}
+
+const { locale, doc } = Astro.props;
+const t = COPY[locale];
+const docsPrefix = locale === "en" ? "/docs" : "/tr/docs";
+const idx = DOC_PAGES.findIndex((d) => d.slug === doc.slug);
+const prevDoc = idx > 0 ? DOC_PAGES[idx - 1] : null;
+const nextDoc = idx >= 0 && idx < DOC_PAGES.length - 1 ? DOC_PAGES[idx + 1] : null;
+---
+
+<section class="pt-28 pb-20 safe-px mx-auto max-w-[1360px]">
+  <nav aria-label={t.nav.ariaBreadcrumb} class="font-mono text-xs text-[#8E8E98] mb-6 flex items-center gap-2 flex-wrap">
+    <a href={withBase(locale === "en" ? "/" : "/tr/")} class="hover:text-[#EAEAEA]">
+      CtfShitCli
+    </a>
+    <span>/</span>
+    <a href={withBase(`${docsPrefix}/`)} class="hover:text-[#EAEAEA]">
+      {t.nav.docs}
+    </a>
+    <span>/</span>
+    <span class="text-[#FF8B42]">{doc.title[locale]}</span>
+  </nav>
+
+  <div class="flex flex-col lg:flex-row gap-10 items-start">
+    <DocsSidebar locale={locale} activeSlug={doc.slug} />
+
+    <article class="flex-1 min-w-0 w-full">
+      <DocsSearch client:load locale={locale} />
+
+      <h1 class="text-[clamp(2rem,4vw,2.75rem)] font-semibold tracking-[-0.03em] text-[#EAEAEA] mb-3">
+        {doc.title[locale]}
+      </h1>
+      <p class="text-base text-[#A1A1AA] mb-8">{doc.summary[locale]}</p>
+
+      <!-- On-page Table of Contents -->
+      <div class="border border-[rgba(234,234,234,0.10)] bg-[#141414]/60 p-4 mb-10">
+        <div class="font-mono text-[11px] text-[#8E8E98] mb-2">{t.subpages.docsTocTitle}</div>
+        <ul class="flex flex-wrap gap-x-6 gap-y-1.5 text-sm">
+          {
+            doc.sections.map((s) => (
+              <li>
+                <a href={`#${s.id}`} class="text-[#A1A1AA] hover:text-[#FF8B42] transition-colors">
+                  {s.heading[locale]}
+                </a>
+              </li>
+            ))
+          }
+        </ul>
+      </div>
+
+      <div class="space-y-10">
+        {
+          doc.sections.map((sec) => (
+            <section id={sec.id} class="scroll-mt-24 border-t border-[rgba(234,234,234,0.10)] pt-6">
+              <h2 class="text-xl font-semibold text-[#EAEAEA] mb-3 flex items-center gap-2">
+                <a href={`#${sec.id}`} class="hover:text-[#FF8B42] transition-colors">
+                  {sec.heading[locale]}
+                </a>
+              </h2>
+              <div class="space-y-3 wrap-anywhere text-sm md:text-base text-[#A1A1AA] leading-relaxed mb-4">
+                {sec.body[locale].map((para) => <p>{para}</p>)}
+              </div>
+              {sec.links && (
+                <ul class="flex flex-wrap gap-x-5 gap-y-2 mb-4 text-sm">
+                  {sec.links.map(({ href, label }) => (
+                    <li><a href={href.startsWith("/") ? withBase(href) : href} class="text-[#FF8B42] underline underline-offset-4">{label[locale]}</a></li>
+                  ))}
+                </ul>
+              )}
+              {sec.code && (
+                <CopyCodeBlock
+                  code={sec.code}
+                  copyLabel={t.hero.copyCmd}
+                  copiedLabel={t.hero.copied}
+                  copyFailedLabel={t.workbench.copyFailed}
+                />
+              )}
+            </section>
+          ))
+        }
+      </div>
+
+      <!-- Prev / Next Navigation -->
+      <div class="mt-14 pt-6 border-t border-[rgba(234,234,234,0.10)] grid grid-cols-1 sm:grid-cols-2 gap-4">
+        {
+          prevDoc ? (
+            <a
+              href={withBase(`${docsPrefix}/${prevDoc.slug}/`)}
+              class="border border-[rgba(234,234,234,0.12)] bg-[#141414] hover:bg-[#191919] p-4"
+            >
+              <div class="font-mono text-[11px] text-[#8E8E98] mb-1">&lt;- {t.subpages.docsPrev}</div>
+              <div class="text-sm font-medium text-[#EAEAEA]">{prevDoc.title[locale]}</div>
+            </a>
+          ) : (
+            <div />
+          )
+        }
+        {
+          nextDoc && (
+            <a
+              href={withBase(`${docsPrefix}/${nextDoc.slug}/`)}
+              class="border border-[rgba(234,234,234,0.12)] bg-[#141414] hover:bg-[#191919] p-4 sm:text-right"
+            >
+              <div class="font-mono text-[11px] text-[#8E8E98] mb-1">{t.subpages.docsNext} -&gt;</div>
+              <div class="text-sm font-medium text-[#EAEAEA]">{nextDoc.title[locale]}</div>
+            </a>
+          )
+        }
+      </div>
+    </article>
+  </div>
+</section>

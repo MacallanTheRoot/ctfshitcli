@@ -1,0 +1,21 @@
+---
+import BaseLayout from "../../layouts/BaseLayout.astro";
+import HomeExperience from "../../components/hero/HomeExperience.astro";
+import { withBase } from "../../lib/utils";
+---
+
+<BaseLayout
+  locale="tr"
+  title="CtfShitCli — CTF çalışma alanınız terminalde"
+  description="CTFd görevlerini düzenleyin, çevrimdışı arayın, takımın ilerlemesini inceleyin ve rapor alın. Terminal demosunu deneyin ve GitHub’dan kurun."
+>
+  <link
+    slot="head"
+    rel="preload"
+    as="image"
+    imagesrcset={`${withBase("/images/fallback_hero_800.webp")} 800w, ${withBase("/images/fallback_hero.webp")} 1280w`}
+    imagesizes="(max-width: 1023px) 100vw, 64vw"
+    fetchpriority="high"
+  />
+  <HomeExperience locale="tr" />
+</BaseLayout>

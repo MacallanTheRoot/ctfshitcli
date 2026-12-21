@@ -1,0 +1,68 @@
+---
+import { COPY, RELEASE_URL, type Locale } from "../../data/i18n";
+import { withBase } from "../../lib/utils";
+
+interface Props {
+  locale: Locale;
+  routeSuffix?: string;
+}
+
+const { locale, routeSuffix = "" } = Astro.props;
+const t = COPY[locale];
+const switchLocalePath =
+  locale === "en"
+    ? withBase(routeSuffix ? `/tr/${routeSuffix}/` : "/tr/")
+    : withBase(routeSuffix ? `/${routeSuffix}/` : "/");
+const route = (slug: string) =>
+  locale === "en" ? withBase(`/${slug}/`) : withBase(`/tr/${slug}/`);
+---
+
+<footer class="border-t border-[rgba(234,234,234,0.10)] bg-[#0C0C0C] py-12">
+  <div class="mx-auto max-w-[1360px] safe-px flex flex-col md:flex-row items-start md:items-center justify-between gap-6">
+    <div class="flex flex-col gap-1.5">
+      <div class="flex items-center gap-2.5">
+        <span class="font-semibold text-[#EAEAEA] tracking-[-0.02em]">CtfShitCli</span>
+        <a href={RELEASE_URL} class="font-mono text-xs text-[#FF8B42] hover:underline">v3.0.0</a>
+      </div>
+      <p class="text-sm text-[#A1A1AA]">{t.footer.tagline}</p>
+      <p class="font-mono text-xs text-[#8E8E98]">{t.footer.license} · {t.footer.sourceNote}</p>
+    </div>
+
+    <nav aria-label={t.nav.ariaFooter} class="flex flex-wrap items-center gap-5 text-sm">
+      <a href={route("features")} class="text-[#A1A1AA] hover:text-[#EAEAEA] transition-colors">
+        {t.footer.features}
+      </a>
+      <a href={route("architecture")} class="text-[#A1A1AA] hover:text-[#EAEAEA] transition-colors">
+        {t.footer.architecture}
+      </a>
+      <a href={route("install")} class="text-[#A1A1AA] hover:text-[#EAEAEA] transition-colors">
+        {t.nav.install}
+      </a>
+      <a href={route("docs")} class="text-[#A1A1AA] hover:text-[#EAEAEA] transition-colors">
+        {t.nav.docs}
+      </a>
+      <a href={route("commands")} class="text-[#A1A1AA] hover:text-[#EAEAEA] transition-colors">
+        {t.nav.commands}
+      </a>
+      <a href={route("faq")} class="text-[#A1A1AA] hover:text-[#EAEAEA] transition-colors">
+        {t.footer.faq}
+      </a>
+      <a
+        href="https://github.com/MacallanTheRoot/ctfshitcli"
+        target="_blank"
+        rel="noopener noreferrer"
+        class="text-[#A1A1AA] hover:text-[#EAEAEA] transition-colors"
+      >
+        {t.nav.github}
+      </a>
+      <a
+        href={switchLocalePath}
+        aria-label={t.nav.ariaSwitchLang}
+        hreflang={locale === "en" ? "tr" : "en"}
+        class="font-mono text-xs text-[#EAEAEA] border border-[rgba(234,234,234,0.14)] bg-[#141414] px-2.5 py-1 rounded-[2px] hover:border-[rgba(255,90,31,0.4)] transition-colors"
+      >
+        {t.langLabel}
+      </a>
+    </nav>
+  </div>
+</footer>
