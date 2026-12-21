@@ -88,6 +88,9 @@ def test_cli_add_inside_and_outside_workspace(
     assert res_ok.exit_code == 0
     meta = json.loads((temp_workspace / "web" / "easy-sqli" / ".challenge.json").read_text(encoding="utf-8"))
     assert meta["id"] == 7
+    challenge = temp_workspace / "web" / "easy-sqli"
+    assert (challenge / "challenge.txt").is_file()
+    assert not list(challenge.glob("*.py"))
     assert meta["points"] == 200
 
     # Invalid single-segment path

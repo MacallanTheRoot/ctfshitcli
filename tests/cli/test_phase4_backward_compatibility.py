@@ -63,8 +63,6 @@ def test_phase4_entrypoints_commands_and_banner_compatibility(
         "import",
         "watch",
         "sync",
-        "script",
-        "ai",
         "doctor",
         "status",
         "stats",
@@ -83,8 +81,6 @@ def test_phase4_entrypoints_commands_and_banner_compatibility(
         "hint": ["list", "unlock"],
         "export": ["writeups", "workspace"],
         "import": ["workspace"],
-        "script": ["list", "generate"],
-        "ai": ["analyze"],
         "profile": ["list", "show", "add", "use", "remove"],
     }
     assert cli.commands["scrape"].hidden is True

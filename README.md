@@ -5,7 +5,7 @@
 <a id="english"></a>
 # CSC - CtfShitCli v3.0
 
-The ultimate CTFd Swiss Army Knife CLI designed for security researchers, CTF competitors, and team leads. Stop navigating clunky web interfaces during time-critical events—manage your entire CTF workflow directly from the terminal.
+CtfShitCli is a bilingual terminal workspace for CTF events, offline challenge browsing, team statistics, and local reports. [Interactive website and documentation](https://macallantheroot.github.io/ctfshitcli/).
 
 ![Version](https://img.shields.io/badge/version-v3.0-blue?style=for-the-badge)
 ![License](https://img.shields.io/badge/license-MIT-green?style=for-the-badge)
@@ -13,19 +13,6 @@ The ultimate CTFd Swiss Army Knife CLI designed for security researchers, CTF co
 ![Click](https://img.shields.io/badge/click-8.1%2B-orange?style=for-the-badge)
 
 ## 🚀 Core Modules & Features
-
-### 🧠 Autonomous AI Analyzer (`ctf ai`)
-When you are stuck on a challenge, run `ctf ai analyze` inside a single challenge directory. It validates the analysis root, collects only bounded eligible source/text files (`.c`, `.py`, `.php`, `.txt`, `.js`, `.go`, `.rs`, `.md`, `.json`), excludes protected workspace files, credential files, hidden directories, symlinks, hardlinks, and heuristic secret matches, displays an outbound-data preview, and requires explicit confirmation before sending context to Google Gemini (`x-goog-api-key` header). Use `--dry-run` for an offline preview or `--yes` for non-interactive authorization.
-
-### 📜 Universal Script Generator (`ctf script`)
-Stop rewriting the same boilerplate code for every competition! The Script Generator provides an arsenal of categorized, ready-to-use scripts:
-- **Web:** Blind SQLi payloads, JWT Forgers, Padding Oracle scripts, SSTI Payload Generators.
-- **Crypto:** RSA solvers, Z3 Theorem Provers, AES ECB Oracle Exploiters.
-- **Pwn:** Standard `ret2libc` ROP skeletons using `pwntools`.
-- **Forensics:** PCAP HTTP & DNS extractors using `scapy`.
-- **OSINT:** Cross-platform username recon & enumeration scripts.
-- **Stego:** LSB Extractors, Exif parsers.
-Run `ctf script list` to see categories, and `ctf script generate <name>` to drop the solver into your current directory.
 
 ### 👁️ Watchdog & Auto Submitter (`ctf watch`)
 Never worry about submitting flags manually again. The daemon runs in the background and watches your workspace for any `flag.txt` creation. It dynamically uses your custom `flag_format` (set via `ctf set flag_format CTF{}`) to parse the flag using regex, submits it to the CTFd API, logs the attempt locally, and can even trigger a **Discord Webhook** notification to alert your team!
@@ -35,8 +22,8 @@ Downloading attachments is asynchronous, memory-efficient, and enforces trusted-
 
 ### 🏗️ Deterministic Workspace Manager
 - **`ctf init`:** Initializes a local SQLite cache and `.ctf_config.json`.
-- **`ctf set`:** Dynamically update your configurations like `ctf set flag_format CTF{}` or `ctf set llm_api_key AIza...` without touching files.
-- **`ctf add`:** Instantly scaffold a challenge directory (`web/easy-sqli`) with a clean `challenge.txt` setup, ready for action.
+- **`ctf set`:** Dynamically update your configurations like `ctf set flag_format CTF{}` or `ctf set max_retries 2` without touching files.
+- **`ctf add`:** Instantly scaffold a challenge directory (`misc/first-task`) with a clean `challenge.txt` setup, ready for action.
 
 ### 📊 Live Tracking, Local Statistics & Reporting
 - **`ctf track`:** Launch a live scoreboard polling tracker in your terminal.
@@ -56,14 +43,13 @@ Downloading attachments is asynchronous, memory-efficient, and enforces trusted-
 
 ## 📦 Installation
 
+Install the wheel from [GitHub Releases](https://github.com/MacallanTheRoot/ctfshitcli/releases/tag/v3.0.0) with Python 3.9 or newer.
+
 ```bash
-git clone https://github.com/MacallanTheRoot/CSL-CtfShitCli.git
-cd CSL-CtfShitCli
-
 python3 -m venv .venv
-source .venv/bin/activate  # Windows: .venv\Scripts\activate
-
-pip install -e .
+source .venv/bin/activate  # Windows PowerShell: .venv\Scripts\Activate.ps1
+python -m pip install https://github.com/MacallanTheRoot/ctfshitcli/releases/download/v3.0.0/csl_ctfshitcli-3.0.0-py3-none-any.whl
+ctf --help
 ```
 
 ## 🎮 CLI Reference
@@ -88,9 +74,6 @@ pip install -e .
 | `ctf status [--json] [--profile <name>]` | Display a read-only summary of local scaffolds vs offline cache. |
 | `ctf profile {list,show,add,use,remove}` | Manage named local CTF workspace references without moving files. |
 | `ctf completion <bash\|zsh\|fish>` | Output a static shell autocompletion script. |
-| `ctf script list` | List built-in CTF automation and solver scripts. |
-| `ctf script generate <name>` | Generate an automation script in the cwd. |
-| `ctf ai analyze [--dry-run] [--yes]` | Privacy-bounded local preview and explicit-consent AI analysis using Google Gemini. |
 | `ctf watch [--all]` | Monitor `flag.txt` files and auto-submit upon changes. |
 | `ctf sync --offline` | Sync the live workspace data to the offline SQLite cache. |
 | `ctf track` | Launch the live scoreboard polling tracker. |
@@ -102,14 +85,13 @@ pip install -e .
 
 - **Credential Redaction:** Sensitive configuration values (`ctf_token`, `llm_api_key`, `discord_webhook_url`, and aliases `token`, `llm`, `discord`) and known token/webhook patterns are masked as `[REDACTED]` in `ctf_client.log`, `ctf set`, and `ctf config` output.
 - **Configuration File Permissions:** On POSIX systems, `.ctf_config.json` is created and updated with `0600` (owner read/write only) permissions and refuses symlink or non-regular file targets. POSIX file permissions are access controls, not encryption at rest, and Windows ACLs behave differently.
-- **Secure Credential Entry:** Prefer `ctf set <key> --prompt` (and `ctf init`'s hidden prompt) when entering API tokens, LLM keys, or Discord webhook URLs so secrets are not echoed or stored in shell history. Positional `ctf set <key> <value>` and `ctf init -t <token>` remain supported for backward compatibility, and arguments passed directly on the command line may be visible in shell history or process listings.
+- **Secure Credential Entry:** Prefer `ctf set <key> --prompt` (and `ctf init`'s hidden prompt) when entering API tokens or Discord webhook URLs so secrets are not echoed or stored in shell history. Positional `ctf set <key> <value>` and `ctf init -t <token>` remain supported for backward compatibility, and arguments passed directly on the command line may be visible in shell history or process listings.
 - **Historical Log Notice:** Existing `ctf_client.log` files created with earlier versions may contain previously logged plaintext credentials. If exposure is suspected, inspect or remove old log files and rotate affected tokens or webhook URLs.
 - **Workspace Path Containment:** `ctf add` validates `<category>/<name>` paths against the trusted workspace root and rejects traversal segments (`..`, `.`), unintended absolute paths, backslashes, control characters, and unsafe symlinks.
 - **Trusted-Origin Attachment Downloads:** `ctf pull` sends CTFd authentication headers only to the configured CTFd origin (`scheme`, canonical `host`, effective `port`), strips credentials and cookies on external URLs and cross-origin redirects (up to 5 hops, rejecting HTTPS-to-HTTP downgrades and restricted local/metadata targets), and preserves signed external CDN query parameters.
 - **Attachment Integrity & Cleanup:** Attachment filenames and destinations are validated against traversal, protected workspace files, intra-batch duplicates, and symlinks/non-regular targets. Streams write to private `0600` temporary `.part` files, enforce finite download budgets (default `256 MiB`/file, `1 GiB` total, `200` files, `300s` per-request deadline; customizable via `--max-file-mb`, `--max-total-mb`), and atomically replace targets on completion, preserving existing file permissions on overwrite and cleaning up partial files on failure.
 - **Safe Archive Extraction & Resource Limits:** `ctf pull --extract` supports `.zip`, `.tar.gz`, `.tgz`, `.tar.bz2`, and `.tar.xz`, rejecting traversal paths, symlinks, hardlinks, devices, FIFOs, sparse entries, duplicate paths, and collisions with existing or protected workspace files. Default extraction limits cap archives at `256 MiB` compressed input, `1,000` members, `100 MiB` per file, `256 MiB` total extracted (`--max-extract-mb`), path depth `32`, and `100x` compression ratio above `1 MiB`. TAR metadata is iterated incrementally up to the member cap, whereas Python's `zipfile` parses the ZIP central directory when opening (bounded by the compressed archive size cap). Failed or rejected extractions retain the archive and do not commit partial files; these protections do not constitute OS-level sandboxing of extracted file contents.
-- **External AI Data Privacy & Resource Limits (`ctf ai analyze`):** AI analysis validates a challenge-level root (refusing `$HOME`, `/`, workspace roots, category containers, and unrelated git repos), excludes protected app files (`.ctf_config.json`, `.challenge.json`, `flags.csv`, `flag.txt`, `attempts.json`, `ctf_client.log`, `ctf_cache.db`), credential files/hidden directories (`.env*`, `.git/`, `.ssh/`, keys/certs), symlinks, hardlinks, and files matching heuristic secret patterns (heuristics cannot guarantee detection of every unknown secret). Reads are bounded (`64 KiB`/file, `256 KiB` context, `384 KiB` JSON payload, `50` files, `2,000` entries, depth `16`), and model discovery/generation is capped (`3` fallbacks, `512 KiB` discovery / `1 MiB` generation response, `90s` deadline). Selected data is previewed locally and transmitted to `https://generativelanguage.googleapis.com` (`x-goog-api-key` header, redirects rejected) only after explicit confirmation (default decline; non-interactive runs require `--yes`; `--dry-run` is 100% offline). Model output is untrusted text rendered with terminal control characters stripped and hyperlinks disabled.
-- **Discord Webhook, API Retry & Script Safety:** `discord_webhook_url` requires an HTTPS Discord webhook endpoint (`discord.com` / `discordapp.com` / `canary.discord.com` / `ptb.discord.com`), disables redirects and `@everyone`/`@here` mentions (`allowed_mentions: {"parse": []}`), enforces a finite `10s` deadline, bounds outbound payloads (`8 KiB`) and error reads (`4 KiB`), redacts submitted flags and webhook URLs from logs, and supports `discord_include_flag` (via `ctf set discord_include_flag false`) to omit the flag spoiler from Discord embeds. CTFd API requests disable redirects, bound decoded JSON responses (`2 MiB` standard, `10 MiB` collections, `64 KiB` errors, JSON depth `64`), enforce monotonic operation deadlines, validate `Retry-After` headers safely, and run `1 + max_retries` attempts for idempotent `GET`/`HEAD`/`OPTIONS` requests while never automatically replaying non-idempotent `POST` requests (`ctf submit`, `ctf hint unlock`). `ctf script generate` returns a non-zero exit code on failure and refuses to overwrite existing files or symlinks unless `--force` is passed.
+- **Discord Webhook, API Retry:** `discord_webhook_url` requires an HTTPS Discord webhook endpoint (`discord.com` / `discordapp.com` / `canary.discord.com` / `ptb.discord.com`), disables redirects and `@everyone`/`@here` mentions (`allowed_mentions: {"parse": []}`), enforces a finite `10s` deadline, bounds outbound payloads (`8 KiB`) and error reads (`4 KiB`), redacts submitted flags and webhook URLs from logs, and supports `discord_include_flag` (via `ctf set discord_include_flag false`) to omit the flag spoiler from Discord embeds. CTFd API requests disable redirects, bound decoded JSON responses (`2 MiB` standard, `10 MiB` collections, `64 KiB` errors, JSON depth `64`), enforce monotonic operation deadlines, validate `Retry-After` headers safely, and run `1 + max_retries` attempts for idempotent `GET`/`HEAD`/`OPTIONS` requests while never automatically replaying non-idempotent `POST` requests (`ctf submit`, `ctf hint unlock`).
 - **Submission Outcomes, History & Bulk CSV Bounds:** `ctf submit` and `ctf bulk` normalize remote responses (`correct`, `incorrect`, `already_solved`, `paused`, `ratelimited`, `error`, `unknown`), separate remote outcomes from local `.challenge.json`/`attempts.json` persistence, and avoid modifying a mismatched challenge directory when `--id` differs. Local `attempts.json` is bounded (`10 MiB`, `10,000` records, `16 KiB`/record, `200` rendered rows) and `ctf bulk` validates regular CSV files (`1 MiB`, `2,000` visited rows, `500` records, `4,096` field chars, `1,024` flag chars) before any submission. Exit codes distinguish accepted/already-solved (`0`), rejected/all-incorrect/invalid (`1`), paused/rate-limited (`3`), definite API error (`4`), and ambiguous outcome (`5`).
 - **Configuration Consistency & Bounded Writeup Export (`ctf init`, `ctf set`, `ctf export writeups`):** Configuration resolution distinguishes missing files, missing keys, explicit blank values, and malformed/null `.ctf_config.json` files without silently switching events when an explicit `--env` file is missing or invalid; `ctf list --offline` resolves event identity without requiring API credentials and matches `ctf sync --offline`. `ctf set` validates URLs, numeric bounds (`poll_interval` `5–3600`, `api_timeout` `1–120`, `max_retries` `0–10`), `flag_format`, and `discord_webhook_url` before atomic publication. `ctf export writeups` uses bounded `os.scandir()` traversal, rejects symlinks/special files/hardlinks, enforces file/aggregate/output byte budgets, protects workspace files and input sources from overwrite, and publishes atomically (`0600`).
 - **Watch Daemon & Offline Cache Reliability (`ctf watch`, `ctf sync --offline`, `ctf list --offline`):** `ctf watch` validates watch-root containment, rejects symlinks and special files (`O_NOFOLLOW | O_NONBLOCK`), enforces bounded `flag.txt` reads (`64 KiB`), match/queue/dedup caps (`16` matches/event, `1,024` flag chars, `64` pending events/submissions, `2,048` dedup entries), normalizes responses via shared Phase 3B outcomes without automatic `POST` replay, and shuts down tracked async tasks within finite timeouts. `ctf sync --offline` and `ctf list --offline` enforce explicit SQLite transactions/rollbacks, symlink/hardlink/special-file checks on `ctf_cache.db` and sidecars, non-secret event-origin matching, bounded row/byte limits (`5,000` sync / `10,000` stored / `5,000` query rows, `20 MiB` payload, `64 MiB` DB storage), read-only offline listing without network or credentials, and distinct personal vs team solved-state reporting. An active or uncheckpointed WAL is reported as locked until the writer closes or a writable cache command recovers it. Read-only access uses a bounded private SQLite snapshot and requires writable temporary storage even when the workspace is read-only.
@@ -123,7 +105,7 @@ pip install -e .
 <a id="turkce"></a>
 # CSC - CtfShitCli v3.0
 
-Güvenlik araştırmacıları, CTF yarışmacıları ve takım kaptanları için tasarlanmış nihai CTFd İsviçre Çakısı CLI aracı. Zamanın kritik olduğu yarışmalarda hantal web arayüzleriyle uğraşmayı bırakın; tüm CTF iş akışınızı doğrudan terminalden yönetin.
+CtfShitCli, CTF etkinlikleri, çevrimdışı görev tarama, takım istatistikleri ve yerel raporlar için iki dilli bir terminal çalışma alanıdır. [Etkileşimli site ve belgeler](https://macallantheroot.github.io/ctfshitcli/tr/).
 
 ![Sürüm](https://img.shields.io/badge/s%C3%BCr%C3%BCm-v3.0-blue?style=for-the-badge)
 ![Lisans](https://img.shields.io/badge/lisans-MIT-green?style=for-the-badge)
@@ -131,19 +113,6 @@ Güvenlik araştırmacıları, CTF yarışmacıları ve takım kaptanları için
 ![Click](https://img.shields.io/badge/click-8.1%2B-orange?style=for-the-badge)
 
 ## 🚀 Temel Modüller ve Özellikler
-
-### 🧠 Otonom AI Analizörü (`ctf ai`)
-Bir soruda tıkandığınızda tek bir challenge dizini içinde `ctf ai analyze` komutunu çalıştırın. Araç analiz kökünü doğrular, yalnızca sınırlı ve uygun kaynak/metin dosyalarını (`.c`, `.py`, `.php`, `.txt`, `.js`, `.go`, `.rs`, `.md`, `.json`) toplar; korunan çalışma alanı dosyalarını, kimlik bilgisi dosyalarını, gizli dizinleri, sembolik/sabit bağlantıları ve sezgisel (heuristic) gizli anahtar eşleşmelerini hariç tutar, yerel bir önizleme gösterir ve Google Gemini API'ye (`x-goog-api-key` başlığı ile) veri göndermeden önce açık onay ister. Çevrimdışı önizleme için `--dry-run`, etkileşimsiz onay için `--yes` kullanabilirsiniz.
-
-### 📜 Evrensel Script Üretici (`ctf script`)
-Her yarışmada aynı kodları baştan yazmaya son! Evrensel Script Üretici, size kategorize edilmiş bir cephanelik sunar:
-- **Web:** Kör SQLi (Blind SQLi) payloadları, JWT Sahteciliği (Forge), SSTI Payload Jeneratörleri.
-- **Crypto:** RSA çözücüler, Z3 Theorem Prover iskeletleri, AES ECB Oracle exploit taslakları.
-- **Pwn:** `pwntools` tabanlı standart `ret2libc` ROP saldırı iskeletleri.
-- **Forensics:** `scapy` ile otomatik PCAP HTTP ve DNS analizcileri.
-- **OSINT:** Popüler platformlarda (GitHub, Twitter vb.) hızlı username recon betikleri.
-- **Stego:** LSB Çıkarıcılar (Extractor), Exif analizcileri.
-Kategorileri görmek için `ctf script list`, istediğiniz betiği dizine kopyalamak için `ctf script generate <isim>` komutunu kullanın.
 
 ### 👁️ Watchdog ve Otomatik Gönderici (`ctf watch`)
 Flag bulduğunuzda submit etmekle uğraşmayın. Arka planda çalışan bu iblis (daemon), çalışma alanınızı izler. Bir yere `flag.txt` yazıldığı an milisaniyeler içinde Regex ile flag'i yakalar. Hatta `ctf set flag_format CTF{}` komutuyla tanımladığınız özel formatlara dinamik uyum sağlar. Başarılı gönderimleri lokal diske kaydeder ve dilerseniz takımınızın **Discord kanalına anında Webhook** atar!
@@ -153,7 +122,7 @@ Dosya ekleri `aiohttp` ile asenkron olarak indirilir ve güvenilen kaynak (trust
 
 ### 🏗️ Deterministik Çalışma Alanı Yöneticisi
 - **`ctf init`:** Lokal bir SQLite önbelleği ve `.ctf_config.json` başlatır.
-- **`ctf set`:** Dosyalara dokunmadan `flag_format`, `llm_api_key`, `discord_webhook_url` gibi anahtarları canlı olarak günceller.
+- **`ctf set`:** Dosyalara dokunmadan `flag_format`, `max_retries`, `discord_webhook_url` gibi anahtarları canlı olarak günceller.
 - **`ctf add`:** CTFd kategorisine göre temiz bir `challenge.txt` iskeleti oluşturarak ortamı analize hazır hale getirir.
 
 ### 📊 Canlı Takip, Yerel İstatistikler ve Raporlama
@@ -174,14 +143,13 @@ Dosya ekleri `aiohttp` ile asenkron olarak indirilir ve güvenilen kaynak (trust
 
 ## 📦 Kurulum
 
+Python 3.9 veya daha yeni bir sürümle [GitHub Releases](https://github.com/MacallanTheRoot/ctfshitcli/releases/tag/v3.0.0) üzerindeki wheel paketini kurun.
+
 ```bash
-git clone https://github.com/MacallanTheRoot/CSL-CtfShitCli.git
-cd CSL-CtfShitCli
-
 python3 -m venv .venv
-source .venv/bin/activate  # Windows: .venv\Scripts\activate
-
-pip install -e .
+source .venv/bin/activate  # Windows PowerShell: .venv\Scripts\Activate.ps1
+python -m pip install https://github.com/MacallanTheRoot/ctfshitcli/releases/download/v3.0.0/csl_ctfshitcli-3.0.0-py3-none-any.whl
+ctf --help
 ```
 
 ## 🎮 Komut Referansı
@@ -206,9 +174,6 @@ pip install -e .
 | `ctf status [--json] [--profile <ad>]` | Yerel dizinler ve çevrimdışı önbellek özetini gösterir. |
 | `ctf profile {list,show,add,use,remove}` | Dosyaları taşımadan adlandırılmış yerel çalışma alanı profillerini yönetir. |
 | `ctf completion <bash\|zsh\|fish>` | Statik kabuk otomatik tamamlama betiği üretir. |
-| `ctf script list` | CTF'lerde zaman kazandıran hazır otomasyon betiklerini listeler. |
-| `ctf script generate <name>` | Seçilen otomasyon scriptini bulunduğunuz dizine kaydeder. |
-| `ctf ai analyze [--dry-run] [--yes]` | Gizlilik sınırlı yerel önizleme ve açık onaylı Google Gemini analizi yapar. |
 | `ctf watch [--all]` | `flag.txt` dosyalarını izler ve değiştiğinde otomatik gönderir. |
 | `ctf sync --offline` | Çalışma alanı verilerini çevrimdışı önbelleğe eşitler. |
 | `ctf track` | Canlı skor tablosu takip aracını başlatır. |
@@ -220,13 +185,12 @@ pip install -e .
 
 - **Kimlik Bilgisi Maskeleme:** Hassas yapılandırma alanları (`ctf_token`, `llm_api_key`, `discord_webhook_url` ve `token`, `llm`, `discord` takma adları) `ctf_client.log`, `ctf set` ve `ctf config` çıktılarında `[REDACTED]` olarak maskelenir.
 - **Yapılandırma Dosyası İzinleri:** POSIX sistemlerde `.ctf_config.json` dosyası `0600` (yalnızca sahip okuma/yazma) izinleriyle oluşturulur/güncellenir ve sembolik bağlantıları (symlink) reddeder. POSIX izinleri erişim kontrolüdür; durağan şifreleme sağlamaz ve Windows ACL davranışı farklıdır.
-- **Güvenli Gizli Anahtar Girişi:** Token, LLM anahtarı veya Discord webhook URL'si girerken kabuk geçmişinde ve işlem listelerinde görünmemesi için `ctf set <anahtar> --prompt` (ve `ctf init` gizli istemi) tercih edilmelidir. Geriye dönük uyumluluk için konumsal argümanlar desteklenmeye devam eder.
+- **Güvenli Gizli Anahtar Girişi:** Token veya Discord webhook URL'si girerken kabuk geçmişinde ve işlem listelerinde görünmemesi için `ctf set <anahtar> --prompt` (ve `ctf init` gizli istemi) tercih edilmelidir. Geriye dönük uyumluluk için konumsal argümanlar desteklenmeye devam eder.
 - **Eski Log Uyarısı:** Önceki sürümlerde oluşturulmuş `ctf_client.log` dosyaları düz metin kimlik bilgileri içerebilir; şüphe durumunda eski logları temizleyip ilgili anahtarları yenileyin.
 - **Çalışma Alanı Yol Doğrulaması:** `ctf add`, yolları güvenilen çalışma alanı kökü içinde doğrular; üst dizin geçişlerini (`..`, `.`), mutlak yolları, ters eğik çizgileri ve güvenli olmayan sembolik bağlantıları reddeder.
 - **Güvenilen Kaynaklı Ek İndirme:** `ctf pull`, CTFd kimlik doğrulama başlıklarını yalnızca yapılandırılmış CTFd kaynağına (`şema`, `sunucu`, `port`) gönderir; harici URL'lerde ve kaynaklar arası yönlendirmelerde (en fazla 5 yönlendirme, HTTPS→HTTP düşüşü ve kısıtlı yerel/metadata hedefleri reddedilir) kimlik bilgilerini ve çerezleri kaldırır, imzalı CDN sorgu parametrelerini korur.
 - **Ek Bütünlüğü ve Temizleme:** Ek dosya adları ve hedefler yol geçişi, korunan çalışma alanı dosyaları, yinelenen adlar ve sembolik bağlantılara karşı doğrulanır. İndirmeler POSIX sistemlerde `0600` izinli geçici `.part` dosyalarına akıtılır, sonlu indirme bütçeleri uygular (varsayılan dosya başına `256 MiB`, toplam `1 GiB`, `200` dosya, istek başına `300s` süre sınırı; `--max-file-mb`, `--max-total-mb` ile özelleştirilebilir) ve tamamlandığında mevcut dosya izinlerini koruyarak atomik şekilde hedefe taşınır; hata durumunda yarım kalan dosyalar temizlenir.
 - **Güvenli Arşiv Çıkarma ve Kaynak Sınırları:** `ctf pull --extract` `.zip`, `.tar.gz`, `.tgz`, `.tar.bz2` ve `.tar.xz` biçimlerini destekler; yol geçişlerini, sembolik/sabit bağlantıları, aygıt/FIFO/seyrek (sparse) girdileri, yinelenen yolları ve mevcut ya da korunan dosyalarla çakışmaları reddeder. Varsayılan sınırlar: en fazla `256 MiB` sıkıştırılmış arşiv, `1.000` öğe, dosya başına `100 MiB`, toplam `256 MiB` çıkarılan veri (`--max-extract-mb`), derinlik `32` ve `1 MiB` üzerinde `100x` sıkıştırma oranı. TAR üstverileri öğe sınırına kadar artımlı okunur; Python `zipfile` ise açılışta merkezi dizini ayrıştırır (sıkıştırılmış arşiv boyutu sınırı ile sınırlanır). Başarısız çıkarmalarda arşiv silinmez; bu kontroller çıkarılan dosya içeriğinin işletim sistemi düzeyinde yalıtıldığı (sandbox) anlamına gelmez.
-- **Harici AI Veri Gizliliği ve Kaynak Sınırları (`ctf ai analyze`):** AI analizi geçerli bir soru kökünü doğrular (`$HOME`, `/`, çalışma alanı kökü, kategori dizinleri ve ilgisiz git depolarını reddeder); korunan uygulama dosyalarını (`.ctf_config.json`, `.challenge.json`, `flags.csv`, `flag.txt`, `attempts.json`, `ctf_client.log`, `ctf_cache.db`), kimlik bilgisi dosyalarını/gizli dizinleri (`.env*`, `.git/`, `.ssh/`, anahtarlar/sertifikalar), sembolik/sabit bağlantıları ve sezgisel gizli veri eşleşmelerini hariç tutar (sezgisel tarama bilinmeyen her sırrı garanti edemez). Okumalar sınırlıdır (dosya başına `64 KiB`, toplam bağlam `256 KiB`, JSON yükü `384 KiB`, `50` dosya, `2.000` girdi, derinlik `16`); model keşfi ve üretimi sınırlıdır (`3` yedek deneme, `512 KiB` keşif / `1 MiB` yanıt, `90s` süre sınırı). Seçilen veriler yerel olarak önizlenir ve yalnızca açık onay sonrası (`--yes` veya etkileşimli onay; `--dry-run` tamamen çevrimdışıdır) `https://generativelanguage.googleapis.com` adresine (`x-goog-api-key` başlığı, yönlendirmeler reddedilir) gönderilir. Model çıktısı güvenilmeyen metin olarak kontrol karakterleri temizlenerek ve bağlantılar devre dışı bırakılarak gösterilir.
 - **API Yeniden Deneme, Gönderim Sonuçları ve CSV/Geçmiş Sınırları:** CTFd API istekleri yönlendirmeleri devre dışı bırakır, çözümlenmiş JSON yanıtlarını sınırlar (`2 MiB` standart, `10 MiB` liste, `64 KiB` hata, JSON derinliği `64`), toplam işlem süresi uygular ve yalnızca idempotent `GET`/`HEAD`/`OPTIONS` istekleri için `1 + max_retries` deneme yapar (`POST` istekleri yeniden denenmez). `ctf submit` ve `ctf bulk` sonuçları normalize eder, uzak durum ile yerel `attempts.json` / `.challenge.json` kaydını ayırır ve çıkış kodlarını (`0` kabul/çözülmüş, `1` reddedilmiş/tümü yanlış/geçersiz girdi, `3` duraklatılmış/hız sınırı, `4` API hatası, `5` belirsiz) raporlar; `attempts.json` (`10 MiB`, `10.000` kayıt) ve toplu CSV (`1 MiB`, `2.000` satır, `500` kayıt) sınırları uygulanır.
 - **Yapılandırma Tutarlılığı, Discord Gizliliği ve Sınırlı Writeup Dışa Aktarımı:** Açık `--env` seçimi eksik veya geçersiz olduğunda sessizce başka bir etkinliğe geçilmez; `ctf list --offline` API kimlik bilgileri olmadan etkinlik kimliğini çözer. `ctf set` tüm değerleri ve sayısal aralıkları atomik yazmadan önce doğrular; `discord_include_flag` (`false`) Discord bildirimlerinden flag spoiler alanını kaldırabilir. `ctf export writeups` sınırlı `os.scandir()` taraması, sembolik bağlantı/özel dosya reddi, bayt bütçeleri ve atomik (`0600`) yazma uygular.
 - **İzleme İblisi ve Çevrimdışı Önbellek Güvenilirliği (`ctf watch`, `ctf sync --offline`, `ctf list --offline`):** `ctf watch` sembolik bağlantıları ve özel dosyaları reddeder, `flag.txt` okumalarını (`64 KiB`) ve kuyruk/tekilleştirme sınırlarını uygular, otomatik `POST` tekrarı yapmadan normalize edilmiş sonuçları kullanır ve görevleri sonlu sürede kapatır. `ctf sync --offline` ve `ctf list --offline` açık SQLite işlemleri/geri alma, `ctf_cache.db` dosya güvenliği, etkinlik kimliği doğrulaması, sonlu satır/bayt sınırları ve ağ/kimlik bilgisi gerektirmeyen salt okunur çevrimdışı listeleme sağlar. Etkin veya henüz diske aktarılmamış WAL, yazıcı kapanana veya yazma yetkili bir önbellek komutu kurtarma yapana kadar kilitli olarak bildirilir. Salt okunur erişim, boyutu sınırlı özel bir SQLite anlık görüntüsü kullanır. Çalışma alanı salt okunur olsa da geçici depolama alanı yazılabilir olmalıdır.

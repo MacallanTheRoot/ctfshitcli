@@ -38,8 +38,6 @@ def test_root_help_lists_expected_commands(cli_runner: CliRunner) -> None:
         "export",
         "watch",
         "sync",
-        "script",
-        "ai",
         "doctor",
         "status",
         "profile",
@@ -47,6 +45,8 @@ def test_root_help_lists_expected_commands(cli_runner: CliRunner) -> None:
     ]
     for cmd in expected:
         assert cmd in out, f"Expected command {cmd!r} in root --help"
+    assert "script" not in cli.commands
+    assert "ai" not in cli.commands
     # Baseline CLI does not implement --version yet
     assert "--version" not in out
 
@@ -73,11 +73,6 @@ def test_root_help_lists_expected_commands(cli_runner: CliRunner) -> None:
         ["export", "writeups", "--help"],
         ["watch", "--help"],
         ["sync", "--help"],
-        ["script", "--help"],
-        ["script", "list", "--help"],
-        ["script", "generate", "--help"],
-        ["ai", "--help"],
-        ["ai", "analyze", "--help"],
         ["doctor", "--help"],
         ["status", "--help"],
         ["profile", "--help"],
@@ -92,7 +87,11 @@ def test_root_help_lists_expected_commands(cli_runner: CliRunner) -> None:
 def test_subcommand_help_pages_exit_zero(cli_runner: CliRunner, args: list[str]) -> None:
     result = cli_runner.invoke(cli, args)
     assert result.exit_code == 0
-    assert "Usage:" in strip_ansi(result.output)
+    out = strip_ansi(result.output)
+    assert "Usage:" in out
+    if args[0] == "add":
+        assert "--lang" not in out
+        assert "challenge.txt" in out
 
 
 @pytest.mark.cli
@@ -112,7 +111,6 @@ def test_unknown_command_exits_nonzero(cli_runner: CliRunner) -> None:
         ["submit"],
         ["bulk"],
         ["hint", "unlock"],
-        ["script", "generate"],
     ],
 )
 def test_missing_required_arguments_exit_two(cli_runner: CliRunner, args: list[str]) -> None:

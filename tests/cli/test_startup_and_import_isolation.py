@@ -76,15 +76,15 @@ def test_services_lazy_exports_preserve_identity_and_dir() -> None:
 
 @pytest.mark.cli
 def test_entrypoint_and_command_registration_contracts() -> None:
-    """Entrypoints, 22+11 commands + hidden scrape, and atomic registration remain intact."""
+    """Entrypoints, public commands and hidden scrape, and atomic registration remain intact."""
     assert csl_ctf_entry._bootstrap() is cli_module
     assert csl_ctf_entry.cli is cli_module.cli
     assert csl_ctf_entry.main is cli_module.main
     assert root_main.cli is cli_module.cli
     assert root_main.main is cli_module.main
 
-    assert len(TOP_LEVEL_COMMANDS) == 25
-    assert len(cli_module.cli.commands) == 25
+    assert len(TOP_LEVEL_COMMANDS) == 23
+    assert len(cli_module.cli.commands) == 23
     assert cli_module.cli.commands["scrape"].hidden is True
 
     nested_counts = {
@@ -92,7 +92,7 @@ def test_entrypoint_and_command_registration_contracts() -> None:
         for grp, cmd in cli_module.cli.commands.items()
         if isinstance(cmd, click.Group)
     }
-    assert nested_counts == {"hint": 2, "export": 2, "import": 1, "script": 2, "ai": 1, "profile": 5}
+    assert nested_counts == {"hint": 2, "export": 2, "import": 1, "profile": 5}
 
     fresh = click.Group()
     fresh.add_command(click.Command("sync"))

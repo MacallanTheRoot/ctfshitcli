@@ -6,7 +6,6 @@ from typing import Set, Tuple
 
 import click
 
-from ctfshitcli.commands.ai import cmd_ai_group
 from ctfshitcli.commands.challenges import cmd_categories, cmd_list, cmd_pull, cmd_scrape
 from ctfshitcli.commands.completion import cmd_completion
 from ctfshitcli.commands.config import cmd_config, cmd_set
@@ -17,7 +16,6 @@ from ctfshitcli.commands.portability import cmd_import_group
 from ctfshitcli.commands.profile import cmd_profile_group
 from ctfshitcli.commands.report import cmd_report
 from ctfshitcli.commands.scoreboard import cmd_track
-from ctfshitcli.commands.script import cmd_script_group
 from ctfshitcli.commands.stats import cmd_stats
 from ctfshitcli.commands.status import cmd_status
 from ctfshitcli.commands.submissions import cmd_bulk, cmd_submissions, cmd_submit
@@ -43,8 +41,6 @@ TOP_LEVEL_COMMANDS: Tuple[click.Command, ...] = (
     cmd_import_group,
     cmd_watch,
     cmd_sync,
-    cmd_script_group,
-    cmd_ai_group,
     cmd_doctor,
     cmd_status,
     cmd_stats,

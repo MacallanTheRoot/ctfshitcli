@@ -1,4 +1,4 @@
-"""CLI characterization tests for offline list, submissions, export, script, and sync."""
+"""CLI characterization tests for offline list, submissions, export, and sync."""
 
 from __future__ import annotations
 
@@ -111,23 +111,6 @@ def test_cli_export_writeups(
     assert res_ok.exit_code == 0
     assert out_path.is_file()
     assert "XSS writeup content." in out_path.read_text(encoding="utf-8")
-
-
-@pytest.mark.cli
-def test_cli_script_list_and_generate(
-    cli_runner: CliRunner,
-    tmp_path: Path,
-) -> None:
-    res_list = cli_runner.invoke(cli, ["script", "list"])
-    assert res_list.exit_code == 0
-    out_list = strip_ansi(res_list.output)
-    assert "rsa_basic" in out_list
-    assert "base_converter" in out_list
-
-    out_dir = tmp_path / "scripts"
-    res_gen = cli_runner.invoke(cli, ["script", "generate", "base_converter", "--out", str(out_dir)])
-    assert res_gen.exit_code == 0
-    assert (out_dir / "base_converter.py").is_file()
 
 
 @pytest.mark.cli
