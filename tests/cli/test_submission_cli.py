@@ -181,35 +181,6 @@ def test_cli_bulk_exit_codes_and_invalid_csv(
     assert r_amb.exit_code == EXIT_AMBIGUOUS
 
 
-@pytest.mark.cli
-def test_ai_dry_run_stops_on_invalid_workspace_config(
-    cli_runner,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    ws = tmp_path / "ws_bad_ai"
-    ws.mkdir()
-    secret = "tok_live_ai_preview_canary_9988"
-    (ws / ".ctf_config.json").write_text(
-        json.dumps(
-            {
-                "ctf_url": "https://ctf.example.invalid",
-                "ctf_token": secret,
-                "max_retries": 11,
-            }
-        ),
-        encoding="utf-8",
-    )
-    (ws / f"notes_{secret}.txt").write_text("hello", encoding="utf-8")
-    monkeypatch.chdir(ws)
-
-    res = cli_runner.invoke(cli, ["ai", "analyze", "--dry-run"])
-    out = strip_ansi(res.output)
-    assert res.exit_code == 1
-    assert "Configuration Invalid" in out
-    assert secret not in out
-
-
 @pytest.mark.parametrize(("event_url", "explicit_id", "expect_client"), [
     ("https://other-event.example.invalid", False, False),
     ("https://workspace.example.invalid:443", False, True),

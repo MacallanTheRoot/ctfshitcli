@@ -715,7 +715,7 @@ def render_challenge_added(
 
     labels = {
         "readme":    ("[green]README.md[/green]",   "challenge notes template"),
-        "solve_py":  ("[yellow]solve.py[/yellow]",  "exploit script template"),
+        "challenge_txt": ("[green]challenge.txt[/green]", "challenge description"),
         "notes_txt": ("[yellow]notes.txt[/yellow]", "recon notes template"),
         "meta":      ("[dim].challenge.json[/dim]", "metadata"),
     }

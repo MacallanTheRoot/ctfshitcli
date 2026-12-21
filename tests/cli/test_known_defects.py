@@ -111,12 +111,6 @@ async def test_def004_api_client_max_retries_zero_executes_initial_request(
 
 
 @pytest.mark.cli
-def test_def005_script_generate_unknown_exits_nonzero(cli_runner: CliRunner) -> None:
-    res = cli_runner.invoke(cli, ["script", "generate", "nonexistent_script_name"])
-    assert res.exit_code != 0
-
-
-@pytest.mark.cli
 def test_def006_root_no_args_prints_single_banner(cli_runner: CliRunner) -> None:
     res = cli_runner.invoke(cli, [])
     assert res.exit_code == 0

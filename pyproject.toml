@@ -9,7 +9,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "csl-ctfshitcli"
 version = "3.0.0"
-description = "CSL-CtfShitCli — CTFd Swiss Army Knife CLI"
+description = "A bilingual CTF workspace and reporting CLI"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -58,7 +58,8 @@ dev = [
 ctf = "ctfshitcli.cli:main"
 
 [project.urls]
-Homepage   = "https://github.com/MacallanTheRoot/ctfshitcli"
+Homepage   = "https://macallantheroot.github.io/ctfshitcli/"
+Documentation = "https://macallantheroot.github.io/ctfshitcli/docs/"
 Repository = "https://github.com/MacallanTheRoot/ctfshitcli"
 
 [tool.setuptools]
@@ -70,7 +71,7 @@ where = ["src"]
 include = ["ctfshitcli*"]
 
 [tool.setuptools.package-data]
-"ctfshitcli.templates" = ["workspace/*.tmpl", "scripts/*.tmpl"]
+"ctfshitcli.templates" = ["workspace/*.md.tmpl", "workspace/*.txt.tmpl"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

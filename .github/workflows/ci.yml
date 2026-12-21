@@ -166,12 +166,12 @@ jobs:
         run: |
           mkdir -p /tmp/dist
           python -m build --outdir /tmp/dist
-          twine check /tmp/dist/*
+          twine check --strict /tmp/dist/*
 
       - name: Verify wheel excludes tests, scripts, quality, .github, src, and main.py
         run: |
           python - <<'PY'
-          import pathlib, zipfile
+          import pathlib, tarfile, zipfile
           wheels = list(pathlib.Path("/tmp/dist").glob("*.whl"))
           assert len(wheels) == 1, f"Expected 1 wheel, got {wheels}"
           with zipfile.ZipFile(wheels[0]) as zf:
@@ -185,11 +185,19 @@ jobs:
           assert "ctfshitcli/__init__.py" in names and "ctfshitcli/cli.py" in names
           assert "ctfshitcli/templates/__init__.py" in names
           assert "ctfshitcli/templates/workspace/readme.md.tmpl" in names
-          assert "ctfshitcli/templates/scripts/base_converter.py.tmpl" in names
           assert any(n.endswith(".dist-info/licenses/LICENSE") for n in names), "Missing LICENSE in dist-info/licenses"
           assert "License-Expression: MIT" in metadata_text, "Missing PEP 639 License-Expression: MIT"
           assert "csl_ctf_entry.py" in names
-          print(f"Wheel OK: {len(names)} entries, 0 leaked dev/legacy paths")
+          sdists = list(pathlib.Path("/tmp/dist").glob("*.tar.gz"))
+          assert len(sdists) == 1, f"Expected 1 sdist, got {sdists}"
+          with tarfile.open(sdists[0], "r:gz") as archive:
+              source_names = archive.getnames()
+          for paths in (names, source_names):
+              for name in paths:
+                  assert "/templates/scripts/" not in name, name
+                  assert not name.endswith(".py.tmpl"), name
+                  assert not name.endswith(("script_manager.py", "ai_assistant.py", "/commands/script.py", "/commands/ai.py")), name
+          print(f"Wheel OK: {len(names)} entries, sdist OK: {len(source_names)} entries")
           PY
 
       - name: Clean-install wheel and sdist smoke tests
@@ -210,8 +218,10 @@ jobs:
           /tmp/venv-wheel/bin/ctf init https://ctf.example.invalid -t ctfd_dummy_0000 --name "CI Smoke"
           cd ci-smoke
           /tmp/venv-wheel/bin/ctf add web/smoke-chal --id 1 --points 100
-          /tmp/venv-wheel/bin/ctf script list > /dev/null
-          /tmp/venv-wheel/bin/ctf script generate base_converter > /dev/null
-          test -f base_converter.py
+          test -f web/smoke-chal/challenge.txt
+          test -f web/smoke-chal/.challenge.json
+          test -z "$(find web/smoke-chal -type f -name '*.py')"
+          /tmp/venv-wheel/bin/ctf doctor --json > /dev/null
+          /tmp/venv-wheel/bin/ctf status --json > /dev/null
           /tmp/venv-sdist/bin/ctf --help > /dev/null
           /tmp/venv-sdist/bin/python -m ctfshitcli --help > /dev/null

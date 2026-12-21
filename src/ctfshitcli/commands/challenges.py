@@ -488,7 +488,7 @@ def cmd_pull(
     \b
     Bulk sync mode (--all):
       Fetches every visible challenge from CTFd, creates the category/name
-      directory structure, generates README + solve.py templates, and
+      directory structure, saves descriptions and metadata, and
       downloads all attached files — all in one shot.
 
     \b

@@ -88,7 +88,8 @@ def test_pyproject_metadata_license_urls_and_dependency_policy() -> None:
     assert project["requires-python"] == ">=3.9"
     assert project["license"] == "MIT"
     assert project["license-files"] == ["LICENSE"]
-    assert project["urls"]["Homepage"] == "https://github.com/MacallanTheRoot/ctfshitcli"
+    assert project["urls"]["Homepage"] == "https://macallantheroot.github.io/ctfshitcli/"
+    assert project["urls"]["Documentation"] == "https://macallantheroot.github.io/ctfshitcli/docs/"
     assert project["urls"]["Repository"] == "https://github.com/MacallanTheRoot/ctfshitcli"
 
     deps = project["dependencies"]
@@ -105,7 +106,7 @@ def test_pyproject_metadata_license_urls_and_dependency_policy() -> None:
     assert set(extras["build"]).issubset(set(extras["dev"]))
 
     pkg_data = data["tool"]["setuptools"]["package-data"]
-    assert pkg_data["ctfshitcli.templates"] == ["workspace/*.tmpl", "scripts/*.tmpl"]
+    assert pkg_data["ctfshitcli.templates"] == ["workspace/*.md.tmpl", "workspace/*.txt.tmpl"]
 
     license_text = (REPO_ROOT / "LICENSE").read_text(encoding="utf-8")
     assert "MIT License" in license_text

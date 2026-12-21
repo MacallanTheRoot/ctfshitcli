@@ -126,7 +126,6 @@ def cmd_set(ctx, key, value, prompt):
     \b
     Keys (aliases accepted):
       token   / ctf_token           — API token (sensitive)
-      llm     / llm_api_key         — External AI API key (sensitive)
       discord / discord_webhook_url — Discord webhook URL (sensitive)
       url     / ctf_url             — CTFd platform URL
       name    / ctf_name            — CTF event name

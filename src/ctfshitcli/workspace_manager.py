@@ -1,7 +1,7 @@
 """
 Workspace Manager Module
 Handles local CTF workspace scaffolding: init, add challenge directories,
-README/solve.py templates, and challenge metadata (.challenge.json).
+challenge descriptions and challenge metadata (.challenge.json).
 
 Design:
   - find_workspace_root() walks up the directory tree (like git) to locate
@@ -96,90 +96,6 @@ def _readme_template(category: str, name: str) -> str:
     return render_workspace_template(
         "readme",
         {"TITLE": title, "CATEGORY_UPPER": category.upper()},
-    )
-
-
-def _solve_py_template(category: str, name: str) -> str:
-    """Generate a solve.py template for a challenge directory."""
-    from ctfshitcli.templates import render_workspace_template
-
-    return render_workspace_template(
-        "solve_generic",
-        {
-            "NAME": name,
-            "CATEGORY": category,
-            "DATE": datetime.now().strftime("%Y-%m-%d"),
-        },
-    )
-
-
-def _solve_pwn_template(category: str, name: str) -> str:
-    """Generate a pwntools solve.py template for a challenge."""
-    return f'''#!/usr/bin/env python3
-"""
-CTF Challenge: {name}
-Category: {category}
-Date: {datetime.now().strftime("%Y-%m-%d")}
-"""
-
-import os
-import sys
-from pwn import *
-
-# ─── Configuration ─────────────────────────────────────────────────────────
-
-# Set up pwntools context
-exe = context.binary = ELF('./{name}') if os.path.exists('./{name}') else None
-host = args.HOST or 'localhost'
-port = int(args.PORT or 1337)
-
-def start_local(argv=[], *a, **kw):
-    """Execute the target binary locally"""
-    if args.GDB:
-        return gdb.debug([exe.path] + argv, gdbscript=gdbscript, *a, **kw)
-    else:
-        return process([exe.path] + argv, *a, **kw)
-
-def start_remote(argv=[], *a, **kw):
-    """Connect to the target"""
-    return remote(host, port, *a, **kw)
-
-def start(argv=[], *a, **kw):
-    """Start the exploit against the target"""
-    if args.LOCAL:
-        return start_local(argv, *a, **kw)
-    else:
-        return start_remote(argv, *a, **kw)
-
-gdbscript = \\'\\'\\'
-continue
-\\'\\'\\'.format(**locals())
-
-# ─── Exploit ───────────────────────────────────────────────────────────────
-
-def main():
-    io = start()
-
-    # Your exploit goes here...
-    
-    io.interactive()
-
-if __name__ == '__main__':
-    main()
-'''
-
-
-def _solve_web_template(category: str, name: str) -> str:
-    """Generate a requests solve.py template for a web challenge."""
-    from ctfshitcli.templates import render_workspace_template
-
-    return render_workspace_template(
-        "solve_web",
-        {
-            "NAME": name,
-            "CATEGORY": category,
-            "DATE": datetime.now().strftime("%Y-%m-%d"),
-        },
     )
 
 
@@ -531,20 +447,19 @@ def add_challenge(
     points: Optional[int] = None,
     description: str = "",
     workspace_root: Optional[Path] = None,
-    lang: str = "python",
 ) -> dict:
     """
     Scaffold a challenge directory structure.
 
     Args:
-        challenge_path: Slash-separated category/name (e.g. 'web/easy-sqli').
+        challenge_path: Slash-separated category/name (e.g. 'misc/first-task').
         challenge_id:   Optional CTFd challenge ID for metadata.
         points:         Optional point value.
-        description:    Optional challenge description to pre-fill README.
+        description:    Optional challenge description to write to challenge.txt.
         workspace_root: Workspace root. If None, auto-detected.
 
     Returns:
-        Dict with created paths: {root, readme, solve_py, notes_txt, meta}.
+        Dict with created paths: {root, challenge_txt, meta}.
 
     Raises:
         ValueError: If challenge_path format or metadata state is invalid.

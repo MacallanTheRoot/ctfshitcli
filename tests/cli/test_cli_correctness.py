@@ -3,13 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import os
-import subprocess
-import sys
 import threading
 from collections.abc import Iterator
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 from click.testing import CliRunner
@@ -51,73 +47,6 @@ def threaded_mock_ctfd() -> Iterator[MockCTFdServer]:
         loop.call_soon_threadsafe(loop.stop)
         thread.join(timeout=5)
         loop.close()
-
-
-@pytest.mark.cli
-def test_def005_script_generate_all_paths_and_subprocess_exit_codes(
-    cli_runner: CliRunner,
-    tmp_path: Path,
-) -> None:
-    out_dir = tmp_path / "scripts_out"
-    out_dir.mkdir()
-    unrelated = out_dir / "keep_me.txt"
-    unrelated.write_text("do not touch", encoding="utf-8")
-
-    # 1. Unknown script name -> exit 1 without creating bogus subdir
-    bogus_dir = tmp_path / "never_created"
-    res_unk = cli_runner.invoke(cli, ["script", "generate", "no_such_script", "--out", str(bogus_dir)])
-    assert res_unk.exit_code == 1
-    assert not bogus_dir.exists()
-
-    # 2. Standalone subprocess check for unknown script
-    repo_src = str(Path(__file__).resolve().parents[2] / "src")
-    env = os.environ.copy()
-    existing_pp = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = os.pathsep.join([repo_src, existing_pp]) if existing_pp else repo_src
-    proc_unk = subprocess.run(
-        [sys.executable, "-m", "ctfshitcli", "script", "generate", "nonexistent_script_name"],
-        cwd=str(tmp_path),
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
-    assert proc_unk.returncode == 1
-    assert "No module named" not in proc_unk.stderr
-    assert "nonexistent_script_name" in proc_unk.stdout
-
-    # 3. Successful generation -> exit 0
-    res_ok = cli_runner.invoke(cli, ["script", "generate", "base_converter", "--out", str(out_dir)])
-    assert res_ok.exit_code == 0
-    gen_file = out_dir / "base_converter.py"
-    assert gen_file.is_file()
-
-    # 4. Existing destination without --force -> exit 1 & preserves file
-    gen_file.write_text("# custom user script\n", encoding="utf-8")
-    res_exists = cli_runner.invoke(cli, ["script", "generate", "base_converter", "--out", str(out_dir)])
-    assert res_exists.exit_code == 1
-    assert gen_file.read_text(encoding="utf-8") == "# custom user script\n"
-
-    # 5. --force overwrites -> exit 0, unrelated preserved
-    res_force = cli_runner.invoke(cli, ["script", "generate", "base_converter", "--out", str(out_dir), "--force"])
-    assert res_force.exit_code == 0
-    assert "Multi-Base Converter" in gen_file.read_text(encoding="utf-8")
-    assert unrelated.read_text(encoding="utf-8") == "do not touch"
-
-    # 6. Unsafe symlink destination rejected -> exit 1
-    if os.name == "posix":
-        outside = tmp_path / "outside.py"
-        outside.write_text("# outside\n", encoding="utf-8")
-        sym_target = out_dir / "rsa_basic.py"
-        sym_target.symlink_to(outside)
-        res_sym = cli_runner.invoke(cli, ["script", "generate", "rsa_basic", "--out", str(out_dir), "--force"])
-        assert res_sym.exit_code == 1
-        assert outside.read_text(encoding="utf-8") == "# outside\n"
-
-    # 7. Failed output publication -> exit 1 (use an unused script name)
-    with patch("ctfshitcli.script_manager.write_text_file_exclusive", side_effect=OSError("disk full")):
-        res_io = cli_runner.invoke(cli, ["script", "generate", "xor_bruteforce", "--out", str(out_dir)])
-        assert res_io.exit_code == 1
 
 
 @pytest.mark.cli

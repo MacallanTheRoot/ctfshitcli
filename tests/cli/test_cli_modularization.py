@@ -35,8 +35,6 @@ EXPECTED_TOP_LEVEL_ORDER = [
     "import",
     "watch",
     "sync",
-    "script",
-    "ai",
     "doctor",
     "status",
     "stats",
@@ -63,8 +61,6 @@ EXPECTED_MODULE_MAP = {
     "sync": "ctfshitcli.commands.sync",
     "export": "ctfshitcli.commands.export",
     "import": "ctfshitcli.commands.portability",
-    "script": "ctfshitcli.commands.script",
-    "ai": "ctfshitcli.commands.ai",
     "doctor": "ctfshitcli.commands.doctor",
     "status": "ctfshitcli.commands.status",
     "stats": "ctfshitcli.commands.stats",
@@ -75,8 +71,8 @@ EXPECTED_MODULE_MAP = {
 
 
 @pytest.mark.cli
-def test_all_22_commands_and_11_subcommands_registered_with_module_ownership() -> None:
-    """All 22 top-level commands and 11 nested commands are registered once in exact order."""
+def test_commands_and_subcommands_registered_with_module_ownership() -> None:
+    """Top-level and nested commands are registered once in exact order."""
     assert list(cli.commands.keys()) == EXPECTED_TOP_LEVEL_ORDER
     assert [cmd.name for cmd in TOP_LEVEL_COMMANDS] == EXPECTED_TOP_LEVEL_ORDER
 
@@ -90,8 +86,6 @@ def test_all_22_commands_and_11_subcommands_registered_with_module_ownership() -
         "hint": ["list", "unlock"],
         "export": ["writeups", "workspace"],
         "import": ["workspace"],
-        "script": ["list", "generate"],
-        "ai": ["analyze"],
         "profile": ["list", "show", "add", "use", "remove"],
     }
     for group_name, sub_names in expected_nested.items():
@@ -111,10 +105,10 @@ def test_register_commands_rejects_duplicate_registration() -> None:
         register_commands(cli)
 
     fresh_group = click.Group()
-    fresh_group.add_command(click.Command("ai"))
+    fresh_group.add_command(click.Command("status"))
     with pytest.raises(ValueError, match="Duplicate CLI command registration"):
         register_commands(fresh_group)
-    assert list(fresh_group.commands.keys()) == ["ai"]
+    assert list(fresh_group.commands.keys()) == ["status"]
 
 
 @pytest.mark.cli

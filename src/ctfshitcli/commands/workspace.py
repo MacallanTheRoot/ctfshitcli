@@ -84,27 +84,25 @@ def cmd_init(ctx, ctf_url, token, name, force, path):
 @click.argument("challenge_path")
 @click.option("--id", "-i", "challenge_id", type=int, default=None, help="CTFd challenge ID.")
 @click.option("--points", "-p", type=int, default=None, help="Point value.")
-@click.option("--desc", "-d", default="", help="Pre-fill README description.")
-@click.option("--lang", "-l", default="python", help="Language template (python, pwn, web).")
+@click.option("--desc", "-d", default="", help="Write the challenge description.")
 @click.pass_context
-def cmd_add(ctx, challenge_path, challenge_id, points, desc, lang):
+def cmd_add(ctx, challenge_path, challenge_id, points, desc):
     """
-    Scaffold a challenge directory with templates.
+    Create a challenge directory with a description and metadata.
 
     \b
     Format: <category>/<name>
     Examples:
-      ctf add web/easy-sqli
-      ctf add crypto/rsa-basics --id 12 --points 300
+      ctf add misc/first-task
+      ctf add web/second-task --id 12 --points 300
 
     \b
     Creates:
-      <category>/<name>/README.md       — notes template
-      <category>/<name>/solve.py        — exploit template
+      <category>/<name>/challenge.txt   — description
       <category>/<name>/.challenge.json — metadata
     """
     try:
-        created = add_challenge(challenge_path, challenge_id, points, desc, lang=lang)
+        created = add_challenge(challenge_path, challenge_id, points, desc)
         render_challenge_added(created["root"], created)
     except FileNotFoundError as e:
         render_error("Workspace Not Found", str(e))
