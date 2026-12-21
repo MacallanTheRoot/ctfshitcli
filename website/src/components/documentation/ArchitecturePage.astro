@@ -1,0 +1,47 @@
+---
+import { COPY, type Locale } from "../../data/i18n";
+import { ARCHITECTURE_INVARIANTS } from "../../data/features";
+import { withBase } from "../../lib/utils";
+import { ArchitectureStageToggle } from "./ArchitectureStageToggle";
+
+interface Props {
+  locale: Locale;
+}
+
+const { locale } = Astro.props;
+const t = COPY[locale];
+const homeHref = locale === "en" ? withBase("/") : withBase("/tr/");
+---
+
+<section class="pt-28 pb-20 safe-px mx-auto max-w-[1360px]">
+  <a href={homeHref} class="font-mono text-xs text-[#FF8B42] hover:underline inline-block mb-6">
+    &lt;- {t.subpages.backHome}
+  </a>
+  <h1 class="text-[clamp(2rem,4vw,3rem)] font-semibold tracking-[-0.03em] text-[#EAEAEA] mb-3">
+    {t.subpages.architectureTitle}
+  </h1>
+  <p class="text-base text-[#A1A1AA] max-w-[680px] mb-10">{t.subpages.architectureLead}</p>
+
+  <ArchitectureStageToggle client:load locale={locale} />
+
+  <div class="mt-14">
+    <h2 class="text-2xl font-semibold tracking-[-0.02em] text-[#EAEAEA] mb-6">
+      {t.subpages.invariantsTitle}
+    </h2>
+    <div class="grid grid-cols-1 md:grid-cols-2 border-t border-l border-[rgba(234,234,234,0.10)]">
+      {
+        ARCHITECTURE_INVARIANTS.map((inv) => (
+          <div class="border-r border-b border-[rgba(234,234,234,0.10)] bg-[#141414] p-6">
+            <div class="flex items-center justify-between gap-3 mb-2">
+              <span class="font-mono text-xs text-[#EAEAEA] font-semibold">{inv.key[locale]}</span>
+              <span class="font-mono text-xs text-[#34D399] border border-[rgba(52,211,153,0.35)] bg-[rgba(52,211,153,0.08)] px-2 py-0.5">
+                {inv.value}
+              </span>
+            </div>
+            <p class="text-sm text-[#A1A1AA] leading-relaxed">{inv.detail[locale]}</p>
+          </div>
+        ))
+      }
+    </div>
+  </div>
+</section>

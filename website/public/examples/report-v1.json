@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "full_scan": true,
+  "meta": {
+    "tool": "dayi-stego-solver",
+    "target_file": "sample.png",
+    "flag_pattern": null,
+    "flag_pattern_source": null,
+    "wordlist": null,
+    "started_at": null,
+    "finished_at": null
+  },
+  "all_flags_found": [],
+  "flag_attribution": {},
+  "artifacts_found": [
+    {
+      "type": "image"
+    }
+  ],
+  "retained_workspace": null,
+  "scan_status": "completed",
+  "plugins_not_run": [],
+  "analysis_limits": [],
+  "tool_results": [
+    {
+      "tool": "metadata",
+      "status": "success"
+    }
+  ]
+}

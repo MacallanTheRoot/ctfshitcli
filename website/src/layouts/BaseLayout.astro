@@ -1,0 +1,83 @@
+---
+import "../styles/fonts.css";
+import "../styles/global.css";
+
+import { COPY, type Locale } from "../data/i18n";
+import { withBase } from "../lib/utils";
+import SiteHeader from "../components/layout/SiteHeader.astro";
+import SiteFooter from "../components/layout/SiteFooter.astro";
+
+interface Props {
+  locale: Locale;
+  title: string;
+  description: string;
+  routeSuffix?: string;
+}
+
+const { locale, title, description, routeSuffix = "" } = Astro.props;
+const t = COPY[locale];
+
+const enHref = withBase(routeSuffix ? `/${routeSuffix}/` : "/");
+const trHref = withBase(routeSuffix ? `/tr/${routeSuffix}/` : "/tr/");
+const origin = Astro.site;
+const canonicalUrl = origin && new URL(locale === "en" ? enHref : trHref, origin).toString();
+const enUrl = origin && new URL(enHref, origin).toString();
+const trUrl = origin && new URL(trHref, origin).toString();
+const ogImageUrl = origin && new URL(withBase("/og-card.png"), origin).toString();
+
+const jsonLd = {
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  name: "CtfShitCli",
+  alternateName: "ctfshitcli",
+  applicationCategory: "DeveloperApplication",
+  operatingSystem: "Linux, macOS, Windows",
+
+  license: "https://opensource.org/licenses/MIT",
+  codeRepository: "https://github.com/MacallanTheRoot/ctfshitcli",
+  url: canonicalUrl,
+  description,
+};
+---
+
+<!doctype html>
+<html lang={locale}>
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover"
+    />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    <link rel="icon" type="image/svg+xml" href={withBase("/favicon.svg")} />
+    <link rel="apple-touch-icon" sizes="180x180" href={withBase("/apple-touch-icon.png")} />
+    {canonicalUrl && <link rel="canonical" href={canonicalUrl} />}
+    {enUrl && <link rel="alternate" hreflang="en" href={enUrl} />}
+    {trUrl && <link rel="alternate" hreflang="tr" href={trUrl} />}
+    {enUrl && <link rel="alternate" hreflang="x-default" href={enUrl} />}
+
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="CtfShitCli" />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    {canonicalUrl && <meta property="og:url" content={canonicalUrl} />}
+    {ogImageUrl && <meta property="og:image" content={ogImageUrl} />}
+    <meta property="og:locale" content={locale === "tr" ? "tr_TR" : "en_US"} />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content={title} />
+    <meta name="twitter:description" content={description} />
+    {ogImageUrl && <meta name="twitter:image" content={ogImageUrl} />}
+
+    <script type="application/ld+json" set:html={JSON.stringify(jsonLd)} />
+    <slot name="head" />
+  </head>
+  <body class="bg-[#0C0C0C] text-[#EAEAEA] antialiased selection:bg-[#FF5A1F] selection:text-[#0C0C0C]">
+    <a href="#main-content" class="skip-link">{t.skipToContent}</a>
+    <SiteHeader locale={locale} routeSuffix={routeSuffix} />
+    <main id="main-content" tabindex="-1">
+      <slot />
+    </main>
+    <SiteFooter locale={locale} routeSuffix={routeSuffix} />
+  </body>
+</html>

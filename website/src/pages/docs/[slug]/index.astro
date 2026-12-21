@@ -1,0 +1,27 @@
+---
+import BaseLayout from "../../../layouts/BaseLayout.astro";
+import DocsArticlePage from "../../../components/documentation/DocsArticlePage.astro";
+import { DOC_PAGES, type DocPageSpec } from "../../../data/docs";
+
+export function getStaticPaths() {
+  return DOC_PAGES.map((doc) => ({
+    params: { slug: doc.slug },
+    props: { doc },
+  }));
+}
+
+interface Props {
+  doc: DocPageSpec;
+}
+
+const { doc } = Astro.props;
+---
+
+<BaseLayout
+  locale="en"
+  routeSuffix={`docs/${doc.slug}`}
+  title={`${doc.title.en} — Docs — CtfShitCli v3.0.0`}
+  description={doc.summary.en}
+>
+  <DocsArticlePage locale="en" doc={doc} />
+</BaseLayout>

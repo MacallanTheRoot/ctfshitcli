@@ -1,0 +1,266 @@
+[
+  {
+    "id": "diagnostics",
+    "label": {
+      "en": "Diagnostics",
+      "tr": "Tanılama"
+    },
+    "category": {
+      "en": "Local checks",
+      "tr": "Yerel kontroller"
+    },
+    "command": "ctf doctor --json",
+    "exitCode": 0,
+    "lines": [
+      "{",
+      "  \"schema_version\": \"1.0\",",
+      "  \"command\": \"doctor\",",
+      "  \"status\": \"warning\",",
+      "  \"data\": {",
+      "    \"counts\": {",
+      "      \"pass\": 9,",
+      "      \"warning\": 1,",
+      "      \"fail\": 0,",
+      "      \"not_applicable\": 0",
+      "    }",
+      "  }",
+      "}"
+    ]
+  },
+  {
+    "id": "offline",
+    "label": {
+      "en": "Offline search",
+      "tr": "Çevrimdışı arama"
+    },
+    "category": {
+      "en": "Saved challenges",
+      "tr": "Eşitlenen görevler"
+    },
+    "command": "ctf list --offline --search map --unsolved --flat",
+    "exitCode": 0,
+    "lines": {
+      "en": [
+        "102 │ Paper Map │ Forensics │ 150 │ ○ Unsolved │ —",
+        "showing 1 of 3 cached · 0/1 solved · 0/150 pts"
+      ],
+      "tr": [
+        "102 │ Paper Map │ Forensics │ 150 │ ○ Çözülmedi │ —",
+        "önbellekteki 3 sorudan 1 tanesi gösteriliyor · 0/1 çözüldü · 0/150 puan"
+      ]
+    },
+    "trCommand": "ctf --lang tr list --offline --search map --unsolved --flat"
+  },
+  {
+    "id": "workspace",
+    "label": {
+      "en": "Workspace status",
+      "tr": "Çalışma alanı durumu"
+    },
+    "category": {
+      "en": "Local metadata",
+      "tr": "Yerel üstveri"
+    },
+    "command": "ctf status --json",
+    "exitCode": 0,
+    "lines": [
+      "{",
+      "  \"schema_version\": \"1.0\",",
+      "  \"command\": \"status\",",
+      "  \"status\": \"ok\",",
+      "  \"data\": {",
+      "    \"data_source\": \"local_only\",",
+      "    \"local_challenges\": {",
+      "      \"total\": 3,",
+      "      \"solved\": 1,",
+      "      \"unsolved\": 2",
+      "    }",
+      "  }",
+      "}"
+    ]
+  },
+  {
+    "id": "tui",
+    "label": {
+      "en": "Local TUI",
+      "tr": "Yerel terminal arayüzü"
+    },
+    "category": {
+      "en": "Read-only overview",
+      "tr": "Salt okunur özet"
+    },
+    "command": "python -m ctfshitcli.local_tui --snapshot --lang en",
+    "exitCode": 0,
+    "lines": {
+      "en": [
+        "⚑ CtfShitCli Local TUI (Read-Only Prototype) [Overview] (EN)",
+        "Local Scaffolds: 1/3",
+        "Offline Cache: 1/3 solved (500 pts)",
+        "Solve Progress: 33% · 100/500 pts"
+      ],
+      "tr": [
+        "⚑ CtfShitCli Yerel TUI (Salt Okunur Prototip) [Genel Bakış] (TR)",
+        "Yerel Dizinler: 1/3",
+        "Çevrimdışı Önbellek: 1/3 çözüldü (500 puan)",
+        "Çözüm İlerlemesi: %33 · 100/500 puan"
+      ]
+    },
+    "trCommand": "python -m ctfshitcli.local_tui --snapshot --lang tr"
+  },
+  {
+    "id": "stats",
+    "label": {
+      "en": "Team statistics",
+      "tr": "Takım istatistikleri"
+    },
+    "category": {
+      "en": "Progress and points",
+      "tr": "İlerleme ve puanlar"
+    },
+    "command": "ctf stats",
+    "exitCode": 0,
+    "lines": {
+      "en": [
+        "╭─────────────────── Local Workspace & Team Statistics ────────────────────╮",
+        "Completion 2/3 (66.67%)",
+        "Points 350/500 (70.00%)",
+        "Attribution Team/aggregate only (individual attribution not inferred)"
+      ],
+      "tr": [
+        "╭──────── Yerel Çalışma Alanı ve Takım İstatistikleri ─────────╮",
+        "Tamamlama 2/3 (66.67%)",
+        "Puanlar 350/500 (70.00%)",
+        "Atıf Yalnızca takım/toplu veri (bireysel atıf çıkarılmaz)"
+      ]
+    },
+    "trCommand": "ctf --lang tr stats"
+  },
+  {
+    "id": "transfer",
+    "label": {
+      "en": "Workspace transfer",
+      "tr": "Çalışma alanı aktarımı"
+    },
+    "category": {
+      "en": "Export preview",
+      "tr": "Paket önizleme"
+    },
+    "command": "ctf export workspace --output example.tar.gz --dry-run",
+    "exitCode": 0,
+    "lines": {
+      "en": [
+        "Dry run: 7 file(s) (504 bytes) would be exported to example.tar.gz.",
+        "- workspace/.ctf_config.json (109 B)",
+        "- workspace/Forensics/paper-map/README.md (12 B)"
+      ],
+      "tr": [
+        "Deneme çalıştırması: 7 dosya (504 bayt) example.tar.gz konumuna",
+        "aktarılacak.",
+        "- workspace/.ctf_config.json (109 B)",
+        "- workspace/Forensics/paper-map/README.md (12 B)"
+      ]
+    },
+    "trCommand": "ctf --lang tr export workspace --output example.tar.gz --dry-run"
+  },
+  {
+    "id": "report",
+    "label": {
+      "en": "Report generation",
+      "tr": "Rapor oluşturma"
+    },
+    "category": {
+      "en": "CSV category totals",
+      "tr": "CSV kategori toplamları"
+    },
+    "command": "ctf report --format csv",
+    "exitCode": 0,
+    "lines": [
+      "category,total,completed,remaining,completion_pct,earned_points,total_points,local_dirs_total,local_dirs_solved,source",
+      "Forensics,3,2,1,66.67,350,500,3,1,merged"
+    ]
+  },
+  {
+    "id": "dayi",
+    "label": {
+      "en": "DayiStegoSolver report",
+      "tr": "DayiStegoSolver raporu"
+    },
+    "category": {
+      "en": "Existing report-v1",
+      "tr": "Mevcut report-v1"
+    },
+    "command": "ctf report --format json --dayi-report report-v1.json",
+    "exitCode": 0,
+    "lines": [
+      "{",
+      "  \"dayi_reports\": [",
+      "    {",
+      "      \"schema_version\": 1,",
+      "      \"target_name\": \"sample.png\",",
+      "      \"scan_status\": \"completed\",",
+      "      \"flags_found_count\": 0,",
+      "      \"artifacts_count\": 1,",
+      "      \"source_path\": \"report-v1.json\"",
+      "    }",
+      "  ]",
+      "}"
+    ]
+  },
+  {
+    "id": "writeups",
+    "label": {
+      "en": "Write-up export",
+      "tr": "Çözüm yazısı"
+    },
+    "category": {
+      "en": "Markdown notes",
+      "tr": "Markdown notları"
+    },
+    "command": "ctf export writeups -o writeups.md",
+    "exitCode": 0,
+    "lines": [
+      "✔ Writeups exported: 1 challenges"
+    ]
+  },
+  {
+    "id": "organize",
+    "label": {
+      "en": "Organize a challenge",
+      "tr": "Görev dizini oluşturma"
+    },
+    "category": {
+      "en": "Local workspace",
+      "tr": "Yerel çalışma alanı"
+    },
+    "command": "ctf add misc/paper-map --id 102 --points 150",
+    "exitCode": 0,
+    "lines": [
+      "Challenge Directory Created",
+      "misc/",
+      "└── paper-map/",
+      "    ├── challenge.txt  ← challenge description",
+      "    └── .challenge.json  ← metadata"
+    ]
+  },
+  {
+    "id": "help",
+    "label": {
+      "en": "Product help",
+      "tr": "Komut yardımı"
+    },
+    "category": {
+      "en": "CLI entry point",
+      "tr": "CLI giriş noktası"
+    },
+    "command": "ctf --help",
+    "exitCode": 0,
+    "lines": [
+      "Usage: ctf [OPTIONS] COMMAND [ARGS]...",
+      "--lang [en|tr]                  Display language for local human-readable",
+      "-h, --help                      Show this message and exit.",
+      "report       Generate a structured read-only local workspace report.",
+      "stats        Show read-only local workspace and team statistics.",
+      "status       Display a read-only summary of the current local workspace..."
+    ]
+  }
+]

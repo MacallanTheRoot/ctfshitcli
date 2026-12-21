@@ -1,0 +1,78 @@
+---
+import { COPY, RELEASE_URL, WINDOWS_INSTALL, type Locale } from "../../data/i18n";
+import { withBase } from "../../lib/utils";
+import InstallCopyBlock from "./InstallCopyBlock.astro";
+
+interface Props {
+  locale: Locale;
+}
+
+const { locale } = Astro.props;
+const t = COPY[locale];
+const homeHref = locale === "en" ? withBase("/") : withBase("/tr/");
+const isTr = locale === "tr";
+---
+
+<section class="pt-28 pb-20 safe-px mx-auto max-w-[1360px]">
+  <a href={homeHref} class="font-mono text-xs text-[#FF8B42] hover:underline inline-block mb-6">
+    &lt;- {t.subpages.backHome}
+  </a>
+  <h1 class="text-[clamp(2rem,4vw,3rem)] font-semibold tracking-[-0.03em] text-[#EAEAEA] mb-3">
+    {t.subpages.installTitle}
+  </h1>
+  <p class="text-base text-[#A1A1AA] max-w-[680px] mb-10">{t.subpages.installLead}</p>
+
+  <div class="grid grid-cols-1 lg:grid-cols-2 gap-px bg-[rgba(234,234,234,0.10)] border border-[rgba(234,234,234,0.10)] mb-10">
+    <div class="bg-[#141414] p-6 md:p-8">
+      <h2 class="text-lg font-semibold text-[#EAEAEA] mb-3">
+        {isTr ? "Kurulum · Linux / macOS" : "Installation · Linux / macOS"}
+      </h2>
+      <p class="text-sm text-[#A1A1AA] mb-4">
+        {isTr
+          ? "Wheel, kaynak dağıtımı ve sağlama toplamları sürüm sayfasında yer alır."
+          : "The release page provides the wheel, source distribution, and checksums."}
+        <a href={RELEASE_URL} class="text-[#FF8B42] underline">
+          {isTr ? "GitHub sürümü" : "GitHub Release"}
+        </a>
+      </p>
+      <InstallCopyBlock
+        steps={t.nextAction.installSteps}
+        copyLabel={t.nextAction.copyAll}
+        copiedLabel={t.nextAction.copied}
+        copyFailedLabel={t.workbench.copyFailed}
+      />
+    </div>
+
+    <div class="bg-[#141414] p-6 md:p-8 flex flex-col justify-between gap-6">
+      <div>
+        <h2 class="text-lg font-semibold text-[#EAEAEA] mb-3">
+          {isTr ? "Paket bilgileri" : "Package details"}
+        </h2>
+        <ul class="space-y-2 text-sm text-[#A1A1AA] font-mono">
+          <li>{isTr ? "Paket" : "Package"} · csl-ctfshitcli</li>
+          <li>{isTr ? "Çalıştırılabilir komut" : "Executable"} · ctf</li>
+          <li>Python ≥3.9 · MIT</li>
+
+        </ul>
+      </div>
+
+      <div class="border border-[rgba(234,234,234,0.10)] bg-[#0C0C0C] p-4">
+        <div class="font-mono text-xs text-[#FF8B42] mb-1">
+          {isTr ? "Platform Notları" : "Platform Notes"}
+        </div>
+        <p class="text-xs text-[#A1A1AA] leading-relaxed">
+          {isTr
+            ? "Bakımı süren bir Python sürümü kullanın. Linux ve macOS’ta CLI belirli hassas dosyalar için POSIX izinleri uygular. Paket geri yükleme, uyumlu bir dosya sistemi gerektirir."
+            : "Use a maintained Python version. On Linux and macOS, the CLI applies POSIX permissions to selected sensitive files. Workspace restore requires a compatible filesystem."}
+        </p>
+      </div>
+    </div>
+  </div>
+  <section class="max-w-[900px] border-t border-white/10 pt-6">
+    <h2 class="text-lg font-semibold mb-2">Windows PowerShell</h2>
+    <p class="text-sm text-[#A1A1AA] mb-4">
+      {isTr ? "Aşağıdaki komutlar sanal ortamı etkinleştirmeden Python ve ctf giriş noktasını çalıştırır." : "These commands use the virtual environment’s Python and ctf entry point directly."}
+    </p>
+    <InstallCopyBlock shell="PowerShell" steps={WINDOWS_INSTALL} copyLabel={t.nextAction.copyAll} copiedLabel={t.nextAction.copied} copyFailedLabel={t.workbench.copyFailed} />
+  </section>
+</section>

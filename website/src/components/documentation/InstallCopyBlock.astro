@@ -1,0 +1,21 @@
+---
+import CopyCodeBlock from "./CopyCodeBlock.astro";
+
+interface Props {
+  steps: string[];
+  copyLabel: string;
+  copiedLabel: string;
+  copyFailedLabel: string;
+  shell?: string;
+}
+
+const { steps, shell = "bash", copyLabel, copiedLabel, copyFailedLabel } = Astro.props;
+---
+
+<CopyCodeBlock
+  code={steps.join("\n")}
+  caption={`${shell} · Python ≥3.9`}
+  copyLabel={copyLabel}
+  copiedLabel={copiedLabel}
+  copyFailedLabel={copyFailedLabel}
+/>

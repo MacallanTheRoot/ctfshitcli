@@ -1,0 +1,43 @@
+{
+  "name": "ctfshitcli-website",
+  "version": "3.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "astro dev --port 4321",
+    "build": "astro build",
+    "preview": "astro preview --port 8784",
+    "typecheck": "astro check && tsc --noEmit",
+    "extract:cli": "PYTHONPATH=../src python3 scripts/extract-cli-metadata.py",
+    "check:content": "node scripts/validate-content.mjs",
+    "check:links": "node scripts/validate-build.mjs",
+    "test:e2e": "node tests/e2e-verify.mjs",
+    "profile:browser": "node scripts/profile-browser.mjs"
+  },
+  "dependencies": {
+    "@astrojs/react": "^4.2.1",
+    "@fontsource/jetbrains-mono": "^5.2.5",
+    "@fontsource/space-grotesk": "^5.2.5",
+    "@gsap/react": "^2.1.2",
+    "@react-three/drei": "^10.0.0",
+    "@react-three/fiber": "^9.1.0",
+    "@tailwindcss/vite": "^4.1.0",
+    "astro": "^5.7.0",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
+    "gsap": "^3.13.0",
+    "lucide-react": "^0.503.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "tailwind-merge": "^3.2.0",
+    "tailwindcss": "^4.1.0",
+    "three": "^0.175.0"
+  },
+  "devDependencies": {
+    "@astrojs/check": "^0.9.4",
+    "@types/react": "^19.1.2",
+    "@types/react-dom": "^19.1.2",
+    "@types/three": "^0.175.0",
+    "typescript": "^5.8.3"
+  }
+}

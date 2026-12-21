@@ -1,0 +1,83 @@
+---
+import { PUBLIC_COMMAND_COUNT } from "../../data/commands.i18n";
+import { COPY, type Locale } from "../../data/i18n";
+import { DOC_PAGES } from "../../data/docs";
+import { withBase } from "../../lib/utils";
+
+interface Props {
+  locale: Locale;
+  activeSlug?: string;
+}
+
+const { locale, activeSlug = "" } = Astro.props;
+const t = COPY[locale];
+const prefix = locale === "en" ? "/docs" : "/tr/docs";
+const commandsHref = locale === "en" ? withBase("/commands/") : withBase("/tr/commands/");
+---
+
+<aside aria-label={t.subpages.docsSidebarTitle} class="w-full lg:w-64 shrink-0">
+  <!-- Mobile collapsible docs menu (works without JS) -->
+  <details class="lg:hidden border border-[rgba(234,234,234,0.12)] bg-[#141414] mb-6">
+    <summary class="px-4 py-3 font-mono text-xs text-[#FF8B42] cursor-pointer select-none">
+      {t.subpages.docsSidebarTitle} ({DOC_PAGES.length})
+    </summary>
+    <nav aria-label={t.subpages.docsSidebarTitle} class="border-t border-[rgba(234,234,234,0.10)] flex flex-col divide-y divide-[rgba(234,234,234,0.08)]">
+      {
+        DOC_PAGES.map((doc) => {
+          const active = doc.slug === activeSlug;
+          return (
+            <a
+              href={withBase(`${prefix}/${doc.slug}/`)}
+              aria-current={active ? "page" : undefined}
+              class={`px-4 py-3 text-sm ${
+                active
+                  ? "bg-[rgba(255,90,31,0.12)] text-[#FF8B42] font-medium"
+                  : "text-[#A1A1AA] hover:text-[#EAEAEA]"
+              }`}
+            >
+              {doc.title[locale]}
+            </a>
+          );
+        })
+      }
+      <a href={commandsHref} class="px-4 py-3 text-sm text-[#A1A1AA] hover:text-[#EAEAEA]">
+        {t.nav.commands}
+      </a>
+    </nav>
+  </details>
+
+  <!-- Desktop sticky sidebar -->
+  <nav
+    aria-label={t.subpages.docsSidebarTitle}
+    class="hidden lg:flex flex-col border border-[rgba(234,234,234,0.10)] bg-[#141414]/60 sticky top-24 divide-y divide-[rgba(234,234,234,0.08)]"
+  >
+    <div class="px-4 py-3 font-mono text-[11px] text-[#8E8E98] bg-[#141414]">
+      {t.subpages.docsSidebarTitle}
+    </div>
+    {
+      DOC_PAGES.map((doc) => {
+        const active = doc.slug === activeSlug;
+        return (
+          <a
+            href={withBase(`${prefix}/${doc.slug}/`)}
+            aria-current={active ? "page" : undefined}
+            class={`px-4 py-3 text-sm transition-colors ${
+              active
+                ? "bg-[rgba(255,90,31,0.12)] text-[#EAEAEA] border-l-2 border-l-[#FF5A1F] font-medium"
+                : "text-[#A1A1AA] hover:bg-[#191919] hover:text-[#EAEAEA]"
+            }`}
+          >
+            {doc.title[locale]}
+          </a>
+        );
+      })
+    }
+    <a
+      href={commandsHref}
+      class="px-4 py-3 text-sm text-[#A1A1AA] hover:bg-[#191919] hover:text-[#EAEAEA] transition-colors flex items-center justify-between"
+    >
+      <span>{t.nav.commands}</span>
+      <span class="font-mono text-[11px] text-[#FF8B42]">{PUBLIC_COMMAND_COUNT}</span>
+    </a>
+  </nav>
+</aside>
