@@ -12,6 +12,10 @@ CtfShitCli is a bilingual terminal workspace for CTF events, offline challenge b
 ![Python](https://img.shields.io/badge/python-3.9%2B-blue?style=for-the-badge)
 ![Click](https://img.shields.io/badge/click-8.1%2B-orange?style=for-the-badge)
 
+[![Watch the CtfShitCli launch video](media/ctfshitcli-launch.jpg)](media/ctfshitcli-launch.mp4)
+
+▶ [Watch the 22-second launch video](media/ctfshitcli-launch.mp4) (in Turkish, with music). It shows `ctf pull --all`, `ctf watch --all`, and `ctf list --offline` with sample challenges. Terminal output is shortened.
+
 ## 🚀 Core Modules & Features
 
 ### 👁️ Watchdog & Auto Submitter (`ctf watch`)
@@ -111,6 +115,10 @@ CtfShitCli, CTF etkinlikleri, çevrimdışı görev tarama, takım istatistikler
 ![Lisans](https://img.shields.io/badge/lisans-MIT-green?style=for-the-badge)
 ![Python](https://img.shields.io/badge/python-3.9%2B-blue?style=for-the-badge)
 ![Click](https://img.shields.io/badge/click-8.1%2B-orange?style=for-the-badge)
+
+[![CtfShitCli tanıtım videosunu izleyin](media/ctfshitcli-launch.jpg)](media/ctfshitcli-launch.mp4)
+
+▶ [22 saniyelik tanıtım videosunu izleyin](media/ctfshitcli-launch.mp4) (Türkçe, müzikli). Videoda `ctf pull --all`, `ctf watch --all` ve `ctf list --offline` örnek görevlerle gösterilir. Terminal çıktıları kısaltılmıştır.
 
 ## 🚀 Temel Modüller ve Özellikler
 
